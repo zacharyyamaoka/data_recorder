@@ -1,4 +1,4 @@
-"""`data-recorder run | dump | status | import`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
+"""`data-recorder run | dump | status | view | import`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
 
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ def main(argv: list[str] | None = None) -> int:
     dump.add_argument("--port", type=int, default=47800)
     status = commands.add_parser("status", help="discovery doc freshness, devices and the last dumps")
     status.add_argument("--discovery", default=DEFAULT_DISCOVERY)
+    view = commands.add_parser("view", help="open Rerun's native viewer, bound to localhost: live (no files) or on .rrd files")
+    view.add_argument("files", nargs="*", help=".rrd files to open (none: the live recorder)")
+    view.add_argument("--url", default=None, help="live gRPC proxy (default: rerun+http://127.0.0.1:9876/proxy)")
     imports = commands.add_parser("import", help="turn a producer's files into one .rrd (see README: Replays from files)")
     sources = imports.add_subparsers(dest="source", required=True)
     rack = sources.add_parser("rack-run", help="a Sim to Real rack-run evidence JSON")
@@ -34,7 +37,20 @@ def main(argv: list[str] | None = None) -> int:
     pick.add_argument("path", help="the run directory (commands.npz, timeline.npz, wrist.npz, attempts.jsonl)")
     pick.add_argument("-o", "--out", help="output .rrd (default: <dir>/<dir name>.rrd)")
     args = parser.parse_args(argv)
-    return {"run": _run, "dump": _dump, "status": _status, "import": _import}[args.command](args)
+    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "import": _import}[args.command](args)
+
+
+def _view(args: argparse.Namespace) -> int:
+    from data_recorder.viewer import DEFAULT_LIVE_URL, open_viewer
+
+    try:
+        process = open_viewer(args.files, live_url=args.url or DEFAULT_LIVE_URL)
+    except FileNotFoundError as error:
+        print(f"data-recorder: {error}", file=sys.stderr)
+        return 1
+    what = ", ".join(args.files) if args.files else (args.url or DEFAULT_LIVE_URL)
+    print(f"viewer opening on {what} (pid {process.pid}, its own server on 127.0.0.1, free port)")
+    return 0
 
 
 def _run(args: argparse.Namespace) -> int:

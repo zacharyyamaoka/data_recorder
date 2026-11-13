@@ -57,12 +57,12 @@ with Recorder.to_file("run.rrd", domain="mujoco", episode="pick-0007") as rec:
     rec.stage("grasp")
 ```
 
-Open it with `rerun run.rrd`, next to a real dump.
+Open it with `data-recorder view run.rrd`, next to a real dump.
 
 ## Replays from files
 
 Producers' own files become one `.rrd` with the same schema, so a rack run, a twin run and a live dump open in the same viewer
-(`/home/bam/data_recorder/.venv/bin/rerun <file.rrd>`).
+(`/home/bam/data_recorder/.venv/bin/data-recorder view <file.rrd>`).
 
 ```bash
 /home/bam/data_recorder/.venv/bin/data-recorder import rack-run /archive/datasets/bam_rig/rack_2026-11-13/wrist_home_v1/wrist_home_v1_182448.json -o /tmp/wrist_home.rrd
@@ -94,6 +94,13 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
 ```
 
 It sends a control datagram (port 47800 by default; `--port` to change). From a shell on the recorder's machine, `kill -USR1 <pid>` does the same.
+
+## Opening the native viewer
+
+Always through `data-recorder view` (live, no files) or `data-recorder view <file.rrd> ...`, never a bare `rerun ...`. The native
+viewer starts its own gRPC server: bare, it binds `0.0.0.0` (on the LAN), and without `--connect` it takes port 9876, the live
+recorder's port. The wrapper passes `--bind 127.0.0.1 --port auto` (`src/data_recorder/viewer.py`; `tests/test_viewer.py` runs the
+real viewer on an invisible display and checks where it listens).
 
 ## Known limitations
 

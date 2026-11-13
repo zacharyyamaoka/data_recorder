@@ -44,7 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     out = replay(args.evidence, args.out, videos=args.videos, homed=args.homed, urdf=None if args.no_urdf else (args.urdf or True),
                  pad_s=None if args.no_trim else args.pad_s, hidden_cameras=tuple(args.hide_camera))
     print(f"wrote {out}")
-    print(f"open it: {Path(sys.executable).with_name('rerun')} {out}")
+    # WHY the wrapper and not `rerun <out>`: a bare native viewer binds its own server to 0.0.0.0 (data_recorder/viewer.py).
+    print(f"open it: {Path(sys.executable).with_name('data-recorder')} view {out}")
     return 0
 
 

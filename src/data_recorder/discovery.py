@@ -42,6 +42,8 @@ def build_discovery(config: Config, last_seen: dict[str, float], now: float) -> 
         # only on PATH inside the venv, so the bare name would fail exactly when someone needs it.
         "start_cmd": f"{Path(sys.executable).with_name('data-recorder')} run --config {config_arg}",
         "rrd_dir": str(config.dumps_dir),
+        # WHY: a native viewer opened any other way binds its own server to 0.0.0.0 (data_recorder/viewer.py); this one is loopback.
+        "view_cmd": f"{Path(sys.executable).with_name('data-recorder')} view --url rerun+http://127.0.0.1:{config.live.grpc_port}/proxy",
         "devices": devices,
     }
 
