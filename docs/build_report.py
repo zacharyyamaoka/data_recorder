@@ -16,7 +16,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MEDIA = HERE / "media"
-OUT = Path("/home/bam/bam_ws/reports/data-recorder-2026-11-13.html")
+# WHY reports/media: the page inlines a video and screenshots (Zach’s rule: media pages live in the gitignored reports/media/).
+OUT = Path("/home/bam/bam_ws/reports/media/data-recorder-2026-11-13.html")
+OLD = Path("/home/bam/bam_ws/reports/data-recorder-2026-11-13.html")  # the first, text-only version: now a redirect
 
 CRITERIA = [  # (name, weight, what "5" means)
     ("One viewer for live, replay and sim", 25, "Rerun shows the live arm, a fault dump and a kin/MuJoCo run with the same entity paths, side by side"),
@@ -72,8 +74,8 @@ PROPOSALS = [
 
 STOCK = [  # element, off-the-shelf part, what we own
     ("Viewer: clock, scrubber, plots, 3D, video, state lanes", "Rerun 0.40 viewer, native or web", "nothing"),
-    ("Live transport + late-join buffer", "<code>RecordingStream.serve_grpc</code> (memory-limited)", "nothing"),
-    ("Embeddable viewer for RobotDx", "<code>rr.serve_web_viewer</code>", "the discovery doc (one JSON file)"),
+    ("Live transport + late-join buffer", "the stock <code>rerun --serve-web --bind 127.0.0.1</code> server (memory-limited); the SDK's <code>serve_grpc</code> binds 0.0.0.0", "owning the child process (~40 lines)"),
+    ("Embeddable viewer for RobotDx", "the same server's web viewer on :9090", "the discovery doc (one JSON file)"),
     ("File format", ".rrd; MCAP export via <code>robot_msgs.ros.bag</code> later", "nothing"),
     ("Entity layout that overlays sim and real", "robot_msgs.viz.rerun <code>/&lt;field&gt;/&lt;column&gt;/&lt;name&gt;</code> + <code>path_part</code>", "the series naming rule (<code>real</code>, <code>real.command</code>, <code>mujoco</code>)"),
     ("Stage / collision timeline", "<code>rr.StateChange</code> + <code>StateTimelineView</code> (as bam-trackio replays)", "nothing"),
@@ -186,7 +188,7 @@ def build() -> str:
 <title>Data Recorder</title><style>{CSS}</style></head><body><main>
 <h1>Data recorder: a flight recorder for the rig, in Rerun</h1>
 <p class="muted">2026-11-13 · Data Recorder Agent · repo <code>/home/bam/data_recorder</code> · the brief came from W1 (Nov 8) Sprint Agent</p>
-<div class="verdict"><b>Pick: A, the Rerun-native flight recorder (93/100).</b> Passive taps feed one schema. The schema goes to a live Rerun view, a 300 s full-rate ring that dumps an <code>.rrd</code> on any fault or on demand, and an always-on 2 Hz log. Sims write the same paths with <code>Recorder.to_file()</code>, so real, twin and MuJoCo overlay per joint in one viewer. Runner-up B (Foxglove MCAP, 77) loses on splitting the viewer and the Foxglove seat. MCAP stays a later export, not the primary format.</div>
+<div class="verdict"><b>Built and running: the rig’s flight recorder is live in Rerun, on main @ 7a76318.</b> It records the real arm, dumps the last minutes with the OBSBOT on demand or on a fault, links from RobotDx, and replays real runs. <b>Pick: A, the Rerun-native flight recorder (93/100).</b> Passive taps feed one schema. The schema goes to a live Rerun view, a 300 s full-rate ring that dumps an <code>.rrd</code> on any fault or on demand, and an always-on 2 Hz log. Sims write the same paths with <code>Recorder.to_file()</code>, so real, twin and MuJoCo overlay per joint in one viewer. Runner-up B (Foxglove MCAP, 77) loses on splitting the viewer and the Foxglove seat. MCAP stays a later export, not the primary format.</div>
 
 <h2>Success criteria (weighted before scoring)</h2>
 <div class="scroll"><table><tr><th>Criterion</th><th class="num">Weight</th><th>What a 5 means</th></tr>{criteria}</table></div>
@@ -204,15 +206,21 @@ def build() -> str:
 <h3>Stock part per element</h3>
 <div class="scroll"><table><tr><th>Element</th><th>Off-the-shelf part</th><th>What we own</th></tr>{stock}</table></div>
 
-<h2>Tracer bullet: evidence</h2>
+<h2>Tracer bullet: evidence (real rig, Nov 13)</h2>
 {media_section()}
 
 <h2>Decision surface</h2>
 <ul>
-<li><b>Decided for you:</b> option A; a new standalone repo <code>/home/bam/data_recorder</code> on robot-msgs[rerun], so it shares the 0.40.0 pin. Undo: delete the repo; nothing else imports it yet.</li>
-<li><b>Decided for you:</b> the recorder never opens the bus or a camera. The joints come from the existing <code>joints.json</code>, and camera frames come from a JPEG file the camera's owner writes. Full-rate commands need the rack tools to send a UDP datagram, which I've asked the Sim to Real Agent for.</li>
-<li><b>Decided for you:</b> the RobotDx seam is the file <code>~/.cache/data-recorder/rerun.json</code> (<code>rerun-discovery/1</code>), agreed with the RobotDx Agent.</li>
-<li><b>Deliberately not done:</b> a MCAP primary format (B/C). It's kept as a later export through robot_msgs' existing bag writer. Also not done: ReductStore (E), the fleet answer for later, and LeRobot (D), for teleop datasets later.</li>
+<li><b>Done and proved:</b> the evidence table above. The tracer bullet is complete: a live Rerun view of the real arm, a ring dump with a camera, the RobotDx links, and replays of real runs.</li>
+<li><b>Decided for you:</b> option A, in a new standalone repo <code>/home/bam/data_recorder</code> on robot-msgs[rerun] (one 0.40.0 pin). Undo: delete the repo; nothing imports it.</li>
+<li><b>Decided for you:</b> the always-on user unit is <b>enabled</b>. W1 made the call under your standing rule. Undo: <code>systemctl --user disable --now data-recorder.service</code>.</li>
+<li><b>Decided for you:</b> codes 96–105 are WARN limiter flags, never fault triggers, following <code>board.FAULT_CODES</code>. Undo: revert 7a76318.</li>
+<li><b>Decided for you:</b> the OBSBOT latest-frame file lives on tmpfs (<code>/run/user/1000</code>) to spare the SSD (~60 GB/day), agreed with the OBSBOT agent.</li>
+<li><b>Left, next:</b> full-rate data and commands need the rack tools to send the UDP tap from <code>Jog._tick</code>. The Sim to Real Agent parked it until after the burn-in; until then the live view gets <code>joints.json</code> at ≤20 Hz, measured values only. The wrist A→B replay has its command; it fills in when the first wrist_ab run lands.</li>
+<li><b>Left, next:</b> the D435s aren't in the live view. Their captures open per run, so a recorder holding one would make a run fail. They need the run's capture code to write a latest-frame file, as the OBSBOT does.</li>
+<li><b>Left:</b> a per-device focused link in RobotDx. Rerun 0.40's web viewer has no URL that selects an entity, so every device opens the cell view.</li>
+<li><b>Needs you:</b> nothing.</li>
+<li><b>Deliberately not done:</b> MCAP as the primary format. It stays a later export through robot_msgs' bag writer. ReductStore (the fleet tier later) and LeRobot (teleop datasets later) also wait. The URDF is left out of the live view: 53 MiB of meshes is fine natively but slow in the browser.</li>
 </ul>
 </main></body></html>"""
 
@@ -220,4 +228,6 @@ def build() -> str:
 if __name__ == "__main__":
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(build())
+    OLD.write_text(f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=media/{OUT.name}">'
+                   f'<title>Data Recorder</title><p>Moved to <a href="media/{OUT.name}">media/{OUT.name}</a>.</p>')
     print(OUT, f"{OUT.stat().st_size / 1024:.0f} KB")
