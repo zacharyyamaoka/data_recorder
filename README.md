@@ -1,0 +1,84 @@
+# data_recorder
+
+A drop-in flight recorder for robot streams, logged into **Rerun**, so one stock viewer shows the live robot, a replay of a
+fault, and a sim run. It is passive: it reads files producers already write and datagrams they fire and forget, and never
+opens the CAN bus or a camera. Read [docs/CONTRACT.md](docs/CONTRACT.md) before changing anything another process reads or writes.
+
+- **Live**: Rerun's web viewer at `http://127.0.0.1:9090/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A9876%2Fproxy`.
+- **Ring**: the last 300 s at full density, in memory. A fault (rising edge) or `dump` writes it, plus 5 s of aftermath, to
+  `<output.dir>/dumps/<date>/dump_<HHMMSS>_<reason>.rrd` and one line to `dumps/index.jsonl`.
+- **Low-rate log**: always on, 2 Hz per entity (0.2 Hz images), rotated hourly, capped at 5 GiB of its own `lowrate_*.rrd` files.
+- **One schema** (`data-recorder/1`): real, kinematic sim and MuJoCo runs log the same entity paths under their own `domain`, so
+  they overlay in one plot per joint. Entity names go through `robot_msgs.viz.rerun.path_part`.
+
+## Start it
+
+```bash
+/home/bam/data_recorder/.venv/bin/data-recorder run --config /home/bam/data_recorder/rigs/bam_arm.toml
+```
+
+(First time: `uv sync --extra test` in this directory.) Ctrl-C stops it; a pending dump is written first.
+`data-recorder status` shows the discovery doc (`~/.cache/data-recorder/rerun.json`, read by RobotDx), the devices and the last dumps.
+
+## Send it data (stdlib only)
+
+`data_recorder.tap.Publisher` never raises, never blocks, drops when nobody listens, and never imports rerun:
+
+```python
+from data_recorder.tap import Publisher
+
+publisher = Publisher()                                    # 127.0.0.1:47800
+publisher.joints({"revolute_5": 0.31}, kind="command")     # series real.command
+publisher.device("can_17", position=0.31, i_q=0.2, fault=0)
+publisher.stage("homing:touch")
+```
+
+A producer that would rather not depend on this package sends the same JSON itself:
+
+```python
+import json, socket, time
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+msg = {"v": 1, "stream": "device", "wall": time.time(), "device": "can_17", "fields": {"position": 0.3, "fault": 0}}
+sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", 47800))
+```
+
+The other streams (`joints`, `stage`, `flag`, `event`, `fault`, `control`) are listed in the contract.
+
+## A sim writes the same schema
+
+```python
+from data_recorder import Recorder
+
+with Recorder.to_file("run.rrd", domain="mujoco", episode="pick-0007") as rec:
+    for step in range(100):
+        rec.set_time(step * 0.01, step=step)
+        rec.joints({"revolute_5": 0.01 * step})
+        rec.flag("collision", False)
+    rec.stage("grasp")
+```
+
+Open it with `rerun run.rrd`, next to a real dump.
+
+## Dump now
+
+```bash
+/home/bam/data_recorder/.venv/bin/data-recorder dump --reason "look here"
+```
+
+It sends a control datagram (port 47800 by default; `--port` to change). From a shell on the recorder's machine, `kill -USR1 <pid>` does the same.
+
+## Known limitations
+
+- **Rerun 0.40's `serve_grpc` and `serve_web_viewer` take no bind address and listen on `0.0.0.0`** (checked with `ss -ltn`).
+  The URLs this hands out are `127.0.0.1`, and the contract says loopback only, but the socket is reachable from the LAN. Firewall
+  9876 and 9090 on a shared network, or keep `[live] enabled = false`. The UDP tap does bind `127.0.0.1` only.
+- The discovery doc's per-device `url` is the cell url: 0.40's web viewer has no stable link that selects an entity.
+- `[[device]] key = "moteus:UNKNOWN/can:<id>"` in `rigs/bam_arm.toml` are placeholders until the fdcanusb serials are filled in.
+
+## Tests
+
+```bash
+/home/bam/data_recorder/.venv/bin/python -m pytest -q
+```
+
+`tests/test_acceptance.py` and `tests/rrd_oracle.py` are frozen (they read every `.rrd` with Rerun's own `rerun rrd print`); add your own tests in other files.

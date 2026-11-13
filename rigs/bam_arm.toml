@@ -1,0 +1,86 @@
+# The real BAM arm rig. Start: data-recorder run --config /home/bam/data_recorder/rigs/bam_arm.toml
+# Every key shown is the default from docs/CONTRACT.md; an unknown key is refused by name.
+domain = "real"
+rig = "bam-arm"
+
+[live]
+enabled = true
+grpc_port = 9876
+web_port = 9090
+memory_limit = "2GiB"
+
+[ring]
+seconds = 300
+after_s = 5.0
+
+[lowrate]
+enabled = true
+rate_hz = 2.0
+image_rate_hz = 0.2
+rotate_s = 3600
+max_bytes = 5368709120
+
+[output]
+dir = "/archive/datasets/bam_rig/recorder"
+discovery = "~/.cache/data-recorder/rerun.json"
+
+# Passive inputs: files the rig already writes, and datagrams producers fire and forget.
+[[tap]]
+kind = "bam-joint-state"
+path = "~/.local/state/bam_viewer/joints.json"
+homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
+
+[[tap]]
+kind = "udp"
+port = 47800
+
+[[tap]]
+kind = "jpeg-file"
+camera = "obsbot"
+path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
+
+# Devices RobotDx links to. TODO(zach): replace each UNKNOWN with the real fdcanusb serial (key = "moteus:<serial>/can:<id>").
+[[device]]
+name = "can_13"
+key = "moteus:UNKNOWN/can:13"
+label = "CAN 13"
+
+[[device]]
+name = "can_14"
+key = "moteus:UNKNOWN/can:14"
+label = "CAN 14"
+
+[[device]]
+name = "can_15"
+key = "moteus:UNKNOWN/can:15"
+label = "CAN 15"
+
+[[device]]
+name = "can_16"
+key = "moteus:UNKNOWN/can:16"
+label = "CAN 16"
+
+[[device]]
+name = "can_17"
+key = "moteus:UNKNOWN/can:17"
+label = "claw (CAN 17)"
+
+[[device]]
+name = "can_1"
+key = "moteus:UNKNOWN/can:1"
+label = "CAN 1"
+
+[[device]]
+name = "overhead_d435"
+key = "usb:8086:0b07:042222070792"
+label = "RealSense D435 overhead"
+
+[[device]]
+name = "side_d435"
+key = "usb:8086:0b07:044322072026"
+label = "RealSense D435 side"
+
+[[device]]
+name = "obsbot"
+key = "usb:3564:fef4@UNKNOWN"
+label = "OBSBOT Tiny 4K"
