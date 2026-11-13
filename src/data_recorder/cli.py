@@ -27,6 +27,9 @@ def main(argv: list[str] | None = None) -> int:
     view = commands.add_parser("view", help="open Rerun's native viewer, bound to localhost: live (no files) or on .rrd files")
     view.add_argument("files", nargs="*", help=".rrd files to open (none: the live recorder)")
     view.add_argument("--url", default=None, help="live gRPC proxy (default: read from the discovery doc)")
+    link = commands.add_parser("link", help="register an .rrd and print its W&B replay links (replay_rrd, replay_open, replay_url)")
+    link.add_argument("path", help="the run's .rrd")
+    link.add_argument("--json", action="store_true", help="one JSON object (for a producer in another venv)")
     imports = commands.add_parser("import", help="turn a producer's files into one .rrd (see README: Replays from files)")
     sources = imports.add_subparsers(dest="source", required=True)
     rack = sources.add_parser("rack-run", help="a Sim to Real rack-run evidence JSON")
@@ -37,7 +40,19 @@ def main(argv: list[str] | None = None) -> int:
     pick.add_argument("path", help="the run directory (commands.npz, timeline.npz, wrist.npz, attempts.jsonl)")
     pick.add_argument("-o", "--out", help="output .rrd (default: <dir>/<dir name>.rrd)")
     args = parser.parse_args(argv)
-    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "import": _import}[args.command](args)
+    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import}[args.command](args)
+
+
+def _link(args: argparse.Namespace) -> int:
+    from data_recorder.runlink import links
+
+    try:
+        values = links(args.path)
+    except (OSError, ValueError) as error:
+        print(f"data-recorder: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(values) if args.json else "\n".join(f"{key}: {value}" for key, value in values.items()))
+    return 0
 
 
 def _view(args: argparse.Namespace) -> int:
