@@ -63,9 +63,9 @@ def test_rack_run_claw_jog_every_tick_measured_and_commanded(tmp_path: Path):
     out = rack_run.convert(CLAW, tmp_path / "claw.rrd")
     rrd_verify(out)
     counts = rrd_rows(out)
-    assert counts["/devices/can_17/position/real"] == len(rows)
-    assert counts["/devices/can_17/position/real.command"] == len(rows)
-    assert counts["/devices/can_17/velocity/real"] == len(rows)
+    assert counts["/devices/can_17/position_deg/real"] == len(rows)
+    assert counts["/devices/can_17/position_deg/real.command"] == len(rows)
+    assert counts["/devices/can_17/velocity_deg_s/real"] == len(rows)
     assert counts["/devices/can_17/torque/real"] == len(rows)
     assert counts["/stage/real"] == _phase_changes(rows)
 
@@ -78,7 +78,7 @@ def test_rack_run_wrist_home_keeps_every_board_and_every_row(tmp_path: Path):
     total = sum(len(rows) for rows in _rows_lists(source))
     out = rack_run.convert(HOME, tmp_path / "home.rrd")
     counts = rrd_rows(out)
-    positions = {path: n for path, n in counts.items() if path.startswith("/devices/can_") and path.endswith("/position/real")}
+    positions = {path: n for path, n in counts.items() if path.startswith("/devices/can_") and path.endswith("/position_deg/real")}
     assert sum(positions.values()) == total, positions
     expected_cans = {str(j["can_id"]) for j in source["joints"].values()}
     assert {path.split("/")[2].removeprefix("can_") for path in positions} >= expected_cans
@@ -101,7 +101,7 @@ def test_rack_run_import_from_the_cli(tmp_path: Path):
     _need(CLAW)
     out = tmp_path / "cli.rrd"
     subprocess.run([sys.executable, "-m", "data_recorder", "import", "rack-run", str(CLAW), "-o", str(out)], check=True, timeout=120)
-    assert rrd_rows(out)["/devices/can_17/position/real"] == len(json.loads(CLAW.read_text())["rows"])
+    assert rrd_rows(out)["/devices/can_17/position_deg/real"] == len(json.loads(CLAW.read_text())["rows"])
 
 
 # ── the full-arm twin pick loop (PnP agent's pick_loop_v1 / full_arm) ─────────────────────────────────────
@@ -122,12 +122,12 @@ def test_pick_loop_twin_lands_on_the_one_schema(tmp_path: Path):
     counts = rrd_rows(out)
     # the five-bar's two driven joints, in URDF names, commanded and measured
     for joint in ("revolute_6", "revolute_7"):
-        assert counts[f"/positions/{joint}/twin.command"] == n_cmd, joint
-        assert counts[f"/positions/{joint}/twin"] == n_measured, joint
+        assert counts[f"/positions_deg/{joint}/twin.command"] == n_cmd, joint
+        assert counts[f"/positions_deg/{joint}/twin"] == n_measured, joint
     # the wrist, target and measured
     for joint in ("revolute_11", "revolute_14", "revolute_17"):
-        assert counts[f"/positions/{joint}/twin"] == n_wrist, joint
-        assert counts[f"/positions/{joint}/twin.target"] == n_wrist, joint
+        assert counts[f"/positions_deg/{joint}/twin"] == n_wrist, joint
+        assert counts[f"/positions_deg/{joint}/twin.target"] == n_wrist, joint
     # one stage transition per move: the move names are the stage lane
     assert counts["/stage/twin"] == len(timeline.files)
     # every attempt's outcome is an event
@@ -143,15 +143,15 @@ def test_pick_loop_import_from_the_cli(tmp_path: Path):
 
 
 def test_real_and_twin_share_joint_paths(tmp_path: Path):
-    """Sim/twin and real overlay per joint only if both write /positions/<urdf joint>/<series>."""
+    """Sim/twin and real overlay per joint only if both write /positions_deg/<urdf joint>/<series>."""
     _need(PICK)
     _need(HOME)
     from data_recorder.adapters import pick_loop, rack_run
 
     twin = rrd_rows(pick_loop.convert(PICK, tmp_path / "twin.rrd"))
     real = rrd_rows(rack_run.convert(HOME, tmp_path / "real.rrd", homed=None))
-    twin_joints = {p.split("/")[2] for p in twin if p.startswith("/positions/")}
+    twin_joints = {p.split("/")[2] for p in twin if p.startswith("/positions_deg/")}
     assert {"revolute_11", "revolute_14", "revolute_17"} <= twin_joints
     # the real wrist run names its joints (joints/revolute_11/...), so it lands on the same URDF paths
-    real_joints = {p.split("/")[2] for p in real if p.startswith("/positions/")}
+    real_joints = {p.split("/")[2] for p in real if p.startswith("/positions_deg/")}
     assert {"revolute_11", "revolute_14", "revolute_17"} <= real_joints

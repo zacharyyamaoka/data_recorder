@@ -88,10 +88,10 @@ def test_offline_file_carries_the_one_schema(tmp_path: Path):
 
     rrd_verify(out)
     rows = rrd_rows(out)
-    assert rows["/positions/revolute_5/mujoco"] == 10
-    assert rows["/positions/revolute_3/mujoco"] == 10
-    assert rows["/velocities/revolute_5/mujoco"] == 10
-    assert rows["/positions/revolute_5/mujoco.command"] == 10
+    assert rows["/positions_deg/revolute_5/mujoco"] == 10
+    assert rows["/positions_deg/revolute_3/mujoco"] == 10
+    assert rows["/velocities_deg_s/revolute_5/mujoco"] == 10
+    assert rows["/positions_deg/revolute_5/mujoco.command"] == 10
     assert rows["/flags/collision/mujoco"] == 10
     assert rows["/stage/mujoco"] == 2
     assert rows["/events/mujoco"] >= 2  # the WARN and the fault's ERROR line
@@ -101,7 +101,7 @@ def test_offline_file_carries_the_one_schema(tmp_path: Path):
     columns = rrd_columns(out)
     assert "StateChange:state" in columns["/stage/mujoco"]
     assert "StateChange:state" in columns["/flags/collision/mujoco"]
-    assert any(c.startswith("Scalars:") for c in columns["/positions/revolute_5/mujoco"])
+    assert any(c.startswith("Scalars:") for c in columns["/positions_deg/revolute_5/mujoco"])
     assert any(c.startswith("TextLog:") for c in columns["/events/mujoco"])
 
 
@@ -114,10 +114,10 @@ def test_none_and_non_finite_values_are_skipped(tmp_path: Path):
         rec.joints({"a": None, "b": math.nan, "c": 1.0})
         rec.device("can_1", position=None, voltage=math.inf, temp_c=30.0)
     rows = rrd_rows(out)
-    assert rows["/positions/c/real"] == 1
-    assert "/positions/a/real" not in rows and "/positions/b/real" not in rows
+    assert rows["/positions_deg/c/real"] == 1
+    assert "/positions_deg/a/real" not in rows and "/positions_deg/b/real" not in rows
     assert rows["/devices/can_1/temp_c/real"] == 1
-    assert "/devices/can_1/position/real" not in rows and "/devices/can_1/voltage/real" not in rows
+    assert "/devices/can_1/position_deg/real" not in rows and "/devices/can_1/voltage/real" not in rows
 
 
 # ── the flight recorder: ring + triggers + low-rate ───────────────────────────────────────────────
@@ -136,7 +136,7 @@ def test_ring_dump_holds_only_the_last_seconds(tmp_path: Path):
     path = ring.dump(tmp_path / "dump.rrd", reason="test")
     rec.close()
     rrd_verify(path)
-    assert rrd_rows(path)["/devices/can_17/position/real"] in (60, 61)
+    assert rrd_rows(path)["/devices/can_17/position_deg/real"] in (60, 61)
 
 
 def test_fault_trigger_fires_on_rising_edges_only():
@@ -169,7 +169,7 @@ def test_lowrate_sink_decimates_samples_but_keeps_every_transition(tmp_path: Pat
     files = sorted((tmp_path / "low").rglob("lowrate_*.rrd"))
     assert files, "no low-rate segment written"
     rows = sum((rrd_rows(f) for f in files), start=__import__("collections").Counter())
-    assert 18 <= rows["/devices/can_17/position/real"] <= 22
+    assert 18 <= rows["/devices/can_17/position_deg/real"] <= 22
     assert rows["/stage/real"] == 5
 
 
@@ -216,10 +216,10 @@ def test_joint_state_file_tap_logs_boards_and_homed_joints(tmp_path: Path):
     assert tap.poll_once() >= 1
     rec.close()
     rows = rrd_rows(out)
-    assert rows["/devices/can_17/position/real"] == 2
-    assert rows["/devices/can_14/position/real"] == 1  # board 14's stamp never changed
-    assert rows["/positions/revolute_5/real"] == 2  # CAN 17 is homed -> URDF joint
-    assert not any(p.startswith("/positions/") and "can_14" in p for p in rows)
+    assert rows["/devices/can_17/position_deg/real"] == 2
+    assert rows["/devices/can_14/position_deg/real"] == 1  # board 14's stamp never changed
+    assert rows["/positions_deg/revolute_5/real"] == 2  # CAN 17 is homed -> URDF joint
+    assert not any(p.startswith("/positions_deg/") and "can_14" in p for p in rows)
     assert joints.read_bytes() != before  # (we rewrote it) — and the tap never wrote either file:
     assert json.loads(homed.read_text()) == HOMED
 
@@ -281,7 +281,7 @@ def test_udp_tap_round_trip_and_control(tmp_path: Path):
         tap.stop()
     rec.close()
     rows = rrd_rows(out)
-    assert rows["/positions/revolute_5/real.command"] == 20
+    assert rows["/positions_deg/revolute_5/real.command"] == 20
     assert rows["/devices/can_17/i_q/real"] == 1
     assert rows["/stage/real"] == 1
     assert rows["/flags/collision/real"] == 1
@@ -395,9 +395,9 @@ def test_service_dumps_the_ring_after_a_fault(tmp_path: Path):
     assert dump.exists() and dump.parent.parent == tmp_path / "out" / "dumps"
     rrd_verify(dump)
     rows = rrd_rows(dump)
-    assert rows["/devices/can_17/position/real"] >= 5
+    assert rows["/devices/can_17/position_deg/real"] >= 5
     assert rows["/devices/can_17/fault/real"] >= 1
-    assert rows["/positions/revolute_5/real"] >= 5
+    assert rows["/positions_deg/revolute_5/real"] >= 5
     doc = json.loads((tmp_path / "rerun.json").read_text())
     assert doc["schema"] == "rerun-discovery/1"
 

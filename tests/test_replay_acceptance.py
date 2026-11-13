@@ -71,13 +71,13 @@ def test_replay_writes_one_rrd_with_joints_targets_errors_and_cameras(tmp_path: 
     rrd_verify(out)
     rows = rrd_rows(out)
     for can, joint in ((14, "revolute_11"), (15, "revolute_14")):
-        assert rows[f"/devices/can_{can}/position/real"] == N
-        assert rows[f"/devices/can_{can}/position/real.target"] == N  # q_ref is the (Ruckig) reference
+        assert rows[f"/devices/can_{can}/position_deg/real"] == N
+        assert rows[f"/devices/can_{can}/position_deg/real.target"] == N  # q_ref is the (Ruckig) reference
         assert rows[f"/devices/can_{can}/i_q/real"] == N
         assert rows[f"/devices/can_{can}/temp_c/real"] == N
-        assert rows[f"/positions/{joint}/real"] == N  # mapped to the URDF joint via bam-homed/1
-        assert rows[f"/positions/{joint}/real.target"] == N
-        assert rows[f"/tracking_errors/{joint}/real"] == N  # target - measured, per tick
+        assert rows[f"/positions_deg/{joint}/real"] == N  # mapped to the URDF joint via bam-homed/1
+        assert rows[f"/positions_deg/{joint}/real.target"] == N
+        assert rows[f"/tracking_errors_deg/{joint}/real"] == N  # target - measured, per tick
     # each camera is a video asset plus one frame reference per CSV row, on the wall clock
     for camera in ("side_d435", "overhead_d435"):
         entity = f"/devices/{camera}/video/real"
@@ -94,4 +94,4 @@ def test_replay_defaults_its_output_beside_the_evidence(tmp_path: Path):
                    timeout=300)
     out = evidence.with_suffix(".rrd")
     assert out.exists()
-    assert rrd_rows(out)["/positions/revolute_11/real"] == N
+    assert rrd_rows(out)["/positions_deg/revolute_11/real"] == N
