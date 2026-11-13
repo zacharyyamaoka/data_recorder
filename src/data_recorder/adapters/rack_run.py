@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from data_recorder import moteus
 from data_recorder.recorder import Recorder
 
 HOMED_SCHEMA = "bam-homed/1"
@@ -124,7 +125,6 @@ def parse(path: str | Path, homed: str | Path | None = DEFAULT_HOMED) -> RackRun
 def log(rec: Recorder, run: RackRun) -> None:
     """Log a parsed run into `rec`: devices, mapped joints, tracking errors, the phase lane and fault edges."""
     phase: object = None
-    fault_was: dict[int, float] = {}
     # WHY the move/sim records are merged by wall time into the sample stream: the file is then written in time order, and
     # the recording's first wall (its t = 0) is the earliest thing in it, whichever list it came from.
     extras = sorted([(m.wall, 0, m) for m in run.moves] + [(s[0], 1, s) for s in run.sim], key=lambda e: (e[0], e[1]))
@@ -147,16 +147,15 @@ def log(rec: Recorder, run: RackRun) -> None:
             if not run.moves and row.get("phase") is not None and row["phase"] != phase:
                 phase = row["phase"]
                 rec.stage(str(phase))
-            rec.device(device, **{field_name: _number(row.get(key)) for key, field_name in _MEASURED.items()})
+            measured = {field_name: _number(row.get(key)) for key, field_name in _MEASURED.items()}
+            # WHY split: 96-105 in an active mode are limiter flags, not faults (data_recorder/moteus.py); the Recorder logs a
+            # fault's rising edge as ERROR and a limiter's as WARN.
+            measured["fault"], measured["limit"] = moteus.split_fault(measured.get("fault"), measured.get("mode"))
+            rec.device(device, **measured)
             # WHY command and target are different series: q_target is what the board was sent, q_ref the Ruckig reference
             # that command was meant to follow; a tracking error is measured against the reference when there is one.
             rec.device(device, kind="command", position=_number(row.get("q_target")), velocity=_number(row.get("qd_target")))
             rec.device(device, kind="target", position=_number(row.get("q_ref")), velocity=_number(row.get("qd_ref")))
-            fault = _number(row.get("fault"))
-            if fault and not fault_was.get(can_id):
-                rec.event(f"fault {device} code {fault:g} ({row.get('phase')})", level="ERROR")
-            if fault is not None:
-                fault_was[can_id] = fault
             mapping = run.mappings.get(can_id)
             if mapping is not None:
                 _log_joint(rec, mapping, row)

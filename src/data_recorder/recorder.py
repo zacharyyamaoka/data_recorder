@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import rerun as rr
 
-from data_recorder import schema
+from data_recorder import moteus, schema
 from data_recorder.blueprint import default_blueprint
 from data_recorder.sinks import FileSink, Record, Sink
 
@@ -37,6 +37,7 @@ class Recorder:
         self._triggers: list[Callable[[str], None]] = []
         self._fired: list[str] = []
         self._fault_state: dict[str, float] = {}
+        self._limit_state: dict[str, float] = {}
         self._last_seen: dict[str, float] = {}
         self._joints: dict[str, None] = {}
         self._devices: dict[str, dict[str, None]] = {}
@@ -119,8 +120,15 @@ class Recorder:
                 if self._scalar(schema.device_path(name, field, self.domain, kind), value):
                     self._note(self._devices.setdefault(name, {}), field)
                 # WHY measured only: a fault trigger is a reading from the board, not a number someone sent or asked for.
-                if field == "fault" and kind == "measured":
-                    self._watch_fault(name, value)
+                if field == "fault" and kind == "measured" and self._watch_fault(name, value):
+                    self._emit(schema.events_path(self.domain),
+                               rr.TextLog(f"fault {name} code {float(value):g}", level=rr.TextLogLevel.ERROR))
+                # WHY a limiter is a WARN and never a trigger: the board is still running, riding a cap (moteus.py).
+                if field == "limit" and kind == "measured" and self._watch_limit(name, value):
+                    label = moteus.limit_name(value)
+                    self._emit(schema.events_path(self.domain),
+                               rr.TextLog(f"limit {name} code {float(value):g}" + (f" {label}" if label else ""),
+                                          level=rr.TextLogLevel.WARN))
             self._finish()
 
     def image(self, camera: str, data: bytes | bytearray | memoryview | np.ndarray) -> None:
@@ -253,14 +261,24 @@ class Recorder:
         self._emit(entity, rr.Scalars(number))
         return True
 
-    def _watch_fault(self, device: str, code: Any) -> None:
+    def _watch_fault(self, device: str, code: Any) -> bool:
+        """True on a rising edge (and the triggers fire)."""
         if code is None or not _finite(code):
-            return
+            return False
         # WHY a rising edge from 0/None, and None never resets it: a held fault must fire once, not on every sample, and a
         # missing reading is not a recovery.
-        if code != 0 and not self._fault_state.get(device):
+        rising = code != 0 and not self._fault_state.get(device)
+        if rising:
             self._fired.append(f"fault {device} code {code:g}")
         self._fault_state[device] = code
+        return rising
+
+    def _watch_limit(self, device: str, code: Any) -> bool:
+        if code is None or not _finite(code):
+            return False
+        rising = code != 0 and not self._limit_state.get(device)
+        self._limit_state[device] = code
+        return rising
 
     def _emit(self, entity: str, archetype: Any, static: bool = False) -> None:
         pinned = self._pinned

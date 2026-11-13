@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from data_recorder import moteus
 from data_recorder.recorder import Recorder
 
 JOINT_STATE_SCHEMA = "bam-joint-state/1"
@@ -123,10 +124,13 @@ class JointStateFileTap(_PollingTap):
                 self.stats["stale_skipped"] += 1
                 continue
             velocity = _number(board.get("qd"))
+            mode = _number(board.get("mode"))
+            # WHY split: moteus' fault register also carries limiter flags (96-105, e.g. 102 kLimitMaxTorque on every seek);
+            # only a real fault may fire a dump (data_recorder/moteus.py).
+            fault, limit = moteus.split_fault(_number(board.get("fault")), mode)
             with self.recorder.at(wall=wall):
                 self.recorder.device(f"can_{can_id}", position=position, velocity=velocity, voltage=_number(board.get("voltage")),
-                                     temp_c=_number(board.get("temp_c")), fault=_number(board.get("fault")),
-                                     mode=_number(board.get("mode")))
+                                     temp_c=_number(board.get("temp_c")), fault=fault, limit=limit, mode=mode)
                 try:
                     can = int(can_id)
                 except ValueError:
