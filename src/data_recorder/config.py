@@ -1,0 +1,165 @@
+"""Config: `rigs/<rig>.toml` loaded into frozen dataclasses. Every key has the default shown in docs/CONTRACT.md; an unknown
+key is refused by name (a typo should fail loudly), and `~` expands in every path.
+
+Deliberately imports nothing from rerun, so `data-recorder status` and `dump` stay light.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_JOINTS_FILE = "~/.local/state/bam_viewer/joints.json"
+DEFAULT_HOMED_FILE = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
+DEFAULT_DISCOVERY = "~/.cache/data-recorder/rerun.json"
+DEFAULT_OUTPUT_DIR = "/archive/datasets/bam_rig/recorder"
+
+
+class ConfigError(ValueError):
+    """The config file is wrong; the message names the key."""
+
+
+@dataclass(frozen=True)
+class LiveConfig:
+    enabled: bool = True
+    grpc_port: int = 9876
+    web_port: int = 9090
+    memory_limit: str = "2GiB"
+
+
+@dataclass(frozen=True)
+class RingConfig:
+    seconds: float = 300.0
+    after_s: float = 5.0
+
+
+@dataclass(frozen=True)
+class LowRateConfig:
+    enabled: bool = True
+    rate_hz: float = 2.0
+    image_rate_hz: float = 0.2
+    rotate_s: float = 3600.0
+    max_bytes: int = 5368709120
+
+
+@dataclass(frozen=True)
+class OutputConfig:
+    dir: Path = Path(DEFAULT_OUTPUT_DIR)
+    discovery: Path = Path(DEFAULT_DISCOVERY).expanduser()
+
+
+@dataclass(frozen=True)
+class TapConfig:
+    kind: str
+    path: Path | None = None  # bam-joint-state, jpeg-file
+    homed: Path | None = None  # bam-joint-state
+    port: int = 47800  # udp
+    camera: str = ""  # jpeg-file
+
+
+@dataclass(frozen=True)
+class DeviceConfig:
+    name: str
+    key: str
+    label: str
+
+
+@dataclass(frozen=True)
+class Config:
+    domain: str = "real"
+    rig: str = "rig"
+    live: LiveConfig = field(default_factory=LiveConfig)
+    ring: RingConfig = field(default_factory=RingConfig)
+    lowrate: LowRateConfig = field(default_factory=LowRateConfig)
+    output: OutputConfig = field(default_factory=OutputConfig)
+    taps: tuple[TapConfig, ...] = ()
+    devices: tuple[DeviceConfig, ...] = ()
+    source_path: Path | None = None
+
+    @property
+    def dumps_dir(self) -> Path:
+        return self.output.dir / "dumps"
+
+
+def _table(raw: Any, where: str, allowed: set[str]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: expected a table, got {type(raw).__name__}")
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ConfigError(f"{where}: unknown key {', '.join(repr(k) for k in unknown)} (allowed: {', '.join(sorted(allowed))})")
+    return raw
+
+
+def _path(value: Any) -> Path:
+    return Path(str(value)).expanduser()
+
+
+def _typed(raw: dict[str, Any], key: str, kind: type, where: str, default: Any) -> Any:
+    value = raw.get(key, default)
+    is_bool = isinstance(value, bool)
+    if kind is float and isinstance(value, (int, float)) and not is_bool:
+        return float(value)
+    if (kind is bool and is_bool) or (kind is not bool and isinstance(value, kind) and not is_bool):
+        return value
+    raise ConfigError(f"{where}.{key}: expected {kind.__name__}, got {value!r}")
+
+
+def _section(raw: dict[str, Any], name: str, cls: type) -> Any:
+    section = _table(raw.get(name, {}), f"[{name}]", set(cls.__dataclass_fields__))
+    defaults = cls()
+    values = {}
+    for key in cls.__dataclass_fields__:
+        default = getattr(defaults, key)
+        if key in section:
+            values[key] = _typed(section, key, type(default), f"[{name}]", default)
+    return cls(**values)
+
+
+def _tap(raw: Any, index: int) -> TapConfig:
+    where = f"[[tap]] #{index + 1}"
+    if not isinstance(raw, dict) or "kind" not in raw:
+        raise ConfigError(f"{where}: needs a 'kind'")
+    kind = raw["kind"]
+    if kind == "bam-joint-state":
+        table = _table(raw, where, {"kind", "path", "homed"})
+        return TapConfig(kind, path=_path(table.get("path", DEFAULT_JOINTS_FILE)), homed=_path(table.get("homed", DEFAULT_HOMED_FILE)))
+    if kind == "udp":
+        table = _table(raw, where, {"kind", "port"})
+        return TapConfig(kind, port=_typed(table, "port", int, where, 47800))
+    if kind == "jpeg-file":
+        table = _table(raw, where, {"kind", "camera", "path"})
+        if "camera" not in table:
+            raise ConfigError(f"{where}: jpeg-file needs 'camera'")
+        camera = str(table["camera"])
+        return TapConfig(kind, camera=camera, path=_path(table.get("path", f"~/.local/state/data-recorder/cameras/{camera}.jpg")))
+    raise ConfigError(f"{where}: unknown tap kind {kind!r} (bam-joint-state, udp, jpeg-file)")
+
+
+def _device(raw: Any, index: int) -> DeviceConfig:
+    where = f"[[device]] #{index + 1}"
+    table = _table(raw, where, {"name", "key", "label"})
+    for key in ("name", "key"):
+        if key not in table:
+            raise ConfigError(f"{where}: needs '{key}'")
+    return DeviceConfig(name=str(table["name"]), key=str(table["key"]), label=str(table.get("label", table["name"])))
+
+
+def load_config(path: str | Path) -> Config:
+    path = Path(path).expanduser()
+    with path.open("rb") as handle:
+        raw = tomllib.load(handle)
+    _table(raw, str(path), {"domain", "rig", "live", "ring", "lowrate", "output", "tap", "device"})
+    output = _table(raw.get("output", {}), "[output]", {"dir", "discovery"})
+    return Config(
+        domain=str(raw.get("domain", "real")),
+        rig=str(raw.get("rig", "rig")),
+        live=_section(raw, "live", LiveConfig),
+        ring=_section(raw, "ring", RingConfig),
+        lowrate=_section(raw, "lowrate", LowRateConfig),
+        output=OutputConfig(dir=_path(output.get("dir", DEFAULT_OUTPUT_DIR)), discovery=_path(output.get("discovery", DEFAULT_DISCOVERY))),
+        taps=tuple(_tap(tap, i) for i, tap in enumerate(raw.get("tap", []))),
+        devices=tuple(_device(dev, i) for i, dev in enumerate(raw.get("device", []))),
+        source_path=path.resolve(),
+    )

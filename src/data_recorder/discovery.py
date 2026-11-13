@@ -1,0 +1,56 @@
+"""The discovery doc RobotDx reads (`rerun-discovery/1`, agreed 2026-11-13): where the viewer is, which devices are live."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from data_recorder.config import Config
+from data_recorder.schema import device_root, viewer_url
+
+LIVE_WITHIN_S = 2.0
+WRITE_PERIOD_S = 2.0
+
+
+def build_discovery(config: Config, last_seen: dict[str, float], now: float) -> dict[str, Any]:
+    """`last_seen` maps a device name to the unix time of its newest sample; `live` is a sample within LIVE_WITHIN_S of `now`."""
+    cell_url = viewer_url(config.live.grpc_port, config.live.web_port)
+    config_arg = config.source_path or "<config.toml>"
+    devices = []
+    for device in config.devices:
+        last = last_seen.get(device.name)
+        devices.append({
+            "key": device.key,
+            "label": device.label,
+            "entity_root": device_root(device.name),
+            # WHY the cell url: Rerun 0.40's web viewer has no stable link that selects an entity; `url` is opaque to RobotDx.
+            "url": cell_url,
+            "live": last is not None and now - last <= LIVE_WITHIN_S,
+            "last_t": last,
+        })
+    return {
+        "schema": "rerun-discovery/1",
+        "updated": now,
+        "viewer_url": cell_url,
+        "cell_url": cell_url,
+        "start_cmd": f"data-recorder run --config {config_arg}",
+        "rrd_dir": str(config.dumps_dir),
+        "devices": devices,
+    }
+
+
+def write_discovery(doc: dict[str, Any], path: str | Path) -> None:
+    """Atomically: a temp file beside the target, then os.replace, so a reader never sees half a document."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w") as stream:
+            json.dump(doc, stream)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
