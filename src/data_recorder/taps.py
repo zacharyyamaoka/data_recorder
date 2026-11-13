@@ -1,0 +1,297 @@
+"""Taps: passive inputs. Each reads what a producer already publishes and logs it into a Recorder; none writes it back.
+
+WHY passive (docs/CONTRACT.md): the recorder never opens the CAN bus or a camera a run is using, and commands nothing. It reads
+files producers already write atomically, and datagrams they fire and forget.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import socket
+import threading
+import time
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from data_recorder.recorder import Recorder
+
+JOINT_STATE_SCHEMA = "bam-joint-state/1"
+HOMED_SCHEMA = "bam-homed/1"
+
+
+class _PollingTap:
+    """A thread that calls `poll_once` every `interval_s`; a poll that raises is counted, never fatal."""
+
+    def __init__(self, interval_s: float) -> None:
+        self.interval_s = interval_s
+        self.stats: dict[str, int] = {"polls": 0, "errors": 0, "samples": 0}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def poll_once(self) -> int:
+        raise NotImplementedError
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name=type(self).__name__, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.stats["samples"] += self.poll_once()
+            except Exception:  # noqa: BLE001 - a tap never raises out of its thread
+                self.stats["errors"] += 1
+            self._stop.wait(self.interval_s)
+
+
+def _parse_utc(text: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+class JointStateFileTap(_PollingTap):
+    """Polls `bam-joint-state/1` (bam_live_viewer/docs/SEAM.md) and logs each board whose `stamp_utc` changed.
+
+    Parsed here, never through bam_live_viewer or bam_rack_twin: leaves do not import each other. With a `bam-homed/1` file it
+    also logs the URDF joint: `sign * (board_rad - zero_board_rad) + joint_at_zero_rad`.
+    """
+
+    def __init__(self, path: str | Path, recorder: Recorder, homed: str | Path | None = None, interval_s: float = 0.02,
+                 stale_after_s: float = 5.0) -> None:
+        super().__init__(interval_s)
+        self.path = Path(path)
+        self.homed = Path(homed) if homed else None
+        self.recorder = recorder
+        self.stale_after_s = stale_after_s
+        self._stamps: dict[str, str] = {}
+        self._homed_key: tuple[int, int] | None = None
+        self._homed_by_can: dict[int, list[tuple[str, float, float, float]]] = {}
+        self.stats.update({"missing": 0, "invalid": 0, "stale_skipped": 0})
+
+    def poll_once(self) -> int:
+        """Log every board that has a new stamp; return how many."""
+        self.stats["polls"] += 1
+        document = self._read_json(self.path)
+        if document is None:
+            return 0
+        boards = document.get("boards") if isinstance(document, dict) and document.get("schema") == JOINT_STATE_SCHEMA else None
+        if not isinstance(boards, dict):
+            self.stats["invalid"] += 1
+            return 0
+        self._load_homed()
+        logged = 0
+        for can_id, board in boards.items():
+            if not isinstance(board, dict):
+                self.stats["invalid"] += 1
+                continue
+            stamp = board.get("stamp_utc")
+            first_sight = can_id not in self._stamps
+            if stamp is None or self._stamps.get(can_id) == stamp:
+                continue
+            self._stamps[can_id] = stamp
+            wall = _parse_utc(stamp)
+            position = _number(board.get("board_rad"))
+            if wall is None or position is None:
+                self.stats["invalid"] += 1
+                continue
+            # WHY skip a stale first sight: the publisher keeps every board it ever wrote, so a rig that is idle shows hours-old
+            # angles. Logging them would invent a sample at a time nothing was running.
+            if first_sight and time.time() - wall > self.stale_after_s:
+                self.stats["stale_skipped"] += 1
+                continue
+            velocity = _number(board.get("qd"))
+            with self.recorder.at(wall=wall):
+                self.recorder.device(f"can_{can_id}", position=position, velocity=velocity, voltage=_number(board.get("voltage")),
+                                     temp_c=_number(board.get("temp_c")), fault=_number(board.get("fault")),
+                                     mode=_number(board.get("mode")))
+                try:
+                    can = int(can_id)
+                except ValueError:
+                    can = None
+                for joint, sign, zero, at_zero in self._homed_by_can.get(can, []):  # type: ignore[arg-type]
+                    self.recorder.joints({joint: sign * (position - zero) + at_zero},
+                                         velocities={joint: None if velocity is None else sign * velocity})
+            logged += 1
+        return logged
+
+    def _read_json(self, path: Path) -> Any:
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            self.stats["missing"] += 1
+        except (OSError, ValueError):
+            self.stats["invalid"] += 1
+        return None
+
+    def _load_homed(self) -> None:
+        if self.homed is None:
+            return
+        try:
+            info = self.homed.stat()
+        except OSError:
+            self._homed_key, self._homed_by_can = None, {}
+            return
+        key = (info.st_mtime_ns, info.st_size)
+        if key == self._homed_key:
+            return
+        self._homed_key = key
+        document = self._read_json(self.homed)
+        by_can: dict[int, list[tuple[str, float, float, float]]] = {}
+        entries = document.get("joints") if isinstance(document, dict) and document.get("schema") == HOMED_SCHEMA else None
+        for joint, entry in (entries or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            zero, at_zero, sign = _number(entry.get("zero_board_rad")), _number(entry.get("joint_at_zero_rad")), _number(entry.get("sign"))
+            can = entry.get("can_id")
+            if zero is None or at_zero is None or sign not in (1.0, -1.0) or not isinstance(can, int):
+                continue
+            by_can.setdefault(can, []).append((joint, sign, zero, at_zero))
+        self._homed_by_can = by_can
+
+
+class JpegFileTap(_PollingTap):
+    """Polls a latest-frame file its producer writes atomically; a new mtime logs the frame as `image(camera, bytes)`."""
+
+    def __init__(self, path: str | Path, camera: str, recorder: Recorder, interval_s: float = 0.1) -> None:
+        super().__init__(interval_s)
+        self.path = Path(path)
+        self.camera = camera
+        self.recorder = recorder
+        self._mtime_ns: int | None = None
+        self.stats.update({"missing": 0, "invalid": 0})
+
+    def poll_once(self) -> int:
+        self.stats["polls"] += 1
+        try:
+            mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            self.stats["missing"] += 1
+            return 0
+        if mtime_ns == self._mtime_ns:
+            return 0
+        try:
+            data = self.path.read_bytes()
+        except OSError:
+            self.stats["missing"] += 1
+            return 0
+        self._mtime_ns = mtime_ns
+        # WHY check the markers: a frame read while its producer is mid-write would log a torn image into the ring.
+        is_jpeg = data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
+        is_png = data[:8] == b"\x89PNG\r\n\x1a\n"
+        if not (is_jpeg or is_png):
+            self.stats["invalid"] += 1
+            return 0
+        with self.recorder.at(wall=mtime_ns / 1e9):
+            self.recorder.image(self.camera, data)
+        return 1
+
+
+class UdpTap:
+    """Receives wire `data-recorder-tap/1` on 127.0.0.1:<port> and logs it. A `control` datagram goes to `on_control`."""
+
+    def __init__(self, port: int, recorder: Recorder, on_control: Callable[[dict], None] | None = None,
+                 host: str = "127.0.0.1") -> None:
+        self.address = (host, port)
+        self.recorder = recorder
+        self.on_control = on_control
+        self.stats: dict[str, int] = {"datagrams": 0, "bad": 0, "unknown_stream": 0, "errors": 0}
+        self._stop = threading.Event()
+        self._socket: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Bind now (a port already in use is a configuration error, and raises here), then receive on a thread."""
+        if self._thread is not None:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            sock.bind(self.address)
+        except OSError:
+            sock.close()
+            raise
+        sock.settimeout(0.2)
+        self._socket = sock
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="UdpTap", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
+
+    def _run(self) -> None:
+        assert self._socket is not None
+        while not self._stop.is_set():
+            try:
+                payload = self._socket.recv(65535)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                self.handle(payload)
+            except Exception:  # noqa: BLE001 - one bad datagram never stops the tap
+                self.stats["errors"] += 1
+
+    def handle(self, payload: bytes) -> None:
+        self.stats["datagrams"] += 1
+        try:
+            message = json.loads(payload)
+        except ValueError:
+            message = None
+        if not isinstance(message, dict) or message.get("v") != 1:
+            self.stats["bad"] += 1
+            return
+        stream = message.get("stream")
+        rec = self.recorder
+        if stream == "control":
+            if self.on_control is not None:
+                self.on_control(message)
+            return
+        wall = _number(message.get("wall"))
+        with rec.at(wall=wall) if wall is not None else contextlib.nullcontext():
+            if stream == "joints":
+                rec.joints(message.get("positions"), kind=str(message.get("kind") or "measured"),
+                           velocities=message.get("velocities"), efforts=message.get("efforts"), currents=message.get("currents"))
+            elif stream == "device":
+                rec.device(str(message["device"]), **(message.get("fields") or {}))
+            elif stream == "stage":
+                rec.stage(str(message["name"]))
+            elif stream == "flag":
+                rec.flag(str(message["name"]), bool(message.get("value")))
+            elif stream == "event":
+                rec.event(str(message.get("text", "")), level=str(message.get("level") or "INFO"))
+            elif stream == "fault":
+                rec.fault(str(message["device"]), message.get("code", 0), str(message.get("message") or ""))
+            else:
+                self.stats["unknown_stream"] += 1
+
