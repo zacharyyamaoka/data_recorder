@@ -1,4 +1,4 @@
-"""`data-recorder run | dump | status`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
+"""`data-recorder run | dump | status | import`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
 
 from __future__ import annotations
 
@@ -24,8 +24,17 @@ def main(argv: list[str] | None = None) -> int:
     dump.add_argument("--port", type=int, default=47800)
     status = commands.add_parser("status", help="discovery doc freshness, devices and the last dumps")
     status.add_argument("--discovery", default=DEFAULT_DISCOVERY)
+    imports = commands.add_parser("import", help="turn a producer's files into one .rrd (see README: Replays from files)")
+    sources = imports.add_subparsers(dest="source", required=True)
+    rack = sources.add_parser("rack-run", help="a Sim to Real rack-run evidence JSON")
+    rack.add_argument("path", help="claw_jog / wrist_home_v1 / wrist_bringup / wrist_burnin / wrist_ab JSON")
+    rack.add_argument("-o", "--out", help="output .rrd (default: beside the JSON)")
+    rack.add_argument("--homed", default=None, help="bam-homed/1 file (default: the latest homed record under /archive)")
+    pick = sources.add_parser("pick-loop", help="a full-arm twin pick-loop run directory")
+    pick.add_argument("path", help="the run directory (commands.npz, timeline.npz, wrist.npz, attempts.jsonl)")
+    pick.add_argument("-o", "--out", help="output .rrd (default: <dir>/<dir name>.rrd)")
     args = parser.parse_args(argv)
-    return {"run": _run, "dump": _dump, "status": _status}[args.command](args)
+    return {"run": _run, "dump": _dump, "status": _status, "import": _import}[args.command](args)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -49,6 +58,19 @@ def _run(args: argparse.Namespace) -> int:
         pass
     print("stopping (pending dumps are written first)")
     service.stop()
+    return 0
+
+
+def _import(args: argparse.Namespace) -> int:
+    if args.source == "rack-run":
+        from data_recorder.adapters import rack_run
+
+        out = rack_run.convert(args.path, args.out, **({"homed": args.homed} if args.homed else {}))
+    else:
+        from data_recorder.adapters import pick_loop
+
+        out = pick_loop.convert(args.path, args.out)
+    print(f"wrote {out}")
     return 0
 
 
