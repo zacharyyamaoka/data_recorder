@@ -17,7 +17,20 @@ from collections.abc import Sequence
 from pathlib import Path
 
 LOOPBACK = "127.0.0.1"
-DEFAULT_LIVE_URL = f"rerun+http://{LOOPBACK}:9876/proxy"
+DEFAULT_LIVE_URL = f"rerun+http://{LOOPBACK}:9877/proxy"
+DISCOVERY = Path("~/.cache/data-recorder/rerun.json").expanduser()
+
+
+def live_url(discovery: Path = DISCOVERY) -> str:
+    """The running recorder's gRPC proxy, read from its discovery doc (so a port move never strands this command)."""
+    try:
+        import json
+        from urllib.parse import parse_qs, urlparse
+
+        cell = json.loads(discovery.read_text())["cell_url"]
+        return parse_qs(urlparse(cell).query)["url"][0]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return DEFAULT_LIVE_URL
 
 
 def rerun_binary() -> str:
@@ -42,10 +55,34 @@ def viewer_command(files: Sequence[str | Path] = (), *, live_url: str = DEFAULT_
     return command + ["--connect", live_url]
 
 
-def open_viewer(files: Sequence[str | Path] = (), *, live_url: str = DEFAULT_LIVE_URL) -> subprocess.Popen:
-    """Start the viewer detached (its own session), so the command that asked for it returns at once."""
+def open_viewer(files: Sequence[str | Path] = (), *, live_url: str = DEFAULT_LIVE_URL, confirm_s: float = 8.0,
+                log: Path | None = None) -> tuple[subprocess.Popen, str]:
+    """Start a NEW viewer detached (its own session) and confirm it came up with its own server.
+
+    Returns (process, "127.0.0.1:<port>" of its server). Raises RuntimeError when it exits early or says another viewer is
+    running. WHY confirm: Zach saw "another thing is already open but I cannot see it" (2026-11-13); a launch must either
+    show a window or say why it did not."""
+    import re
+    import tempfile
+    import time
+
     missing = [str(path) for path in files if not Path(path).exists()]
     if missing:
         raise FileNotFoundError(f"no such recording: {', '.join(missing)}")
-    return subprocess.Popen(viewer_command(files, live_url=live_url), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True)
+    log = log or Path(tempfile.gettempdir()) / f"data-recorder-view-{int(time.time() * 1000)}.log"
+    handle = log.open("w")
+    process = subprocess.Popen(viewer_command(files, live_url=live_url), stdin=subprocess.DEVNULL, stdout=handle,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    handle.close()
+    deadline = time.monotonic() + confirm_s
+    while time.monotonic() < deadline:
+        text = re.sub(r"\x1b\[[0-9;]*m", "", log.read_text(errors="replace"))
+        if "already running" in text:
+            raise RuntimeError(f"rerun handed the data to another viewer instead of opening one (log: {log})")
+        match = re.search(r"Listening for gRPC connections on (\S+):(\d+)", text)
+        if match:
+            return process, f"{match.group(1)}:{match.group(2)}"
+        if process.poll() is not None:
+            raise RuntimeError(f"the viewer exited with {process.returncode} (log: {log})")
+        time.sleep(0.1)
+    return process, "unconfirmed (still starting)"

@@ -24,7 +24,7 @@ JOINT_FIELDS = {"positions": "positions", "velocities": "velocities", "efforts":
 KINDS = ("measured", "target", "command")  # what a series is: the reading, the reference it should follow, what was sent
 AXIS_LENGTH = 0.1  # metres: the triad drawn at every pose, as robot_msgs does
 
-DEFAULT_GRPC_PORT = 9876
+DEFAULT_GRPC_PORT = 9877  # NOT 9876, Rerun's default: a bare `rerun file.rrd` would stream into it (config.py WHY)
 DEFAULT_WEB_PORT = 9090
 DEFAULT_UDP_PORT = 47800
 LOOPBACK = "127.0.0.1"

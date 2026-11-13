@@ -139,7 +139,7 @@ class LiveSink(Sink):
     close(), so a crashed recorder never leaves a viewer server behind.
     """
 
-    def __init__(self, grpc_port: int = 9876, web_port: int = 9090, memory_limit: str = "2GiB", *,
+    def __init__(self, grpc_port: int = 9877, web_port: int = 9090, memory_limit: str = "2GiB", *,
                  start_timeout_s: float = 15.0) -> None:
         self.grpc_port = grpc_port
         self.web_port = web_port

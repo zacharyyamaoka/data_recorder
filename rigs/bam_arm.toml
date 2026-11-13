@@ -5,7 +5,7 @@ rig = "bam-arm"
 
 [live]
 enabled = true
-grpc_port = 9876
+grpc_port = 9877   # NOT Rerun's default 9876: a bare `rerun file.rrd` would stream into the live server (Zach, 21:00Z)
 web_port = 9090
 memory_limit = "1GiB"
 

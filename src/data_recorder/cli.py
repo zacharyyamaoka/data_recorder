@@ -26,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--discovery", default=DEFAULT_DISCOVERY)
     view = commands.add_parser("view", help="open Rerun's native viewer, bound to localhost: live (no files) or on .rrd files")
     view.add_argument("files", nargs="*", help=".rrd files to open (none: the live recorder)")
-    view.add_argument("--url", default=None, help="live gRPC proxy (default: rerun+http://127.0.0.1:9876/proxy)")
+    view.add_argument("--url", default=None, help="live gRPC proxy (default: read from the discovery doc)")
     imports = commands.add_parser("import", help="turn a producer's files into one .rrd (see README: Replays from files)")
     sources = imports.add_subparsers(dest="source", required=True)
     rack = sources.add_parser("rack-run", help="a Sim to Real rack-run evidence JSON")
@@ -41,15 +41,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _view(args: argparse.Namespace) -> int:
-    from data_recorder.viewer import DEFAULT_LIVE_URL, open_viewer
+    from data_recorder.viewer import live_url, open_viewer
 
+    url = args.url or live_url()
     try:
-        process = open_viewer(args.files, live_url=args.url or DEFAULT_LIVE_URL)
-    except FileNotFoundError as error:
+        process, server = open_viewer(args.files, live_url=url)
+    except (FileNotFoundError, RuntimeError) as error:
         print(f"data-recorder: {error}", file=sys.stderr)
         return 1
-    what = ", ".join(args.files) if args.files else (args.url or DEFAULT_LIVE_URL)
-    print(f"viewer opening on {what} (pid {process.pid}, its own server on 127.0.0.1, free port)")
+    what = ", ".join(args.files) if args.files else f"the live recorder ({url})"
+    print(f"viewer window opened on {what}: pid {process.pid}, its own server on {server}")
     return 0
 
 

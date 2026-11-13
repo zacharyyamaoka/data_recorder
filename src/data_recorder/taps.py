@@ -287,7 +287,13 @@ class UdpTap:
                 rec.joints(message.get("positions"), kind=str(message.get("kind") or "measured"),
                            velocities=message.get("velocities"), efforts=message.get("efforts"), currents=message.get("currents"))
             elif stream == "device":
-                rec.device(str(message["device"]), **(message.get("fields") or {}))
+                fields = dict(message.get("fields") or {})
+                # WHY: a moteus producer sends the raw fault register; 96-105 in an active mode are limiter flags, not faults
+                # (the wrist_ab runner's UDP tap fired false dumps on code 102 at 12:43-12:44). Only fault + mode together
+                # are read as moteus; a producer that sends a fault without a mode means a fault.
+                if "fault" in fields and fields.get("mode") is not None and "limit" not in fields:
+                    fields["fault"], fields["limit"] = moteus.split_fault(fields["fault"], fields["mode"])
+                rec.device(str(message["device"]), **fields)
             elif stream == "stage":
                 rec.stage(str(message["name"]))
             elif stream == "flag":

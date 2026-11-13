@@ -24,7 +24,9 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class LiveConfig:
     enabled: bool = True
-    grpc_port: int = 9876
+    # WHY not 9876 (Rerun's default): any bare `rerun file.rrd` finds a server on 9876, says "another viewer is already
+    # running" and streams into it invisibly. That happened to Zach at 20:58Z: a replay went into the live server.
+    grpc_port: int = 9877
     web_port: int = 9090
     memory_limit: str = "2GiB"
 
