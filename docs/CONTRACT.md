@@ -1,0 +1,152 @@
+# data_recorder — contract (frozen 2026-11-13)
+
+A drop-in black box that records a robot's live streams, ROS-bag style, into **Rerun**, so the same
+viewer shows the live robot, a replay of a fault, and a sim run. Read this before changing anything
+that another process reads or writes. `tests/test_acceptance.py` pins it; builders never edit that file.
+
+## Why it is shaped like this
+
+- **Rerun is the viewer, never ours.** Zach, 2026-11-11: "a great stock viewer we should use and avoid
+  reinventing the wheel". Rerun was picked for inspection in the Oct 24 bake-off. Viser stays the live 3D cockpit,
+  and Rerun is replay and analysis. The pin is `rerun-sdk==0.40.0`, the same as robot_msgs and bam-trackio, because an
+  `.rrd` needs a viewer at least as new as the SDK that wrote it.
+- **Flight recorder, not a start/stop recorder.** DP-164, Zach: "You can only save data retrospectively
+  if you have already recorded it!" A full-density ring buffer holds the last N seconds. A fault or a
+  `dump` writes it to an `.rrd`, and a low-rate log runs always on.
+- **Passive.** The recorder never opens the CAN bus. It never opens a camera that a run uses, and never commands
+  anything. It reads what producers publish (files they already write, or fire-and-forget datagrams).
+- **One schema, one adapter per producer.** Real, kinematic sim and MuJoCo runs log the same entity paths
+  under their own `domain`, so they overlay in one plot per joint. Never a second schema.
+
+## Entity schema `data-recorder/1`
+
+Paths follow robot_msgs.viz.rerun's `/<field>/<column>/<name>` layout, so a recording overlays with
+`robot_msgs` `.show()` / traj_compare dashboards. `<series>` is `<domain>` for measured values and
+`<domain>.<kind>` for `target` / `command`. For example, `real`, `real.command`, `mujoco` and `kin.target`.
+Every name segment goes through `robot_msgs.viz.rerun.path_part`.
+
+| What | Entity path | Archetype |
+|---|---|---|
+| joint position / velocity / effort / current | `/positions/<joint>/<series>`, `/velocities/…`, `/efforts/…`, `/currents/…` | `Scalars` |
+| a device's raw field (board angle, i_q, V, °C, fault code, mode) | `/devices/<device>/<field>/<domain>` | `Scalars` |
+| a camera frame | `/devices/<camera>/image/<domain>` | `EncodedImage` (JPEG/PNG bytes) or `Image` (H×W×3 uint8 RGB) |
+| a stage / state transition | `/stage/<domain>` | `StateChange(state=name)` |
+| a per-step boolean (collision, contact, grasped) | `/flags/<name>/<domain>` | `StateChange(state=name or "no <name>")` |
+| notes, warnings, faults | `/events/<domain>` | `TextLog` (fault → level ERROR) |
+| a pose (tool, object) | `/world/<domain>/<name>` | `Transform3D` + axes |
+
+Joints use URDF joint names (bam_fb_v2: `revolute_3` J1, `revolute_6` J2, `revolute_7` C1, wrist
+`revolute_11/14/17`, claw `revolute_5`). Devices use rig names from the config (`can_17`, `overhead_d435`,
+`obsbot`). Units are SI: rad, rad/s, N·m, A, V, °C. Degrees exist only on screen.
+
+**Timelines:** `t` is a duration in seconds since the recording started, the same as robot_msgs' `t`. `wall` is a
+timestamp (unix seconds) on live data. `step` is a sequence for sims that have one. Recording properties
+carry `schema`, `domain`, `episode` and `source`. Application id: `data_recorder`.
+
+## Library API (`from data_recorder import Recorder`)
+
+```python
+rec = Recorder(domain="real", episode=None, sinks=[...])      # live service builds this from a config
+rec = Recorder.to_file("run.rrd", domain="mujoco", episode="pick-0007")   # offline adapter: one call
+rec.set_time(t_s, step=None, wall=None)       # optional; default t = now - start, wall = now
+rec.joints({"revolute_5": 0.31}, kind="measured", velocities=None, efforts=None, currents=None)
+rec.device("can_17", position=0.31, velocity=0.0, voltage=36.5, temp_c=31.0, fault=0, mode=10, i_q=0.2)
+rec.image("obsbot", jpeg_bytes_or_rgb_array)
+rec.stage("homing:touch")
+rec.flag("collision", True)
+rec.event("text", level="INFO")               # INFO | WARN | ERROR
+rec.fault("can_17", code=33, message="")      # also logs the device's fault field and an ERROR event
+rec.pose("tool", xyz=(x, y, z), quat_xyzw=(0, 0, 0, 1))
+rec.close()                                   # also a context manager
+```
+
+- `set_time` with only `wall` sets `t = wall - (first wall seen)`; with neither, both come from the clock.
+- `None` values are skipped, never logged as NaN. A non-finite number is skipped and counted.
+- **A fault trigger fires on a rising edge**: `fault(...)` with a non-zero code, or `device(..., fault=k)`
+  with `k != 0` where that device's previous fault was `0`/`None`. Listeners registered with
+  `rec.on_trigger(callback)` get `callback(reason: str)`, for example `"fault can_17 code 33"`.
+
+## Sinks
+
+- `FileSink(path)` writes every record to one `.rrd`.
+- `LiveSink(grpc_port=9876, web_port=9090, memory_limit="2GiB")` runs `serve_grpc` plus `serve_web_viewer(open_browser=False)`
+  on 127.0.0.1. The viewer URL is `http://127.0.0.1:9090/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A9876%2Fproxy`.
+  It never opens a browser or window.
+- `RingSink(seconds=300)` holds full-density records whose `wall` is within `seconds` of the newest one.
+  Static records (blueprint, properties) are kept apart and never evicted. `dump(path, reason)` writes
+  the static records plus everything held, with the original timelines, to a new `.rrd` and returns the path.
+- `LowRateSink(dir, rate_hz=2.0, image_rate_hz=0.2, rotate_s=3600, max_bytes=5 GiB)` is always on. It keeps
+  at most `rate_hz` records per entity per second (`image_rate_hz` for images). `StateChange` and `TextLog` records are
+  always kept. It rotates to a new file every `rotate_s`. When the directory passes `max_bytes`, it deletes the oldest of
+  **its own** segment files (pattern `lowrate_*.rrd`) and nothing else.
+
+## Service (`data-recorder run --config rigs/bam_arm.toml`)
+
+Taps → `Recorder(domain=…, sinks=[LiveSink, RingSink, LowRateSink])` → discovery doc. On a trigger, the
+service waits `after_s` (default 5 s) so the dump includes the aftermath, then dumps. Triggers in that window
+coalesce into one dump. Dumps land in `<output.dir>/dumps/<YYYY-MM-DD>/dump_<HHMMSS>_<slug>.rrd`, and one JSON line
+per dump is appended to `<output.dir>/dumps/index.jsonl` (`{"path", "reason", "wall", "seconds"}`).
+
+### Taps (inputs; each reads, none writes what it reads)
+
+- `bam-joint-state`: polls `~/.local/state/bam_viewer/joints.json` (`bam-joint-state/1`, bam_live_viewer/docs/SEAM.md)
+  at 50 Hz. For each board whose `stamp_utc` changed, it logs `device("can_<id>", position=board_rad, velocity=qd,
+  voltage, temp_c, fault, mode)` at `wall = board stamp`. If `bam-homed/1` (`homed` path) has an entry for that CAN id with a
+  zero, it also logs `joints({urdf_joint: sign*(board_rad - zero_board_rad) + joint_at_zero_rad}, velocities=sign*qd)`.
+  A missing or invalid file is counted and skipped, never raised.
+- `udp`: binds `127.0.0.1:<port>` (default 47800) and receives wire `data-recorder-tap/1` (below).
+- `jpeg-file`: polls a latest-frame file (`path`, written atomically by its producer). When its mtime changes it logs
+  `image(camera, bytes)`.
+
+### Wire `data-recorder-tap/1` (producer → recorder, one JSON object per UDP datagram)
+
+```json
+{"v":1,"stream":"joints","wall":1763060000.12,"kind":"command","positions":{"revolute_5":0.1},"velocities":null,"efforts":null}
+{"v":1,"stream":"device","wall":1763060000.12,"device":"can_17","fields":{"position":0.3,"i_q":0.2,"fault":0}}
+{"v":1,"stream":"stage","wall":1763060000.12,"name":"homing:touch"}
+{"v":1,"stream":"flag","wall":1763060000.12,"name":"collision","value":true}
+{"v":1,"stream":"event","wall":1763060000.12,"text":"…","level":"WARN"}
+{"v":1,"stream":"fault","wall":1763060000.12,"device":"can_17","code":33,"message":"…"}
+{"v":1,"stream":"control","op":"dump","reason":"manual"}
+```
+
+A producer sends this with `data_recorder.tap.Publisher(port=47800)`, which is stdlib only. Importing it never imports rerun. It
+never raises, never blocks, and drops a datagram when nobody listens. A producer that would rather not depend on
+data_recorder sends the same JSON with five lines of `socket`. Unknown `stream` values are counted and skipped.
+
+### Discovery doc for RobotDx (agreed with RobotDx Agent 2026-11-13)
+
+`~/.cache/data-recorder/rerun.json`, written atomically every 2 s while the service runs:
+
+```json
+{"schema":"rerun-discovery/1","updated":1763060000.0,"viewer_url":"http://127.0.0.1:9090/?url=…","cell_url":"…",
+ "start_cmd":"data-recorder run --config /home/bam/data_recorder/rigs/bam_arm.toml","rrd_dir":"…/dumps",
+ "devices":[{"key":"moteus:FDA81D29/can:17","label":"claw (CAN 17)","entity_root":"/devices/can_17","url":"…","live":true,"last_t":1763060000.0}]}
+```
+
+`live` means a sample for that device arrived within 2 s, and `last_t` is the unix time of the last sample (null if none). `url` is opaque
+to RobotDx. It is the device-focused link if the 0.40 web viewer supports one, else `cell_url`.
+
+### CLI
+
+- `data-recorder run --config <toml>` runs the service in the foreground (Ctrl-C to stop).
+- `data-recorder dump [--reason TEXT] [--port 47800]` asks a running service to dump now (control datagram).
+- `data-recorder status` prints the discovery doc's freshness, the devices, and the last dumps.
+
+### Config (`rigs/<rig>.toml`)
+
+```toml
+domain = "real"
+rig = "bam-arm"                       # the discovery doc's rig:<name>
+[live]    enabled = true, grpc_port = 9876, web_port = 9090, memory_limit = "2GiB"
+[ring]    seconds = 300, after_s = 5.0
+[lowrate] enabled = true, rate_hz = 2.0, image_rate_hz = 0.2, rotate_s = 3600, max_bytes = 5368709120
+[output]  dir = "/archive/datasets/bam_rig/recorder", discovery = "~/.cache/data-recorder/rerun.json"
+[[tap]]   kind = "bam-joint-state", path = "~/.local/state/bam_viewer/joints.json", homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
+[[tap]]   kind = "udp", port = 47800
+[[tap]]   kind = "jpeg-file", camera = "obsbot", path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
+[[device]] name = "can_17", key = "moteus:FDA81D29/can:17", label = "claw (CAN 17)"
+```
+
+(Written one table per line here for brevity; the real file is normal multi-line TOML.) `~` expands. Every key
+has the default shown; an unknown key is refused with its name (a typo should fail loudly).

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "data-recorder"
+version = "0.1.0"
+description = "Drop-in flight recorder for robot streams: live Rerun view, a full-density ring dumped on a fault, an always-on low-rate log."
+requires-python = ">=3.11"
+authors = [{ name = "Zach Yamaoka" }]
+# WHY robot-msgs[rerun]: one Rerun pin (rerun-sdk 0.40.0) shared with robot_msgs and bam-trackio, so every .rrd this writes
+# opens in the same viewer as robot_msgs' .show() and the trackio replays; and path_part() keeps entity names identical.
+dependencies = ["robot-msgs[rerun]", "numpy>=1.26"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+data-recorder = "data_recorder.cli:main"
+
+[tool.uv.sources]
+robot-msgs = { path = "/home/bam/robot_msgs", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/data_recorder"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
