@@ -98,13 +98,14 @@ class Recorder:
     def joints(self, positions: Mapping[str, float | None] | None = None, kind: str = "measured",
                velocities: Mapping[str, float | None] | None = None, efforts: Mapping[str, float | None] | None = None,
                currents: Mapping[str, float | None] | None = None,
-               tracking_errors: Mapping[str, float | None] | None = None) -> None:
-        """`tracking_errors` is target - measured (rad), logged at `/tracking_errors/<joint>/<series>` like the other fields."""
+               tracking_errors: Mapping[str, float | None] | None = None, domain: str | None = None) -> None:
+        """`tracking_errors` is target - measured (rad), logged at `/tracking_errors/<joint>/<series>` like the other fields.
+        `domain` overrides the recorder's own for this call (a sim's joint values beside the real ones: `/positions/<joint>/sim`)."""
         with self._lock:
             for field, values in (("positions", positions), ("velocities", velocities), ("efforts", efforts),
                                   ("currents", currents), ("tracking_errors", tracking_errors)):
                 for joint, value in (values or {}).items():
-                    if self._scalar(schema.joint_path(field, joint, self.domain, kind), value) and field == "positions":
+                    if self._scalar(schema.joint_path(field, joint, domain or self.domain, kind), value) and field == "positions":
                         self._note(self._joints, joint)
             self._finish()
 
@@ -160,6 +161,12 @@ class Recorder:
                 with self.at(wall=float(frame_walls[0])):
                     self.event(f"video {camera}: {len(in_video_nanos)} frames in the file, {len(frame_walls)} wall times; "
                                f"paired the first {count}", level="WARN")
+            self._finish()
+
+    def metric(self, name: str, value: float | None) -> None:
+        """A named scalar for the run or a move (a cost J, an RMS error): `/metrics/<name>/<domain>`."""
+        with self._lock:
+            self._scalar(schema.metric_path(name, self.domain), value)
             self._finish()
 
     def stage(self, name: str) -> None:

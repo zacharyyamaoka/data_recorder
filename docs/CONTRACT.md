@@ -30,6 +30,7 @@ Every name segment goes through `robot_msgs.viz.rerun.path_part`.
 | joint position / velocity / effort / current | `/positions/<joint>/<series>`, `/velocities/…`, `/efforts/…`, `/currents/…` | `Scalars` |
 | a joint's tracking error (target − measured, rad) | `/tracking_errors/<joint>/<series>` | `Scalars` |
 | a device's raw field (board angle, i_q, V, °C, fault code, mode) | `/devices/<device>/<field>/<series>` (`real` measured, `real.target` the reference, `real.command` what was sent) | `Scalars` |
+| a named run or move metric (cost J, RMS error) | `/metrics/<name>/<domain>` | `Scalars` |
 | a camera frame | `/devices/<camera>/image/<domain>` | `EncodedImage` (JPEG/PNG bytes) or `Image` (H×W×3 uint8 RGB) |
 | a camera's recorded video | `/devices/<camera>/video/<domain>` | static `AssetVideo` plus one `VideoFrameReference` per frame at that frame's wall time |
 | a stage / state transition | `/stage/<domain>` | `StateChange(state=name)` |
@@ -54,6 +55,8 @@ rec.set_time(t_s, step=None, wall=None)       # optional; default t = now - star
 rec.joints({"revolute_5": 0.31}, kind="measured", velocities=None, efforts=None, currents=None, tracking_errors=None)
 rec.device("can_17", position=0.31, velocity=0.0, voltage=36.5, temp_c=31.0, fault=0, mode=10, i_q=0.2)
 rec.device("can_17", kind="command", position=0.30)       # kind: "measured" | "target" | "command" -> real, real.target, real.command
+rec.metric("J", 1.2)                                      # /metrics/J/<domain>
+rec.joints({"revolute_11": 0.3}, domain="sim")            # one-call domain override: lands at /positions/revolute_11/sim
 rec.image("obsbot", jpeg_bytes_or_rgb_array)
 rec.video("side_d435", "side.mp4", frame_walls)           # frame_walls[i] = unix wall time of the i-th frame (from the camera's CSV)
 rec.stage("homing:touch")

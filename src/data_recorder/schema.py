@@ -55,6 +55,10 @@ def video_path(camera: str, domain: str) -> str:
     return f"{device_root(camera)}/video/{path_part(domain)}"
 
 
+def metric_path(name: str, domain: str) -> str:
+    return f"/metrics/{path_part(name)}/{path_part(domain)}"
+
+
 def stage_path(domain: str) -> str:
     return f"/stage/{path_part(domain)}"
 
