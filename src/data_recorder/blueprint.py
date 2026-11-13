@@ -97,10 +97,12 @@ GHOST_RGBA = (125, 140, 175, round(0.22 * 255))
 
 
 OVERLAY_TITLE = "{camera} · twin overlay (anchored on L2 strip)"
+OVERLAY_TITLE_LABELLED = "{camera} · twin overlay · {label}"  # below the trusted bar: the measured error, in the title
 
 
 def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: Collection[str] = (),
-                     ghost_paths: Collection[str] = (), arm_name: str = "arm", overlays: Collection[str] = ()) -> Callable[..., Any]:
+                     ghost_paths: Collection[str] = (), arm_name: str = "arm", overlays: Collection[str] = (),
+                     overlay_labels: Mapping[str, str] | None = None) -> Callable[..., Any]:
     """The "A->B review" layout as a `Recorder(blueprint=...)` callable: the recorder passes it (joints, devices, cameras, videos).
 
         top     one 2D view per video (a camera in `overlays` gets its twin overlay view beside it), and the arm's 3D view
@@ -151,7 +153,9 @@ def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: 
             if camera is not None:
                 # WHY beside its camera: the raw frame and the twin over it share one row and one time cursor, so the eye goes
                 # straight from "what the camera saw" to "where the twin disagrees".
-                top.append(rrb.Spatial2DView(origin=f"{device_root(camera)}/overlay", name=OVERLAY_TITLE.format(camera=camera)))
+                label = (overlay_labels or {}).get(camera)
+                title = OVERLAY_TITLE_LABELLED.format(camera=camera, label=label) if label else OVERLAY_TITLE.format(camera=camera)
+                top.append(rrb.Spatial2DView(origin=f"{device_root(camera)}/overlay", name=title))
         if urdf:
             # WHY hidden, not excluded (Zach via W1, 2026-11-13): the collision boxes outline every link and bury the visual
             # meshes; they stay in the view's tree one eye-click away.

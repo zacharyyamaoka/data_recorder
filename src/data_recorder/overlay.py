@@ -40,6 +40,8 @@ ARCHIVE = Path("/archive/datasets/bam_rig")
 DEFAULT_INVENTORY = ARCHIVE / "rack_2026-11-13" / "fullarm_ba" / "marker_inventory.json"
 # The side D435 (serial 044322072026): its librealsense colour intrinsics as the 2026-11-10 recorder stored them (1920x1080).
 DEFAULT_INTRINSICS = ARCHIVE / "rack_2026-11-10" / "fivebar_real" / "look_after_massid_trip_090706" / "cam_044322072026.stamps.npz"
+# The side D435's pose in base_link, measured 2026-11-10 from the L1 strip: a PRIOR (people touch the rail), never ground truth.
+DEFAULT_CAMERA_PRIOR = ARCHIVE / "rack_2026-11-13" / "fullarm_ba" / "rehearsal.json"
 DEFAULT_CAMERA = "side_d435"
 DEFAULT_ANCHOR_BOARD = "#8-19"
 DEFAULT_ORACLE_MARKERS = (20,)
@@ -58,7 +60,8 @@ NEAR_M, FAR_M = 0.05, 10.0
 @dataclass(frozen=True)
 class OverlayConfig:
     """`links`: the URDF links that blend; None means every link below the anchor board's link (the wrist and the claw).
-    `tint_rgb`: None draws the URDF's own material colours."""
+    `tint_rgb`: None draws the URDF's own material colours. `anchor`: one of ANCHOR_MODES; `mechanism_boards` are the strips the
+    mechanism modes solve over, `camera_prior` the file holding world_T_cam, `j1_rad` the five-bar's J1 (its stated pose)."""
 
     camera: str = DEFAULT_CAMERA
     links: tuple[str, ...] | None = None
@@ -70,6 +73,12 @@ class OverlayConfig:
     inventory: Path = DEFAULT_INVENTORY
     intrinsics: Path = DEFAULT_INTRINSICS
     jpeg_quality: int = 85
+    # WHY mechanism+camera by default (chosen on what it constrains, before its #20 numbers were looked at): it ties L2's roll to
+    # the planar five-bar through the long L1 strip and trusts nothing of the 2026-11-10 camera prior but its starting point.
+    anchor: str = "mechanism+camera"
+    mechanism_boards: tuple[str, ...] = ("#0-7", DEFAULT_ANCHOR_BOARD)
+    camera_prior: Path = DEFAULT_CAMERA_PRIOR
+    j1_rad: float = 0.0
 
 
 # ── SE(3) ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -505,6 +514,8 @@ class Anchor:
     turn_deg: list[float]  # each frame's own rotation against the robust one (nan when None)
     fixed_reproj_px: list[float]  # the ROBUST pose's RMS reprojection error on each frame's markers (nan when none)
     inliers: int = 0  # frames that went into the robust estimate
+    mode: str = "free"  # ANCHOR_MODES: what the solve was allowed to move
+    details: dict = field(default_factory=dict)  # the constrained solve's own parameters (degrees / mm at this display edge)
 
 
 def _cv(T: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -587,6 +598,172 @@ def estimate_anchor(detections: Sequence[Mapping[int, np.ndarray]], corners_link
     turn = [math.nan if T is None else rotation_angle_deg(robust[:3, :3].T @ T[:3, :3]) for T in per_frame]
     fixed = [_rms_px(robust, o, i, intr) if len(o) else math.nan for o, i in stacked]
     return Anchor(link, robust, per_frame, reproj, [len(o) // 4 for o, _ in stacked], shift, turn, fixed, inliers=len(chosen))
+
+
+# ── the anchor under the five-bar's constraint ─────────────────────────────────────────────────────────
+
+# What a solve may move (OverlayConfig.anchor):
+#   free                      cam_T_l2 from the strip alone, 6 DOF: its roll about L2's long axis is soft (~0.1 px per 5 deg)
+#   rotation                  cam_R_l2 = prior cam_R_base . base_R_l2(pitch): ONE angle + a free translation (4 DOF, L2 strip)
+#   mechanism                 prior cam_T_base . FK(J2, L2 pitch): 2 DOF over the L1 and L2 strips (trusts the prior's translation)
+#   mechanism+camera-rotation the same plus the prior's rotation refined: 5 DOF over both strips
+#   mechanism+camera          the camera's whole pose refined with L2's joint: 7 DOF over both strips. J1 and J2 are NOT solved
+#                             here: with the camera free they only move the camera (a gauge), so they stay at the seed and the
+#                             camera correction absorbs them; L2's joint (L2 against L1) and cam_T_l2 are what it determines
+# WHY the five-bar constrains L2's roll (Sim to Real Agent / Zach, 2026-11-13): the linkage is planar and J1 sits at the description's
+# zero (wrist_ab.json fivebar_pose), so L2 can only turn about the revolute_8 axis, which is parallel to J2/C1 in base_link; a
+# 2-wide strip cannot see its own roll, but the mechanism and the long, vertical L1 strip can.
+ANCHOR_MODES = ("free", "rotation", "mechanism", "mechanism+camera-rotation", "mechanism+camera")
+FIVEBAR_BASE = "base_link"
+FIVEBAR_J1, FIVEBAR_J2, FIVEBAR_L2 = "revolute_3", "revolute_6", "revolute_8"
+
+
+def load_camera_prior(path: str | Path = None) -> np.ndarray:  # type: ignore[assignment]
+    """world_T_cam (base_link <- the camera's OpenCV frame) from a rehearsal file's `camera_prior`."""
+    document = json.loads(Path(path if path is not None else DEFAULT_CAMERA_PRIOR).read_text())
+    return np.asarray(document["camera_prior"]["world_T_cam"], dtype=float)
+
+
+def _rotvec_matrix(rotvec: Sequence[float]) -> np.ndarray:
+    angle = float(np.linalg.norm(rotvec))
+    return np.eye(3) if angle < 1e-12 else axis_rotation(np.asarray(rotvec) / angle, angle)
+
+
+class _Mechanism:
+    """cam_T_link for every link the solve sees, as a function of the mode's parameters."""
+
+    def __init__(self, urdf: Urdf, world_T_cam: np.ndarray, mode: str, anchor_link: str, j1_rad: float) -> None:
+        if mode not in ANCHOR_MODES[1:]:
+            raise ValueError(f"anchor mode {mode!r} is not one of {ANCHOR_MODES[1:]}")
+        self.urdf, self.mode, self.anchor_link, self.j1 = urdf, mode, anchor_link, j1_rad
+        self.cam_T_base = inverse(world_T_cam)
+        self.size = {"rotation": 4, "mechanism": 2, "mechanism+camera-rotation": 5, "mechanism+camera": 7}[mode]
+        self.j2 = 0.0  # mechanism+camera: J2 held at its seed (a gauge of the free camera)
+
+    def q(self, x: np.ndarray) -> dict[str, float]:
+        if self.mode == "mechanism+camera":
+            return {FIVEBAR_J1: self.j1, FIVEBAR_J2: self.j2, FIVEBAR_L2: float(x[0])}
+        return {FIVEBAR_J1: self.j1, FIVEBAR_J2: float(x[0]), FIVEBAR_L2: float(x[1])}
+
+    def joints(self, x: np.ndarray) -> tuple[float, float]:
+        """(J2, L2's joint) in rad."""
+        q = self.q(x)
+        return q[FIVEBAR_J2], q[FIVEBAR_L2]
+
+    def cam_T_base_of(self, x: np.ndarray) -> np.ndarray:
+        if self.mode == "mechanism+camera-rotation":
+            return transform(_rotvec_matrix(x[2:5]), np.zeros(3)) @ self.cam_T_base
+        if self.mode == "mechanism+camera":
+            return transform(_rotvec_matrix(x[1:4]), x[4:7]) @ self.cam_T_base
+        return self.cam_T_base
+
+    def poses(self, x: np.ndarray, links: Sequence[str]) -> dict[str, np.ndarray]:
+        if self.mode == "rotation":  # one angle about the joint axis, translation free: only the anchor's own link is seen
+            base_R = self.urdf.link_pose(self.anchor_link, {FIVEBAR_J1: self.j1, FIVEBAR_J2: 0.0, FIVEBAR_L2: float(x[0])},
+                                         FIVEBAR_BASE)[:3, :3]
+            return {self.anchor_link: transform(self.cam_T_base[:3, :3] @ base_R, x[1:4])}
+        cam_T_base = self.cam_T_base_of(x)
+        return {link: cam_T_base @ self.urdf.link_pose(link, self.q(x), FIVEBAR_BASE) for link in links}
+
+    def seed(self, T_cam_anchor: np.ndarray) -> np.ndarray:
+        """Parameters that reproduce a free cam_T_l2 as nearly as the mechanism allows (J2 by a 0.25-deg scan of L2's origin)."""
+        base_T = inverse(self.cam_T_base) @ T_cam_anchor
+        zero = self.urdf.link_pose(self.anchor_link, {FIVEBAR_J1: self.j1, FIVEBAR_J2: 0.0, FIVEBAR_L2: 0.0}, FIVEBAR_BASE)[:3, :3]
+        turn = zero.T @ base_T[:3, :3]
+        pitch = math.atan2(turn[0, 2], turn[0, 0])  # the rotation about the joint's y axis
+        if self.mode == "rotation":
+            return np.array([pitch, *T_cam_anchor[:3, 3]])
+        scan = np.radians(np.arange(-180.0, 180.0, 0.25))
+        gaps = [np.linalg.norm(self.urdf.link_pose(self.anchor_link, {FIVEBAR_J1: self.j1, FIVEBAR_J2: a, FIVEBAR_L2: 0.0},
+                                                   FIVEBAR_BASE)[:3, 3] - base_T[:3, 3]) for a in scan]
+        j2 = float(scan[int(np.argmin(gaps))])
+        # base_R_l2 = Ry(-J2) Ry(L2) for this chain, so L2 = pitch + J2 (the generic FK below is what the solve uses)
+        if self.mode == "mechanism+camera":
+            self.j2 = j2
+            return np.concatenate([[pitch + j2], np.zeros(6)])
+        return np.concatenate([[j2, pitch + j2], np.zeros(self.size - 2)])
+
+
+def estimate_constrained_anchor(detections: Sequence[Mapping[int, np.ndarray]], boards: Mapping[str, tuple[str, Mapping[int, np.ndarray]]],
+                                intr: Intrinsics, urdf: Urdf, world_T_cam: np.ndarray, mode: str, *, anchor_board: str,
+                                j1_rad: float = 0.0, seed_T: np.ndarray | None = None,
+                                min_markers: int = MIN_ANCHOR_MARKERS) -> Anchor:
+    """The anchor under the five-bar's constraint (see ANCHOR_MODES). `boards`: name -> (link, id -> corners in link) for every
+    strip the solve may use (the anchor's L2 strip, and L1's for the mechanism modes); `detections[i]`: frame i's markers.
+    Same robust scheme as `estimate_anchor`: a pooled seed (soft-L1 loss over every frame), each frame solved alone, then the
+    median of the parameters over the frames whose solve fits. Never sees the oracle markers."""
+    from scipy.optimize import least_squares
+
+    model = _Mechanism(urdf, world_T_cam, mode, boards[anchor_board][0], j1_rad)
+    used = {name: board for name, board in boards.items() if mode != "rotation" or name == anchor_board}
+    links = sorted({link for link, _ in used.values()})
+    anchor_ids = set(boards[anchor_board][1])
+
+    def stacked(seen: Mapping[int, np.ndarray]) -> list[tuple[str, np.ndarray, np.ndarray]]:
+        out = []
+        for link, corners in used.values():
+            object_points, image_points = _stack(seen, corners)
+            if len(object_points):
+                out.append((link, object_points, image_points))
+        return out
+
+    def residual(x: np.ndarray, parts: list[tuple[str, np.ndarray, np.ndarray]]) -> np.ndarray:
+        poses = model.poses(x, links)
+        return np.concatenate([(project(transform_points(poses[link], o), intr) - i).ravel() for link, o, i in parts])
+
+    frames = [stacked(seen) for seen in detections]
+    if seed_T is None:
+        seed_T = estimate_anchor([{k: v for k, v in seen.items() if k in anchor_ids} for seen in detections],
+                                 boards[anchor_board][1], intr, model.anchor_link, min_markers).T_cam_link
+    pooled = [part for parts in frames for part in parts]
+    x0 = least_squares(residual, model.seed(seed_T), args=(pooled,), loss="soft_l1", f_scale=2.0).x
+
+    def enough(parts: list[tuple[str, np.ndarray, np.ndarray]]) -> bool:
+        counts = {link: len(o) // 4 for link, o, _ in parts}
+        if mode == "mechanism+camera":
+            return all(counts.get(link, 0) >= min_markers for link in links)  # 8 DOF: both strips, or the camera floats
+        return counts.get(model.anchor_link, 0) >= min_markers
+
+    params: list[np.ndarray | None] = []
+    reproj: list[float] = []
+    for parts in frames:
+        if not enough(parts):
+            params.append(None)
+            reproj.append(math.nan)
+            continue
+        solution = least_squares(residual, x0, args=(parts,))
+        params.append(solution.x)
+        reproj.append(float(np.sqrt(np.mean(solution.fun.reshape(-1, 2) ** 2 @ np.ones(2)))))
+    solved = [k for k, x in enumerate(params) if x is not None]
+    if not solved:
+        raise ValueError(f"anchor ({mode}): no frame saw enough strip markers")
+    errors = np.asarray([reproj[k] for k in solved])
+    chosen = [solved[k] for k in np.flatnonzero(errors <= 3.0 * max(float(np.median(errors)), 0.1))] or solved
+    robust_x = np.median(np.asarray([params[k] for k in chosen]), axis=0)
+    robust = model.poses(robust_x, links)[model.anchor_link]
+
+    per_frame = [None if x is None else model.poses(x, links)[model.anchor_link] for x in params]
+    shift = [math.nan if T is None else float(np.linalg.norm(T[:3, 3] - robust[:3, 3]) * 1000.0) for T in per_frame]
+    turn = [math.nan if T is None else rotation_angle_deg(robust[:3, :3].T @ T[:3, :3]) for T in per_frame]
+    anchor_parts = [[p for p in parts if p[0] == model.anchor_link] for parts in frames]
+    fixed = [_rms_px(robust, p[0][1], p[0][2], intr) if p else math.nan for p in anchor_parts]
+    details: dict = {"mode": mode, "j1_deg": math.degrees(j1_rad), "boards": sorted(used)}
+    if mode == "rotation":
+        details["l2_pitch_deg"] = math.degrees(robust_x[0])
+    else:
+        j2, l2_joint = model.joints(robust_x)
+        details.update(j2_deg=math.degrees(j2), l2_joint_deg=math.degrees(l2_joint), j2_solved=mode != "mechanism+camera")
+        poses = model.poses(robust_x, links)
+        for name, (link, corners) in used.items():
+            rms = [_rms_px(poses[link], *_stack(seen, corners), intr) for seen in detections if _stack(seen, corners)[0].size]
+            details[f"fixed_reproj_px[{name}]"] = _percentiles(rms)
+    if mode.startswith("mechanism+camera"):
+        rotvec = robust_x[1:4] if mode == "mechanism+camera" else robust_x[2:5]
+        details["camera_correction_deg"] = math.degrees(float(np.linalg.norm(rotvec)))
+        if mode == "mechanism+camera":
+            details["camera_correction_mm"] = float(np.linalg.norm(robust_x[4:7]) * 1000.0)
+    return Anchor(model.anchor_link, robust, per_frame, reproj, [len(p[0][1]) // 4 if p else 0 for p in anchor_parts], shift, turn,
+                  fixed, inliers=len(chosen), mode=mode, details=details)
 
 
 # ── the run ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -709,8 +886,16 @@ def measure(angles: Mapping[str, tuple[Sequence[float], Sequence[float]]], mp4: 
         # WHY refuse: an unmeasured joint drawn at the description's zero would show a "difference" that is only our guess
         raise ValueError(f"no measured angle for {unmeasured}: the overlay draws measured joints only")
 
+    mechanism = {name: (boards[name].link, boards[name].corners_link()) for name in config.mechanism_boards} \
+        if config.anchor != "free" else {}
+    if config.anchor != "free" and config.anchor_board not in mechanism:
+        mechanism[config.anchor_board] = (anchor_board.link, anchor_corners)
+    if set().union(*(set(c) for _, c in mechanism.values())) & set(oracle_markers):
+        raise ValueError("an oracle marker is on a board the anchor solves over: the check would not be independent")
     detector = Detector(detect_dictionary(config.inventory))
-    wanted = set(anchor_corners) | set(oracle_markers)
+    mechanism_ids = set().union(*(set(c) for _, c in mechanism.values()))
+    wanted = set(anchor_corners) | set(oracle_markers) | mechanism_ids
+    mechanism_seen: list[dict[int, np.ndarray]] = []
     frame_walls: list[float] = []
     anchor_seen: list[dict[int, np.ndarray]] = []
     oracle_seen: list[dict[int, np.ndarray]] = []
@@ -726,12 +911,16 @@ def measure(angles: Mapping[str, tuple[Sequence[float], Sequence[float]]], mp4: 
         seen = detector(frame, wanted)
         frame_walls.append(wall)
         anchor_seen.append({k: v for k, v in seen.items() if k in anchor_corners})
+        mechanism_seen.append({k: v for k, v in seen.items() if k in mechanism_ids})
         oracle_seen.append({k: v for k, v in seen.items() if k in oracle_markers})
     if size is None:
         raise ValueError(f"{mp4}: no frame inside the window")
     intr = load_intrinsics(config.intrinsics).scaled_to(*size)
-    anchor = estimate_anchor(anchor_seen, anchor_corners, intr, anchor_board.link)
-    say(f"anchor: {anchor.inliers} frames, median per-frame reprojection {np.nanmedian(anchor.reproj_px):.2f} px")
+    free = estimate_anchor(anchor_seen, anchor_corners, intr, anchor_board.link)
+    anchor = free if config.anchor == "free" else estimate_constrained_anchor(
+        mechanism_seen, mechanism, intr, urdf, load_camera_prior(config.camera_prior), config.anchor, anchor_board=config.anchor_board,
+        j1_rad=config.j1_rad, seed_T=free.T_cam_link)
+    say(f"anchor ({anchor.mode}): {anchor.inliers} frames, median per-frame reprojection {np.nanmedian(anchor.reproj_px):.2f} px")
 
     def predicted(marker_id: int, q: Mapping[str, float], T_cam_l2: np.ndarray) -> np.ndarray:
         board, corners = oracle_markers[marker_id]
@@ -740,18 +929,26 @@ def measure(angles: Mapping[str, tuple[Sequence[float], Sequence[float]]], mp4: 
 
     oracle: dict[int, list[float]] = {m: [] for m in oracle_markers}
     oracle_own: dict[int, list[float]] = {m: [] for m in oracle_markers}
+    oracle_free: dict[int, list[float]] = {m: [] for m in oracle_markers}
+    oracle_mm: dict[int, list[float]] = {m: [] for m in oracle_markers}
     for k, wall in enumerate(frame_walls):
         q = joint_angles_at(angles, wall)
         for marker_id in oracle_markers:
             corners = oracle_seen[k].get(marker_id)
             if corners is None:
-                oracle[marker_id].append(math.nan)
-                oracle_own[marker_id].append(math.nan)
+                for series in (oracle, oracle_own, oracle_free, oracle_mm):
+                    series[marker_id].append(math.nan)
                 continue
             rms = lambda T: float(np.sqrt(np.mean(np.sum((predicted(marker_id, q, T) - corners) ** 2, axis=1))))  # noqa: E731
             oracle[marker_id].append(rms(anchor.T_cam_link))
             own = anchor.per_frame[k]
             oracle_own[marker_id].append(rms(own) if own is not None else math.nan)
+            oracle_free[marker_id].append(rms(free.T_cam_link))
+            # the same error in mm across the line of sight, at the marker's predicted depth
+            board, marker_corners = oracle_markers[marker_id]
+            depth = float(np.mean(transform_points(anchor.T_cam_link @ urdf.link_pose(board.link, q, anchor_board.link),
+                                                   marker_corners)[:, 2]))
+            oracle_mm[marker_id].append(oracle[marker_id][-1] * depth / intr.fx * 1000.0)
 
     links = [link for link in links if urdf.visuals.get(link)]  # a link with no mesh has nothing to blend
     result = OverlayResult(config.camera, frame_walls, [], anchor, oracle, oracle_own, links, intr)
@@ -763,24 +960,50 @@ def measure(angles: Mapping[str, tuple[Sequence[float], Sequence[float]]], mp4: 
                    "frames_in_estimate": anchor.inliers, "T_cam_link": anchor.T_cam_link.tolist(),
                    "markers_per_frame_median": float(np.median(anchor.markers)),
                    "reproj_px": _percentiles(anchor.reproj_px), "fixed_pose_reproj_px": _percentiles(anchor.fixed_reproj_px),
-                   "shift_mm": _percentiles(anchor.shift_mm), "turn_deg": _percentiles(anchor.turn_deg)},
-        "oracle": {str(m): {"link": oracle_markers[m][0].link, "px": _percentiles(oracle[m]),
-                            "px_own_anchor": _percentiles(oracle_own[m])} for m in oracle_markers},
+                   "shift_mm": _percentiles(anchor.shift_mm), "turn_deg": _percentiles(anchor.turn_deg),
+                   "mode": anchor.mode, "constraint": anchor.details,
+                   "free_fixed_pose_reproj_px": _percentiles(free.fixed_reproj_px)},
+        "oracle": {str(m): {"link": oracle_markers[m][0].link, "px": _percentiles(oracle[m]), "mm": _percentiles(oracle_mm[m]),
+                            "px_own_anchor": _percentiles(oracle_own[m]), "px_free_anchor": _percentiles(oracle_free[m])}
+                   for m in oracle_markers},
     }
+    result.summary["trusted"], result.summary["label"] = trust_label(result.summary)
     return result
+
+
+# The bar an overlay must clear to be shown without a warning: tests/test_overlay.py's frozen ORACLE_MEDIAN_PX / ORACLE_P95_PX
+# (that file says why: ~5 mm at the claw); kept equal by test_the_label_rule_uses_the_tests_bar.
+TRUSTED_MEDIAN_PX = 3.0
+TRUSTED_P95_PX = 5.0
+
+
+def trust_label(summary: Mapping) -> tuple[bool, str]:
+    """(passes the bar, what the overlay's view and warning say). Below the bar it is EXPERIMENTAL with its measured error.
+
+    WHY a measured figure in the label (Zach via the Sprint Agent, 2026-11-13): a reader must know how far to trust the blend
+    before reading a difference off it; the figure is the independent marker check's worst run-median, in mm at the claw."""
+    checks = [check for check in summary["oracle"].values() if check["px"]["frames"]]
+    roll = "anchor roll unconstrained" if summary["anchor"]["mode"] == "free" else "anchor roll constrained by the five-bar"
+    if not checks:
+        return False, f"EXPERIMENTAL (unchecked: no marker check visible, {roll})"
+    trusted = all(c["px"]["median"] <= TRUSTED_MEDIAN_PX and c["px"]["p95"] <= TRUSTED_P95_PX for c in checks)
+    error_mm = max(c["mm"]["median"] for c in checks)
+    return trusted, ("" if trusted else f"EXPERIMENTAL (±{math.ceil(error_mm)} mm, {roll})")
 
 
 def describe(result: OverlayResult) -> str:
     """One line: what the overlay is anchored on and how the independent marker check came out."""
     anchor = result.summary["anchor"]
-    text = (f"{result.camera} twin overlay of {', '.join(result.links)}: anchored on {anchor['link']} strip {anchor['board']} "
+    label = result.summary.get("label") or ""
+    text = (f"{result.camera} twin overlay{(' ' + label) if label else ''} of {', '.join(result.links)}: anchored on "
+            f"{anchor['link']} strip {anchor['board']}, {anchor['mode']} "
             f"({anchor['frames_in_estimate']} of {result.summary['frames']} frames; per-frame reprojection median "
             f"{anchor['reproj_px']['median']:.2f} px, shift median {anchor['shift_mm']['median']:.1f} mm)")
     for marker_id, check in result.summary["oracle"].items():
         px = check["px"]
         text += (f"; marker #{marker_id} ({check['link']}) check: not seen" if not px["frames"] else
-                 f"; marker #{marker_id} ({check['link']}) check: median {px['median']:.2f} px, p95 {px['p95']:.2f} px over "
-                 f"{px['frames']} frames")
+                 f"; marker #{marker_id} ({check['link']}) check: median {px['median']:.2f} px ({check['mm']['median']:.1f} mm), "
+                 f"p95 {px['p95']:.2f} px over {px['frames']} frames (free anchor: median {check['px_free_anchor']['median']:.2f} px)")
     return text + (f"; {result.mp4}" if result.mp4 is not None else "")
 
 
@@ -791,11 +1014,15 @@ def _fps(walls: Sequence[float]) -> float:
 
 
 class _Mp4Writer:
-    """H.264 via the system ffmpeg (plays in a browser and in Rerun), else OpenCV's mp4v."""
+    """H.264 via the system ffmpeg (plays in a browser and in Rerun), else OpenCV's mp4v. Written to a hidden temp beside the
+    target and published atomically (sinks._publish), like the .rrd exports: a player holding the old file never reads half a new one."""
 
     def __init__(self, path: str | Path, size: tuple[int, int], fps: float) -> None:
+        from data_recorder.sinks import _temp_beside
+
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.temp = _temp_beside(self.path)
         self._process: subprocess.Popen | None = None
         self._writer = None
         ffmpeg = shutil.which("ffmpeg")
@@ -803,12 +1030,12 @@ class _Mp4Writer:
             self._process = subprocess.Popen(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{size[0]}x{size[1]}",
                  "-r", f"{fps:.6f}", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart",
-                 str(self.path)], stdin=subprocess.PIPE)
+                 "-f", "mp4", str(self.temp)], stdin=subprocess.PIPE)
         else:
             import cv2
 
             warnings.warn("overlay: no ffmpeg on PATH; writing mp4v (not playable in a browser)")
-            self._writer = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+            self._writer = cv2.VideoWriter(str(self.temp), cv2.CAP_FFMPEG, cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
 
     def write(self, bgr: np.ndarray) -> None:
         if self._process is not None:
@@ -817,9 +1044,13 @@ class _Mp4Writer:
             self._writer.write(bgr)  # type: ignore[union-attr]
 
     def close(self) -> None:
+        from data_recorder.sinks import _publish
+
         if self._process is not None:
             self._process.stdin.close()  # type: ignore[union-attr]
             if self._process.wait(timeout=120) != 0:
+                self.temp.unlink(missing_ok=True)
                 raise RuntimeError(f"ffmpeg failed writing {self.path}")
         elif self._writer is not None:
             self._writer.release()
+        _publish(self.temp, self.path)

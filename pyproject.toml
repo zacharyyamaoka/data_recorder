@@ -17,6 +17,7 @@ test = ["pytest>=8"]
 overlay = [
     "moderngl>=5.13.0",
     "opencv-python-headless>=5.0.0.93",
+    "scipy>=1.17.1",
 ]
 
 [project.scripts]

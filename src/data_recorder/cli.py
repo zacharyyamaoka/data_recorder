@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     overlay.add_argument("--camera", default="side_d435")
     overlay.add_argument("-o", "--out", help="output .mp4 (default: <evidence stem>_overlay_<camera>.mp4 beside the JSON)")
     overlay.add_argument("--alpha", type=float, default=0.5, help="the twin's opacity where it covers the frame")
+    overlay.add_argument("--anchor", default="mechanism+camera", help="what the camera anchor may move (overlay.ANCHOR_MODES)")
     overlay.add_argument("--link", action="append", default=None, help="a URDF link that blends (repeatable; default: below L2)")
     overlay.add_argument("--homed", default=None, help="bam-homed/1 file (default: the latest homed record under /archive)")
     overlay.add_argument("--urdf", default=None, help="the URDF (default: bam_fb_v2 from the description registry)")
@@ -54,7 +55,7 @@ def _overlay(args: argparse.Namespace) -> int:
     from data_recorder.adapters import rack_run
     from data_recorder.overlay import OverlayConfig
 
-    config = OverlayConfig(camera=args.camera, alpha=args.alpha, links=tuple(args.link) if args.link else None)
+    config = OverlayConfig(camera=args.camera, alpha=args.alpha, links=tuple(args.link) if args.link else None, anchor=args.anchor)
     result = replay.overlay(Path(args.evidence), Path(args.videos), args.camera, Path(args.out) if args.out else None,
                             homed=Path(args.homed) if args.homed else rack_run.DEFAULT_HOMED,
                             urdf=Path(args.urdf) if args.urdf else None, config=config, progress=print)

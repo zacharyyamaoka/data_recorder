@@ -141,23 +141,86 @@ def test_composite_blends_only_where_the_robot_is():
     assert np.array_equal(out[2, 2], [75, 50, 150])  # BGR: 100/2 + (50, 0, 200)/2
 
 
+def test_the_label_rule_uses_the_tests_bar():
+    assert (overlay.TRUSTED_MEDIAN_PX, overlay.TRUSTED_P95_PX) == (ORACLE_MEDIAN_PX, ORACLE_P95_PX)
+    summary = {"anchor": {"mode": "free"}, "oracle": {"20": {"px": {"frames": 30, "median": 8.3, "p95": 8.6}, "mm": {"median": 14.2}}}}
+    assert overlay.trust_label(summary) == (False, "EXPERIMENTAL (±15 mm, anchor roll unconstrained)")
+    summary["oracle"]["20"]["px"].update(median=2.0, p95=3.0)
+    assert overlay.trust_label(summary) == (True, "")
+
+
+FIVEBAR_URDF = """<?xml version="1.0"?>
+<robot name="fivebar"><link name="base_link"/><link name="shoulder"/><link name="l1"/><link name="l2"/>
+<joint name="revolute_3" type="revolute"><parent link="base_link"/><child link="shoulder"/><origin xyz="-0.016 -0.11 -0.0355"/>
+  <axis xyz="-1 0 0"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+<joint name="revolute_6" type="revolute"><parent link="shoulder"/><child link="l1"/><origin xyz="-0.1375 -0.069 0"/>
+  <axis xyz="0 -1 0"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+<joint name="revolute_8" type="continuous"><parent link="l1"/><child link="l2"/><origin xyz="0 -0.029 -0.24"/><axis xyz="0 1 0"/></joint>
+</robot>"""
+
+
+def _strip(centres: np.ndarray, size: float, R_link_marker: np.ndarray) -> dict[int, np.ndarray]:
+    half = size / 2.0
+    square = np.array([[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]])
+    return {k: square @ R_link_marker.T + centre for k, centre in enumerate(centres)}
+
+
+def test_the_mechanism_anchor_recovers_a_hidden_camera_and_five_bar_pose(tmp_path: Path):
+    """Ground truth first: a synthetic five-bar (the bam_fb_v2 joint origins) seen by a camera whose true pose is 2.5 deg and 35 mm
+    off the prior, with 0.3 px corner noise and a few strip markers per frame. mechanism+camera must recover cam_T_l2 (rotation
+    AND the roll a 2-wide strip cannot see) and the joint angles; the free anchor's roll is left as the baseline."""
+    pytest.importorskip("scipy")
+    (tmp_path / "fivebar.urdf").write_text(FIVEBAR_URDF)
+    urdf = overlay.load_urdf(tmp_path / "fivebar.urdf")
+    R_face = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])  # marker z = link -y: the face looks at the camera
+    l1 = _strip(np.column_stack([np.full(8, 0.0254), np.full(8, -0.03), -0.02 - 0.0254 * np.arange(8)]), 0.019, R_face)
+    l2 = _strip(np.column_stack([-0.03 - 0.019 * np.arange(12), np.full(12, -0.03), np.tile([0.0095, -0.0095], 6)]), 0.014, R_face)
+    boards = {"#0-7": ("l1", l1), "#8-19": ("l2", {k + 8: v for k, v in l2.items()})}
+    world_T_cam = overlay.transform(np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]), (-0.25, -0.85, -0.3))
+    true_T = overlay.transform(overlay.rpy_matrix((0.02, -0.035, 0.015)), (0.02, -0.025, 0.012)) @ world_T_cam  # the rail moved
+    q = {"revolute_3": 0.0, "revolute_6": math.radians(-13.4), "revolute_8": math.radians(-13.6)}
+    intr = overlay.Intrinsics(848, 480, 607.9, 607.9, 424.6, 235.8)
+    rng = np.random.default_rng(7)
+    frames = []
+    for _ in range(40):
+        seen = {}
+        for name, (link, corners) in boards.items():
+            T = overlay.inverse(true_T) @ urdf.link_pose(link, q, "base_link")
+            for marker_id in rng.choice(sorted(corners), size=5 if name == "#8-19" else 8, replace=False):
+                pixels = overlay.project(overlay.transform_points(T, corners[marker_id]), intr)
+                seen[int(marker_id)] = pixels + rng.normal(0.0, 0.3, pixels.shape)
+        frames.append(seen)
+    truth = overlay.inverse(true_T) @ urdf.link_pose("l2", q, "base_link")
+    anchor = overlay.estimate_constrained_anchor(frames, boards, intr, urdf, world_T_cam, "mechanism+camera", anchor_board="#8-19")
+    assert overlay.rotation_angle_deg(truth[:3, :3].T @ anchor.T_cam_link[:3, :3]) < 0.3
+    assert np.linalg.norm(truth[:3, 3] - anchor.T_cam_link[:3, 3]) < 0.002
+    assert anchor.details["l2_joint_deg"] == pytest.approx(-13.6, abs=0.3)  # L2 against L1: what the strips pin down
+    assert not anchor.details["j2_solved"]  # J2 only moves a free camera: held at its seed, never reported as measured
+    with pytest.raises(ValueError, match="not one of"):
+        overlay.estimate_constrained_anchor(frames, boards, intr, urdf, world_T_cam, "loose", anchor_board="#8-19")
+
+
 def _wrist_check(run: str) -> dict:
     from data_recorder import replay
 
+    from data_recorder.adapters import rack_run
+
     folder = WRIST_AB / run
     angles, mp4, walls = replay.overlay_inputs(folder / "wrist_ab.json", folder / "videos", "side_d435")
-    result = overlay.measure(angles, mp4, walls, replay.find_urdf())
+    config = replay.overlay_config_for(rack_run.parse(folder / "wrist_ab.json"), "side_d435")
+    result = overlay.measure(angles, mp4, walls, replay.find_urdf(), config)
     return result.summary
 
 
 @needs_archive
-@pytest.mark.parametrize("run", ["wrist_ab_194839", "wrist_ab_200342"])
+@pytest.mark.parametrize("run", ["wrist_ab_194839", "wrist_ab_200342", "wrist_ab_193737"])
 def test_the_l2_anchored_twin_puts_the_claw_marker_where_the_camera_sees_it(run: str):
     summary = _wrist_check(run)
     anchor = summary["anchor"]
     check = summary["oracle"]["20"]["px"]
     print(json.dumps({"run": run, "anchor": {k: v for k, v in anchor.items() if k != "T_cam_link"}, "oracle_20": summary["oracle"]["20"]},
                      indent=1))
+    assert anchor["mode"] == "mechanism+camera"  # the default: L2's roll tied to the five-bar through the L1 strip
     # the anchor itself: one fixed cam_T_l2 explains every frame's strip markers (L2 rests on blocks)
     assert anchor["frames_solved"] >= 0.5 * summary["frames"]
     assert anchor["fixed_pose_reproj_px"]["median"] < 1.5
