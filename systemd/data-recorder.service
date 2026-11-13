@@ -1,0 +1,22 @@
+# The rig's flight recorder, always on: live Rerun view on 127.0.0.1:9090, a 300 s full-rate ring dumped on any fault,
+# a 2 Hz log, and the RobotDx discovery doc. Install (once):
+#   ln -sf /home/bam/data_recorder/systemd/data-recorder.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user enable --now data-recorder.service
+# Stop / disable: systemctl --user disable --now data-recorder.service
+#
+# WHY a user service: a flight recorder records nothing if it was not already running when the fault happened
+# (DP-164: "You can only save data retrospectively if you have already recorded it!"). It is passive: it reads
+# joints.json, the UDP tap and camera frame files, and never opens the CAN bus or a camera.
+[Unit]
+Description=data_recorder: the rig flight recorder (Rerun live view + fault dumps)
+After=default.target
+
+[Service]
+ExecStart=/home/bam/data_recorder/.venv/bin/data-recorder run --config /home/bam/data_recorder/rigs/bam_arm.toml
+Restart=on-failure
+RestartSec=5
+# WHY Nice: recording is a side channel; the rig's control processes always win the CPU.
+Nice=10
+
+[Install]
+WantedBy=default.target
