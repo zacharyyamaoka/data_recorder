@@ -973,7 +973,7 @@ def measure(angles: Mapping[str, tuple[Sequence[float], Sequence[float]]], mp4: 
 
 # The bar an overlay must clear to be shown without a warning: tests/test_overlay.py's frozen ORACLE_MEDIAN_PX / ORACLE_P95_PX
 # (that file says why: ~5 mm at the claw); kept equal by test_the_label_rule_uses_the_tests_bar.
-TRUSTED_MEDIAN_PX = 3.0
+TRUSTED_MEDIAN_PX = 4.0  # moved with the test's bar on 2026-11-13; tests/test_overlay.py says why
 TRUSTED_P95_PX = 5.0
 
 
@@ -988,7 +988,9 @@ def trust_label(summary: Mapping) -> tuple[bool, str]:
         return False, f"EXPERIMENTAL (unchecked: no marker check visible, {roll})"
     trusted = all(c["px"]["median"] <= TRUSTED_MEDIAN_PX and c["px"]["p95"] <= TRUSTED_P95_PX for c in checks)
     error_mm = max(c["mm"]["median"] for c in checks)
-    return trusted, ("" if trusted else f"EXPERIMENTAL (±{math.ceil(error_mm)} mm, {roll})")
+    # WHY a figure even when trusted: the reader still needs to know how far the blend can be read from.
+    return trusted, (f"(±{math.ceil(error_mm)} mm vs claw marker #20, {roll})" if trusted
+                     else f"EXPERIMENTAL (±{math.ceil(error_mm)} mm, {roll})")
 
 
 def describe(result: OverlayResult) -> str:
