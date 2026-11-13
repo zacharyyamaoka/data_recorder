@@ -89,9 +89,9 @@ def review_blueprint(urdf: bool = False, metrics: bool = False) -> Callable[...,
                 tabs.append(rrb.TimeSeriesView(origin="/devices", contents=by_field(field), name=name))
         if metrics:
             tabs.append(rrb.TimeSeriesView(origin="/metrics", name="metrics"))
+        # WHY one row: stacked, three 16:9 cameras each got a sliver of the height (seen on wrist_ab_194839); side by side
+        # each is readable, and the 3D arm sits in the same row so cameras, arm and plots all share one time cursor.
         top: list[Any] = [*camera_views(cameras, videos)]
-        if len(top) > 1:
-            top = [rrb.Vertical(*top)]
         if urdf:
             top.append(rrb.Spatial3DView(origin="/robot", name="arm"))
         lanes = rrb.Horizontal(
@@ -102,7 +102,7 @@ def review_blueprint(urdf: bool = False, metrics: bool = False) -> Callable[...,
         middle = rrb.Tabs(*tabs)
         if not top:
             return rrb.Blueprint(rrb.Vertical(middle, lanes, row_shares=[5, 1]), collapse_panels=False)
-        upper = top[0] if len(top) == 1 else rrb.Horizontal(*top, column_shares=[3, 2])
-        return rrb.Blueprint(rrb.Vertical(upper, middle, lanes, row_shares=[4, 3, 1]), collapse_panels=False)
+        upper = top[0] if len(top) == 1 else rrb.Horizontal(*top)
+        return rrb.Blueprint(rrb.Vertical(upper, middle, lanes, row_shares=[3, 4, 1]), collapse_panels=False)
 
     return layout
