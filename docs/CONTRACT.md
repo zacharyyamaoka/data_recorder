@@ -81,8 +81,8 @@ rec.close()                                   # also a context manager
 ## Sinks
 
 - `FileSink(path)` writes every record to one `.rrd`.
-- `LiveSink(grpc_port=9876, web_port=9090, memory_limit="2GiB")` runs `serve_grpc` plus `serve_web_viewer(open_browser=False)`
-  on 127.0.0.1. The viewer URL is `http://127.0.0.1:9090/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A9876%2Fproxy`.
+- `LiveSink(grpc_port=9877, web_port=9090, memory_limit="2GiB")` runs `serve_grpc` plus `serve_web_viewer(open_browser=False)`
+  on 127.0.0.1. The viewer URL is `http://127.0.0.1:9090/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A9877%2Fproxy`.
   It never opens a browser or window.
 - `RingSink(seconds=300)` holds full-density records whose `wall` is within `seconds` of the newest one.
   Static records (blueprint, properties) are kept apart and never evicted. `dump(path, reason)` writes
@@ -164,7 +164,7 @@ to RobotDx. It is the device-focused link if the 0.40 web viewer supports one, e
 ```toml
 domain = "real"
 rig = "bam-arm"                       # the discovery doc's rig:<name>
-[live]    enabled = true, grpc_port = 9876, web_port = 9090, memory_limit = "2GiB"
+[live]    enabled = true, grpc_port = 9877, web_port = 9090, memory_limit = "2GiB"
 [ring]    seconds = 300, after_s = 5.0
 [lowrate] enabled = true, rate_hz = 2.0, image_rate_hz = 0.2, rotate_s = 3600, max_bytes = 5368709120
 [output]  dir = "/archive/datasets/bam_rig/recorder", discovery = "~/.cache/data-recorder/rerun.json"

@@ -32,7 +32,7 @@ def test_config_defaults_and_tilde(tmp_path: Path):
     path = tmp_path / "min.toml"
     path.write_text('[output]\ndir = "~/somewhere"\n')
     config = load_config(path)
-    assert config.domain == "real" and config.live.grpc_port == 9876 and config.ring.seconds == 300
+    assert config.domain == "real" and config.live.grpc_port == 9877 and config.ring.seconds == 300
     assert config.lowrate.max_bytes == 5368709120 and config.taps == ()
     assert "~" not in str(config.output.dir) and config.output.dir.name == "somewhere"
 

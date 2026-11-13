@@ -129,7 +129,7 @@ def diagram() -> str:
 <rect x="10" y="164" width="200" height="56" {box}/><text x="20" y="187" {t}>kin / MuJoCo / twin runs</text><text x="20" y="206" {m}>one adapter each → same schema</text>
 <rect x="290" y="80" width="190" height="90" {pick}/><text x="304" y="108" {t} font-weight="600">Recorder</text><text x="304" y="128" {m}>one entity schema</text><text x="304" y="145" {m}>rising-edge fault trigger</text>
 <path d="M210,48 C250,48 250,110 288,110" {arrow}/><path d="M210,120 L288,125" {arrow}/><path d="M210,192 C250,192 250,140 288,140" {arrow}/>
-<rect x="560" y="12" width="200" height="56" {box}/><text x="572" y="35" {t}>Live: Rerun gRPC + web</text><text x="572" y="54" {m}>:9876 / :9090, same viewer</text>
+<rect x="560" y="12" width="200" height="56" {box}/><text x="572" y="35" {t}>Live: Rerun gRPC + web</text><text x="572" y="54" {m}>:9877 / :9090, same viewer</text>
 <rect x="560" y="84" width="200" height="56" {box}/><text x="572" y="107" {t}>Ring: last 300 s, full rate</text><text x="572" y="126" {m}>fault or CLI → dump .rrd</text>
 <rect x="560" y="156" width="200" height="56" {box}/><text x="572" y="179" {t}>Low-rate log, always on</text><text x="572" y="198" {m}>2 Hz, hourly .rrd, size cap</text>
 <rect x="560" y="228" width="200" height="56" {box}/><text x="572" y="251" {t}>Discovery doc</text><text x="572" y="270" {m}>RobotDx "Open in Rerun"</text>

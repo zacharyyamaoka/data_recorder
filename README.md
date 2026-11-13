@@ -4,7 +4,7 @@ A drop-in flight recorder for robot streams, logged into **Rerun**, so one stock
 fault, and a sim run. It is passive: it reads files producers already write and datagrams they fire and forget, and never
 opens the CAN bus or a camera. Read [docs/CONTRACT.md](docs/CONTRACT.md) before changing anything another process reads or writes.
 
-- **Live**: Rerun's web viewer at `http://127.0.0.1:9090/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A9876%2Fproxy`.
+- **Live**: Rerun's web viewer at `http://127.0.0.1:9090/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A9877%2Fproxy`.
 - **Ring**: the last 300 s at full density, in memory. A fault (rising edge) or `dump` writes it, plus 5 s of aftermath, to
   `<output.dir>/dumps/<date>/dump_<HHMMSS>_<reason>.rrd` and one line to `dumps/index.jsonl`.
 - **Low-rate log**: always on, 2 Hz per entity (0.2 Hz images), rotated hourly, capped at 5 GiB of its own `lowrate_*.rrd` files.
