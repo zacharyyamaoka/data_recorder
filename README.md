@@ -69,9 +69,10 @@ It sends a control datagram (port 47800 by default; `--port` to change). From a 
 
 ## Known limitations
 
-- **Rerun 0.40's `serve_grpc` and `serve_web_viewer` take no bind address and listen on `0.0.0.0`** (checked with `ss -ltn`).
-  The URLs this hands out are `127.0.0.1`, and the contract says loopback only, but the socket is reachable from the LAN. Firewall
-  9876 and 9090 on a shared network, or keep `[live] enabled = false`. The UDP tap does bind `127.0.0.1` only.
+- **Loopback only, by owning the server.** Rerun 0.40's SDK `serve_grpc` / `serve_web_viewer` take no bind address and listen on
+  `0.0.0.0`, so the live sink runs the stock CLI instead (`rerun --serve-web --bind 127.0.0.1`) as a child that dies with the
+  recorder, and the SDK connects to it. `tests/test_units.py::test_live_sink_listens_on_loopback_only` pins it. The UDP tap binds
+  `127.0.0.1` too.
 - The discovery doc's per-device `url` is the cell url: 0.40's web viewer has no stable link that selects an entity.
 - `[[device]] key = "moteus:UNKNOWN/can:<id>"` in `rigs/bam_arm.toml` are placeholders until the fdcanusb serials are filled in.
 

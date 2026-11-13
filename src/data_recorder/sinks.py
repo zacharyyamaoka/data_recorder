@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 import collections
+import shutil
+import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -125,23 +128,86 @@ class FileSink(Sink):
 class LiveSink(Sink):
     """Rerun's gRPC proxy plus the web viewer, for the live cell view. Never opens a browser or a window.
 
-    WHY (known limitation): Rerun 0.40's serve_grpc and serve_web_viewer take no bind address and listen on 0.0.0.0, so the
-    "127.0.0.1 only" in docs/CONTRACT.md holds for the URLs we hand out, not for the socket. README says so.
+    WHY a `rerun --serve-web --bind 127.0.0.1` child instead of the SDK's serve_grpc/serve_web_viewer: in Rerun 0.40
+    those take no bind address and listen on 0.0.0.0, which puts the live rig on the LAN. The stock CLI binds loopback,
+    and the SDK connects to it with connect_grpc. The child is ours: it dies with this process (PR_SET_PDEATHSIG) and on
+    close(), so a crashed recorder never leaves a viewer server behind.
     """
 
-    def __init__(self, grpc_port: int = 9876, web_port: int = 9090, memory_limit: str = "2GiB") -> None:
+    def __init__(self, grpc_port: int = 9876, web_port: int = 9090, memory_limit: str = "2GiB", *,
+                 start_timeout_s: float = 15.0) -> None:
         self.grpc_port = grpc_port
         self.web_port = web_port
         self.viewer_url = viewer_url(grpc_port, web_port)
-        self._writer = StreamWriter(_new_stream())
-        proxy = self._writer.stream.serve_grpc(grpc_port=grpc_port, server_memory_limit=memory_limit)
-        rr.serve_web_viewer(web_port=web_port, open_browser=False, connect_to=proxy)
+        self._server = _start_rerun_server(grpc_port, web_port, memory_limit, start_timeout_s)
+        stream = _new_stream()
+        stream.connect_grpc(f"rerun+http://{LOOPBACK}:{grpc_port}/proxy")
+        self._writer = StreamWriter(stream)
 
     def write(self, record: Record) -> None:
         self._writer.write(record)
 
     def close(self) -> None:
-        self._writer.close()
+        try:
+            self._writer.close()
+        finally:
+            _stop(self._server)
+
+
+def _rerun_cli() -> str:
+    """The real rerun binary. WHY not `.venv/bin/rerun`: that is a Python launcher that spawns this binary as ITS child, so
+    terminating the launcher orphaned the server (measured 2026-11-13: three leaked servers after the tests)."""
+    try:
+        import rerun_cli
+
+        binary = Path(rerun_cli.__file__).parent / "rerun"
+        if binary.exists():
+            return str(binary)
+    except ImportError:
+        pass
+    return shutil.which("rerun") or "rerun"
+
+
+def _die_with_parent() -> None:  # pragma: no cover - runs in the child between fork and exec
+    try:
+        import ctypes
+        import signal
+
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # 1 = PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def _start_rerun_server(grpc_port: int, web_port: int, memory_limit: str, timeout_s: float) -> subprocess.Popen:
+    command = [_rerun_cli(), "--serve-web", "--bind", LOOPBACK, "--port", str(grpc_port), "--web-viewer-port", str(web_port),
+               "--server-memory-limit", memory_limit]
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               preexec_fn=_die_with_parent)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise OSError(f"rerun --serve-web exited with {process.returncode} (ports {grpc_port}/{web_port} busy?)")
+        if _listening(grpc_port) and _listening(web_port):
+            return process
+        time.sleep(0.05)
+    _stop(process)
+    raise OSError(f"rerun --serve-web did not listen on {grpc_port}/{web_port} within {timeout_s:.0f} s")
+
+
+def _listening(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.2)
+        return probe.connect_ex((LOOPBACK, port)) == 0
+
+
+def _stop(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
 
 
 class RingSink(Sink):

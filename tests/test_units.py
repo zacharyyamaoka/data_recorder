@@ -221,3 +221,46 @@ def test_encoded_images_log_as_images(tmp_path: Path):
         rec.image("obsbot", frames["JPEG"])
         rec.image("obsbot", frames["PNG"])
     assert rrd_rows(out)["/devices/obsbot/image/real"] == 2
+
+
+def _listen_addresses(port: int) -> set[str]:
+    """Local addresses LISTENing on `port`, from /proc/net/tcp{,6} (hex, little-endian for IPv4)."""
+    found: set[str] = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = open(table).read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            local, state = fields[1], fields[3]
+            address, port_hex = local.rsplit(":", 1)
+            if state == "0A" and int(port_hex, 16) == port:
+                found.add(address)
+    return found
+
+
+def test_live_sink_listens_on_loopback_only():
+    """WHY: Rerun 0.40's SDK servers bind 0.0.0.0; the live rig must not be on the LAN (docs/CONTRACT.md)."""
+    import socket as _socket
+
+    from data_recorder import Recorder
+    from data_recorder.sinks import LiveSink
+
+    def free() -> int:
+        with _socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    grpc, web = free(), free()
+    live = LiveSink(grpc_port=grpc, web_port=web, memory_limit="64MiB")
+    rec = Recorder(domain="real", sinks=[live])
+    try:
+        rec.device("can_17", position=0.3)
+        for port in (grpc, web):
+            addresses = _listen_addresses(port)
+            assert addresses, f"nothing listens on {port}"
+            assert addresses <= {"0100007F", "00000000000000000000000001000000"}, (port, addresses)
+    finally:
+        rec.close()
+    assert not _listen_addresses(grpc) and not _listen_addresses(web), "the rerun server outlived close()"

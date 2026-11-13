@@ -39,36 +39,43 @@ kind = "jpeg-file"
 camera = "obsbot"
 path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
 
-# Devices RobotDx links to. TODO(zach): replace each UNKNOWN with the real fdcanusb serial (key = "moteus:<serial>/can:<id>").
+# Devices RobotDx links to. Keys are exactly what RobotDx computes on this machine (RobotDx Agent, 2026-11-13):
+# moteus:<serial the fdcanusb reports>/can:<id>, usb:<vid>:<pid>:<serial>, or usb:<vid>:<pid>@<port> for a device without a serial.
+
+[[device]]
+name = "can_11"
+key = "moteus:0607623A/can:11"
+label = "CAN 11"
+
+[[device]]
+name = "can_12"
+key = "moteus:0607623A/can:12"
+label = "CAN 12"
+
 [[device]]
 name = "can_13"
-key = "moteus:UNKNOWN/can:13"
-label = "CAN 13"
+key = "moteus:0607623A/can:13"
+label = "CAN 13 (five-bar)"
 
 [[device]]
 name = "can_14"
-key = "moteus:UNKNOWN/can:14"
-label = "CAN 14"
+key = "moteus:0607623A/can:14"
+label = "wrist W1 · revolute_11 (CAN 14)"
 
 [[device]]
 name = "can_15"
-key = "moteus:UNKNOWN/can:15"
-label = "CAN 15"
+key = "moteus:0607623A/can:15"
+label = "wrist W2 · revolute_14 (CAN 15)"
 
 [[device]]
 name = "can_16"
-key = "moteus:UNKNOWN/can:16"
-label = "CAN 16"
+key = "moteus:0607623A/can:16"
+label = "wrist W3 · revolute_17 (CAN 16)"
 
 [[device]]
 name = "can_17"
-key = "moteus:UNKNOWN/can:17"
-label = "claw (CAN 17)"
-
-[[device]]
-name = "can_1"
-key = "moteus:UNKNOWN/can:1"
-label = "CAN 1"
+key = "moteus:0607623A/can:17"
+label = "claw · revolute_5 (CAN 17)"
 
 [[device]]
 name = "overhead_d435"
@@ -81,6 +88,11 @@ key = "usb:8086:0b07:044322072026"
 label = "RealSense D435 side"
 
 [[device]]
+name = "wrist_d405"
+key = "usb:8086:0b5b:218622274411"
+label = "RealSense D405"
+
+[[device]]
 name = "obsbot"
-key = "usb:3564:fef4@UNKNOWN"
+key = "usb:3564:fef4@1-2"
 label = "OBSBOT Tiny 4K"
