@@ -83,3 +83,41 @@ def test_a_hidden_camera_stays_in_the_layout_but_switched_off():
     assert set(views) == {"obsbot", "overhead_d435", "side_d435"}
     assert views["overhead_d435"].visible is False
     assert views["side_d435"].visible is not False and views["obsbot"].visible is not False
+
+
+HOMED_1824 = Path("/archive/datasets/bam_rig/full_arm/homed/homed_2026-11-13T182448Z.json")
+
+
+def test_the_3d_arm_uses_the_same_joint_angles_as_the_plots_and_the_homed_file():
+    """Ground truth (Sim to Real Agent, 2026-11-13, confirmed by the ArUco sign fits): for revolute_11/14/17/5,
+    q_joint = +1 * (q_board - zero_board_rad) + 0 per homed_2026-11-13T182448Z.json. The 3D arm once re-mapped a joint-frame q
+    and drew W2 145 deg off."""
+    if not (WRIST_AB.exists() and HOMED_1824.exists()):
+        pytest.skip("not on this machine")
+    from data_recorder.adapters import rack_run
+    from data_recorder.replay import urdf_angles
+
+    homed = json.loads(HOMED_1824.read_text())["joints"]
+    source = json.loads(WRIST_AB.read_text())["joints"]
+    angles = urdf_angles(rack_run.parse(WRIST_AB, homed=None))
+    for joint in ("revolute_11", "revolute_14", "revolute_17", "revolute_5"):
+        entry = homed[joint]
+        rows = source[joint]["rows"]
+        expected = [entry["sign"] * (row["q_board"] - entry["zero_board_rad"]) + (entry.get("joint_at_zero_rad") or 0.0) for row in rows]
+        got = angles[joint][1]
+        assert len(got) == len(rows), joint
+        assert max(abs(g - e) for g, e in zip(got, expected)) < 1e-6, joint
+        assert max(abs(g - row["q"]) for g, row in zip(got, rows)) < 1e-6, joint
+
+
+def test_the_unpowered_five_bar_is_drawn_at_its_stated_pose_and_flagged():
+    if not WRIST_AB.exists():
+        pytest.skip("not on this machine")
+    from data_recorder.adapters import rack_run
+    from data_recorder.replay import FIVEBAR_JOINTS, assumed_fivebar
+
+    run = rack_run.parse(WRIST_AB, homed=None)
+    pose = assumed_fivebar(run)
+    assert set(pose) == set(FIVEBAR_JOINTS)  # none of them has rows: all five are assumptions
+    assert all(value == 0.0 for value in pose.values())  # the run states the description's zero (fivebar_pose.assumed_for_gravity_deg)
+    assert run.fivebar_pose and run.fivebar_pose.get("angles_deg") is None

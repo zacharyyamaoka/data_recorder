@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections.abc import Mapping
 import math
 import re
 import sys
@@ -77,13 +78,29 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
     # WHY the earliest wall of anything is t = 0: the camera may start before the first row, and a negative t would hide it.
     first_frames = [next((w for w in walls if not math.isnan(w)), None) for _, _, walls in clips]
     origin = min([wall for wall in (run.first_wall, *first_frames) if wall is not None], default=None)
+    ghost: list[str] = []
+    arm_name = "arm"
+    fivebar = assumed_fivebar(run) if urdf_path is not None else {}
+    if fivebar:
+        measured = bool((run.fivebar_pose or {}).get("angles_deg"))
+        arm_name = "arm · five-bar " + ("measured pose" if measured else "ASSUMED pose (unpowered, not measured)")
+        if not measured:
+            try:
+                ghost = _fivebar_visual_paths(urdf_path, fivebar)
+            except Exception as error:  # noqa: BLE001 - a bad URDF must cost the ghosting, never the recording
+                warnings.warn(f"replay: could not read {urdf_path} for the five-bar ghost ({type(error).__name__}: {error})")
     sink = FileSink(out)
     rec = Recorder("real", episode=evidence.stem, sinks=[sink], source=f"replay:{evidence}",
-                   blueprint=review_blueprint(urdf=urdf_path is not None, metrics=bool(run.moves), hidden_cameras=hidden_cameras))
+                   blueprint=review_blueprint(urdf=urdf_path is not None, metrics=bool(run.moves), hidden_cameras=hidden_cameras,
+                                              ghost_paths=ghost, arm_name=arm_name))
     try:
         if origin is not None:
             rec.set_time(wall=origin)
         rack_run.log(rec, run)
+        if fivebar and not (run.fivebar_pose or {}).get("angles_deg"):
+            with rec.at(wall=origin):
+                rec.event("five-bar drawn at an ASSUMED pose (" + str((run.fivebar_pose or {}).get("state") or "unpowered")
+                          + "): not measured; ghosted in the 3D view", level="WARN")
         for name, mp4, walls in clips:
             rec.video(name, mp4, walls)
         if urdf_path is not None and origin is not None:
@@ -154,6 +171,46 @@ def _clips(folder: Path) -> list[tuple[str, Path, list[float]]]:
     return clips
 
 
+FIVEBAR_JOINTS = ("revolute_3", "revolute_6", "revolute_7", "revolute_8", "revolute_34")  # J1, J2, C1 + the two passives
+
+
+def _fivebar_visual_paths(urdf_path: Path, joints: Mapping[str, float]) -> list[str]:
+    """The visual-mesh entity paths of the links the given (unmeasured) joints move: what the 3D view ghosts."""
+    import rerun as rr
+
+    tree = rr.urdf.UrdfTree.from_file_path(urdf_path, entity_path_prefix=URDF_ENTITY)
+    paths: list[str] = []
+    for name in joints:
+        joint = tree.get_joint_by_name(name)
+        if joint is not None:
+            paths += [path.replace("\\", "") for path in tree.get_visual_geometry_paths(tree.get_joint_child(joint))]
+    return paths
+
+
+def urdf_angles(run: rack_run.RackRun) -> dict[str, tuple[list[float], list[float]]]:
+    """joint -> (walls, URDF angles in rad) for every mapped joint, by `rack_run.joint_angle` (the one rule)."""
+    angles: dict[str, tuple[list[float], list[float]]] = {}
+    for wall, can_id, row in run.samples:
+        mapping = run.mappings.get(can_id)
+        if mapping is None:
+            continue
+        angle = rack_run.joint_angle(row, mapping)
+        if angle is not None:
+            walls, values = angles.setdefault(mapping.joint, ([], []))
+            walls.append(wall)
+            values.append(angle)
+    return angles
+
+
+def assumed_fivebar(run: rack_run.RackRun) -> dict[str, float]:
+    """Five-bar joints with no rows -> the pose the run states for them (rad): `fivebar_pose.angles_deg` when measured, else
+    its `assumed_for_gravity_deg`, else the description's zero."""
+    mapped = {mapping.joint for mapping in run.mappings.values()}
+    stated = run.fivebar_pose or {}
+    degrees = stated.get("angles_deg") or stated.get("assumed_for_gravity_deg") or {}
+    return {joint: math.radians(float(degrees.get(joint, 0.0) or 0.0)) for joint in FIVEBAR_JOINTS if joint not in mapped}
+
+
 def _log_urdf(sink: object, run: rack_run.RackRun, urdf_path: Path, origin: float) -> None:
     """The URDF's geometry once, then every mapped joint's transform at each of its measured rows."""
     import rerun as rr
@@ -165,14 +222,13 @@ def _log_urdf(sink: object, run: rack_run.RackRun, urdf_path: Path, origin: floa
     tree = rr.urdf.UrdfTree.from_file_path(urdf_path, entity_path_prefix=URDF_ENTITY)
     tree.log_urdf_to_recording(stream)
     stream.log(URDF_ENTITY, rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)  # the v2 export is hung: z up (SEAM.md)
-    angles: dict[str, tuple[list[float], list[float]]] = {}
-    for wall, can_id, row in run.samples:
-        mapping = run.mappings.get(can_id)
-        q = rack_run._number(row.get("q"))
-        if mapping is not None and q is not None:
-            walls, values = angles.setdefault(mapping.joint, ([], []))
-            walls.append(wall)
-            values.append(mapping(q))
+    angles = urdf_angles(run)
+    # WHY the five-bar is logged at its stated pose: unpowered joints (J1/J2/C1 and the passives) have no rows, and an unlogged
+    # joint silently draws the description's zero. Its pose is an assumption, so the blueprint ghosts it and labels it.
+    for name, angle_rad in assumed_fivebar(run).items():
+        joint = tree.get_joint_by_name(name)
+        if joint is not None:
+            stream.log(f"{URDF_ENTITY}/joint_transforms/{name}", joint.compute_transform(angle_rad, clamp=False), static=True)
     for name, (walls, values) in angles.items():
         joint = tree.get_joint_by_name(name)
         if joint is None:

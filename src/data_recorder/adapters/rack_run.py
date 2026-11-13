@@ -84,6 +84,7 @@ class RackRun:
     moves: list[Move] = field(default_factory=list)  # only those with a t_wall_start
     sim: list[tuple[float, str, float, float | None, float | None]] = field(default_factory=list)  # (wall, joint, q, qd, tau), URDF frame
     skipped: int = 0  # rows with no usable time, or in a rows-list with no board identity
+    fivebar_pose: dict[str, Any] | None = None  # the run's own statement of the unpowered five-bar's pose (wrist_ab), if any
 
     @property
     def first_wall(self) -> float | None:
@@ -99,6 +100,8 @@ def parse(path: str | Path, homed: str | Path | None = DEFAULT_HOMED) -> RackRun
     path = Path(path)
     document = json.loads(path.read_text())
     run = RackRun(path)
+    if isinstance(document, dict) and isinstance(document.get("fivebar_pose"), dict):
+        run.fivebar_pose = document["fivebar_pose"]
     homed_by_can = _read_homed(homed)
     own_by_can, can_by_joint = _own_mappings(document)
     run.mappings = {**homed_by_can, **own_by_can}
@@ -250,6 +253,20 @@ def _sim_rows(document: Any, run: RackRun) -> list[tuple[float, str, float, floa
 
 
 # ── the board -> URDF joint ───────────────────────────────────────────────────────────────────────────────
+
+
+def joint_angle(row: dict[str, Any], mapping: BoardMapping | None, key: str = "q") -> float | None:
+    """The URDF joint angle (rad) a row means, for every consumer (plots and the 3D arm).
+
+    WHY one function: a row with `q_board` (wrist_ab) already carries q in the joint frame; older rack rows carry the board angle
+    in q. The 3D arm once applied the board->joint map to a joint-frame q and drew W2 145 deg off while the plots were right
+    (Zach, 2026-11-13: "the 3D model doesn't match the real arm")."""
+    value = _number(row.get(key))
+    if value is None:
+        return None
+    if row.get("q_board") is not None:
+        return value
+    return None if mapping is None else mapping(value)
 
 
 def _log_joint(rec: Recorder, mapping: BoardMapping, row: dict[str, Any], *, joint_frame: bool = False) -> None:

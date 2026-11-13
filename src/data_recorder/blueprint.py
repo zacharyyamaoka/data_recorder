@@ -91,7 +91,13 @@ def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collec
     return rrb.Blueprint(rrb.Vertical(upper, lanes, row_shares=[5, 1]), collapse_panels=False)
 
 
-def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: Collection[str] = ()) -> Callable[..., Any]:
+# WHY these numbers: bam_live_viewer (Viser) ghosts a link whose pose rests on an unhomed joint in this cool tint at this opacity
+# (bam_live_viewer/scene.py GHOST_RGB / GHOST_OPACITY); the replay uses the same so the two viewers agree.
+GHOST_RGBA = (125, 140, 175, round(0.22 * 255))
+
+
+def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: Collection[str] = (),
+                     ghost_paths: Collection[str] = (), arm_name: str = "arm") -> Callable[..., Any]:
     """The "A->B review" layout as a `Recorder(blueprint=...)` callable: the recorder passes it (joints, devices, cameras, videos).
 
         top     one 2D view per video, and the arm's 3D view when a URDF was logged under `/robot`
@@ -132,8 +138,13 @@ def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: 
         if urdf:
             # WHY hidden, not excluded (Zach via W1, 2026-11-13): the collision boxes outline every link and bury the visual
             # meshes; they stay in the view's tree one eye-click away.
-            top.append(rrb.Spatial3DView(origin="/robot", name="arm",
-                                         overrides={f"/robot/{URDF_ROBOT}/collision_geometries": rrb.EntityBehavior(visible=False)}))
+            import rerun as rr
+
+            overrides: dict[str, Any] = {f"/robot/{URDF_ROBOT}/collision_geometries": rrb.EntityBehavior(visible=False)}
+            for path in ghost_paths:
+                overrides["/" + path.lstrip("/")] = [rr.Asset3D.from_fields(albedo_factor=GHOST_RGBA),
+                                                     rr.Mesh3D.from_fields(albedo_factor=GHOST_RGBA)]
+            top.append(rrb.Spatial3DView(origin="/robot", name=arm_name, overrides=overrides))
         lanes = rrb.Horizontal(
             rrb.StateTimelineView(origin="/", contents=["+ /stage/**", "+ /flags/**"], name="stage"),
             rrb.TextLogView(origin="/events", name="events"),
