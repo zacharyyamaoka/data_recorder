@@ -3,6 +3,8 @@
 #   ln -sf /home/bam/data_recorder/systemd/data-recorder.service ~/.config/systemd/user/ && systemctl --user daemon-reload
 #   systemctl --user enable --now data-recorder.service
 # Stop / disable: systemctl --user disable --now data-recorder.service
+# Disk ceiling: 5 GiB of low-rate log (rotating, oldest segment deleted) + 20 GiB of dumps (refused past that, never deleted),
+# all under /archive/datasets/bam_rig/recorder.
 #
 # WHY a user service: a flight recorder records nothing if it was not already running when the fault happened
 # (DP-164: "You can only save data retrospectively if you have already recorded it!"). It is passive: it reads
@@ -15,8 +17,12 @@ After=default.target
 ExecStart=/home/bam/data_recorder/.venv/bin/data-recorder run --config /home/bam/data_recorder/rigs/bam_arm.toml
 Restart=on-failure
 RestartSec=5
-# WHY Nice: recording is a side channel; the rig's control processes always win the CPU.
+# WHY these weights: recording is a side channel; the rig's powered units run at CPUWeight=2000, so they always win the
+# CPU and the disk. MemoryMax caps the ring + Rerun server (ring 300 s, server buffer 1 GiB) far below the 62 GB box.
 Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=6G
 
 [Install]
 WantedBy=default.target

@@ -7,11 +7,13 @@ rig = "bam-arm"
 enabled = true
 grpc_port = 9876
 web_port = 9090
-memory_limit = "2GiB"
+memory_limit = "1GiB"
 
 [ring]
 seconds = 300
 after_s = 5.0
+max_dump_bytes = 21474836480   # 20 GiB: past this a dump is refused (logged as an ERROR event), never deleted
+min_interval_s = 30.0          # a flapping fault coalesces into one dump per 30 s
 
 [lowrate]
 enabled = true
