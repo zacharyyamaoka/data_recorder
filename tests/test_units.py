@@ -51,7 +51,7 @@ def test_the_real_rig_config_loads():
 def test_entity_names_go_through_path_part():
     from data_recorder import schema
 
-    assert schema.joint_path("positions", "a/b c", "real", "command") == "/positions/a_b_c/real.command"
+    assert schema.joint_path("positions", "a/b c", "real", "command") == "/positions_deg/a_b_c/real.command"
     assert schema.device_path("can 17", "i_q", "real") == "/devices/can_17/i_q/real"
 
 
@@ -105,7 +105,7 @@ def test_ring_dump_keeps_the_blueprint_and_original_timelines(tmp_path: Path):
     path = ring.dump(tmp_path / "d.rrd", reason="unit")
     rec.close()
     rows = rrd_rows(path)
-    assert rows["/positions/revolute_5/real"] in (5, 6)
+    assert rows["/positions_deg/revolute_5/real"] in (5, 6)
     assert any(entity.startswith("/viewport") for entity in rows), "the blueprint must survive in a dump"
     assert ring.last_dump["records"] in (5, 6)
 
@@ -265,3 +265,39 @@ def test_live_sink_listens_on_loopback_only():
     finally:
         rec.close()
     assert not _listen_addresses(grpc) and not _listen_addresses(web), "the rerun server outlived close()"
+
+
+def test_no_angular_series_is_logged_without_its_degree_unit():
+    """Zach's rule (2026-11-13): every angle shown in Rerun is in degrees, with the unit in the path and the legend."""
+    import math
+
+    from data_recorder import Recorder
+    from data_recorder.sinks import Sink
+
+    class Capture(Sink):
+        def __init__(self) -> None:
+            self.records = []
+
+        def write(self, record) -> None:
+            self.records.append(record)
+
+    capture = Capture()
+    rec = Recorder(domain="kin", sinks=[capture], blueprint=False)
+    rec.joints({"revolute_14": math.pi / 2}, kind="target", velocities={"revolute_14": 1.0}, tracking_errors={"revolute_14": 0.01})
+    rec.device("can_15", position=math.pi, velocity=0.5, i_q=0.2, temp_c=30.0)
+    rec.close()
+    entities = {r.entity.lstrip("/") for r in capture.records}
+    angular_roots = ("positions", "velocities", "tracking_errors")
+    for entity in entities:
+        first = entity.split("/")[0]
+        if first in angular_roots:
+            raise AssertionError(f"angular series without a unit: {entity}")
+        if entity.startswith("devices/") and entity.split("/")[2] in ("position", "velocity"):
+            raise AssertionError(f"angular device field without a unit: {entity}")
+    values = {r.entity.lstrip("/"): r.archetype for r in capture.records if type(r.archetype).__name__ == "Scalars"}
+    assert float(values["positions_deg/revolute_14/kin.target"].scalars.as_arrow_array()[0].as_py()) == 90.0
+    assert float(values["devices/can_15/position_deg/kin"].scalars.as_arrow_array()[0].as_py()) == 180.0
+    names = {entity.lstrip("/"): name for entity, name in rec._names.items()}
+    assert names["positions_deg/revolute_14/kin.target"] == "W2 kin.target [deg]"
+    assert names["tracking_errors_deg/revolute_14/kin.target"].endswith("[deg]")
+    assert names["devices/can_15/i_q/kin"].endswith("[A]")

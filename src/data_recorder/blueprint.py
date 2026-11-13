@@ -15,7 +15,32 @@ from typing import Any
 
 import rerun.blueprint as rrb
 
-from data_recorder.schema import JOINT_FIELDS, device_root, path_part
+from data_recorder.robots import joint_label
+from data_recorder.schema import DEVICE_DISPLAY, JOINT_FIELDS, device_root, path_part
+
+# path name -> display unit, for view titles (Rerun 0.40 has no axis labels: the unit goes in the title)
+URDF_ROBOT = "bam_fb_v2"  # rerun.urdf logs under /robot/<robot name>
+_UNIT_BY_PATH = {path_name: unit for path_name, _, unit in DEVICE_DISPLAY.values()}
+
+
+def _joint_title(joint: str, unit: str = "deg") -> str:
+    return f"{joint_label(joint)} · {joint} [{unit}]"
+
+
+def _field_title(field: str) -> str:
+    unit = _UNIT_BY_PATH.get(field, "")
+    base = field.removesuffix("_deg_s").removesuffix("_deg")
+    return f"{base} [{unit}]" if unit else field
+
+
+def _legend(names: Mapping[str, str] | None, *prefixes: str) -> dict[str, Any]:
+    """Per-series legend overrides for a view: every named entity under one of `prefixes` gets its name (with its unit)."""
+    if not names:
+        return {}
+    import rerun as rr
+
+    return {entity: rr.SeriesLines(names=[name]) for entity, name in names.items()
+            if any(entity == prefix or entity.startswith(prefix.rstrip("/") + "/") for prefix in prefixes)}
 
 
 def camera_views(cameras: Collection[str] = (), videos: Collection[str] = (), hidden: Collection[str] = ()) -> list[Any]:
@@ -30,23 +55,25 @@ def camera_views(cameras: Collection[str] = (), videos: Collection[str] = (), hi
 
 
 def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collection[str]] | None = None,
-                      cameras: Collection[str] = (), videos: Collection[str] = ()) -> Any:
+                      cameras: Collection[str] = (), videos: Collection[str] = (), names: Mapping[str, str] | None = None) -> Any:
     """`devices` maps a device name to the scalar fields it logs; `cameras` are the names that log images and `videos`
     the names that log an MP4 (`Recorder.video`)."""
     devices = devices or {}
     tabs: list[Any] = []
     if joints:
-        tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['positions']}/{path_part(joint)}", name=joint)
-                               for joint in sorted(joints)), name="joints"))
+        tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['positions']}/{path_part(joint)}", name=_joint_title(joint),
+                                                  overrides=_legend(names, f"/{JOINT_FIELDS['positions']}/{path_part(joint)}"))
+                               for joint in sorted(joints)), name="joints [deg]"))
     by_field: dict[str, list[str]] = {}
     for device, fields in sorted(devices.items()):
         for field in sorted(fields):
             by_field.setdefault(field, []).append(device)
     if by_field:
         tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin="/devices",
-                                                  contents=[f"+ {device_root(device)}/{path_part(field)}/**" for device in names],
-                                                  name=field)
-                               for field, names in sorted(by_field.items())), name="devices"))
+                                                  contents=[f"+ {device_root(device)}/{path_part(field)}/**" for device in devices_with],
+                                                  name=_field_title(field),
+                                                  overrides=_legend(names, *(f"{device_root(device)}/{path_part(field)}" for device in devices_with)))
+                               for field, devices_with in sorted(by_field.items())), name="devices"))
     top: list[Any] = []
     if tabs:
         top.append(tabs[0] if len(tabs) == 1 else rrb.Tabs(*tabs))
@@ -75,31 +102,38 @@ def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: 
     WHY the per-joint plot is the whole `/positions/<joint>` origin: the reference, the reading and a sim of the same move
     share one plot, which is what an A->B comparison is looked at with."""
 
-    def layout(joints: Collection[str], devices: Mapping[str, Collection[str]], cameras: Collection[str], videos: Collection[str]) -> Any:
+    def layout(joints: Collection[str], devices: Mapping[str, Collection[str]], cameras: Collection[str], videos: Collection[str],
+               names: Mapping[str, str] | None = None) -> Any:
         def by_field(field: str) -> list[str]:
             return [f"+ {device_root(device)}/{path_part(field)}/**" for device, fields in sorted(devices.items()) if field in fields]
 
         tabs: list[Any] = []
         if joints:
-            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['positions']}/{path_part(joint)}", name=joint)
-                                   for joint in sorted(joints)), name="q vs q_ref"))
+            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['positions']}/{path_part(joint)}", name=_joint_title(joint),
+                                                      overrides=_legend(names, f"/{JOINT_FIELDS['positions']}/{path_part(joint)}"))
+                                   for joint in sorted(joints)), name="q vs q_ref [deg]"))
         else:
-            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"{device_root(device)}/position", name=device)
-                                   for device, fields in sorted(devices.items()) if "position" in fields), name="q vs q_ref"))
+            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"{device_root(device)}/position_deg", name=f"{device} [deg]")
+                                   for device, fields in sorted(devices.items()) if "position_deg" in fields), name="q vs q_ref [deg]"))
         if joints:
-            tabs.append(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['tracking_errors']}", name="tracking error"))
-        for field, name in (("i_q", "i_q"), ("temp_c", "temperature")):
+            tabs.append(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['tracking_errors']}", name="tracking error [deg]",
+                                           overrides=_legend(names, f"/{JOINT_FIELDS['tracking_errors']}")))
+        for field, name in (("i_q", "i_q [A]"), ("temp_c", "temperature [°C]")):
             if by_field(field):
-                tabs.append(rrb.TimeSeriesView(origin="/devices", contents=by_field(field), name=name))
+                tabs.append(rrb.TimeSeriesView(origin="/devices", contents=by_field(field), name=name,
+                                               overrides=_legend(names, *(f"{device_root(d)}/{field}" for d in devices))))
         if metrics:
-            tabs.append(rrb.TimeSeriesView(origin="/metrics", name="metrics"))
+            tabs.append(rrb.TimeSeriesView(origin="/metrics", name="J per move"))
         # WHY one row: stacked, three 16:9 cameras each got a sliver of the height (seen on wrist_ab_194839); side by side
         # each is readable, and the 3D arm sits in the same row so cameras, arm and plots all share one time cursor.
         # WHY hidden, not dropped: an uninformative stream for this run (the overhead D435 looks at the belt, never the wrist,
         # in wrist runs: Sim to Real Agent, 2026-11-13) stays in the file and one click away, but the row goes to the others.
         top: list[Any] = camera_views(cameras, videos, hidden=hidden_cameras)
         if urdf:
-            top.append(rrb.Spatial3DView(origin="/robot", name="arm"))
+            # WHY hidden, not excluded (Zach via W1, 2026-11-13): the collision boxes outline every link and bury the visual
+            # meshes; they stay in the view's tree one eye-click away.
+            top.append(rrb.Spatial3DView(origin="/robot", name="arm",
+                                         overrides={f"/robot/{URDF_ROBOT}/collision_geometries": rrb.EntityBehavior(visible=False)}))
         lanes = rrb.Horizontal(
             rrb.StateTimelineView(origin="/", contents=["+ /stage/**", "+ /flags/**"], name="stage"),
             rrb.TextLogView(origin="/events", name="events"),

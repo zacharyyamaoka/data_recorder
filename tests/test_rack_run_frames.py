@@ -4,6 +4,7 @@ board angle in q. The adapter must not map a joint-frame q a second time (it put
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ class Capture(Sink):
 
     def first(self, entity: str) -> float:
         for record in self.records:
-            if record.entity.lstrip("/") == entity:
+            if record.entity.lstrip("/") == entity and hasattr(record.archetype, "scalars") and record.archetype.scalars is not None:
                 return float(record.archetype.scalars.as_arrow_array()[0].as_py())
         raise KeyError(entity)
 
@@ -47,11 +48,11 @@ def test_joint_frame_rows_are_not_mapped_twice(tmp_path: Path, monkeypatch):
     doc = {"joints": {"revolute_14": {"can_id": 15, "sign": 1.0, "zero_board_rad": -2.53, "joint_at_zero_rad": 0.0, "rows": rows}}}
     (tmp_path / "run.json").write_text(json.dumps(doc))
     capture = _convert_with_capture(monkeypatch, tmp_path / "run.json", tmp_path / "run.rrd")
-    assert capture.first("positions/revolute_14/real") == pytest.approx(0.60)
-    assert capture.first("positions/revolute_14/real.target") == pytest.approx(0.61)
-    assert capture.first("devices/can_15/position/real") == pytest.approx(-1.93)
-    assert capture.first("devices/can_15/position/real.target") == pytest.approx(0.61 - 2.53)  # inverted to the board frame
-    assert capture.first("tracking_errors/revolute_14/real") == pytest.approx(0.01)
+    assert capture.first("positions_deg/revolute_14/real") == pytest.approx(math.degrees(0.60))
+    assert capture.first("positions_deg/revolute_14/real.target") == pytest.approx(math.degrees(0.61))
+    assert capture.first("devices/can_15/position_deg/real") == pytest.approx(math.degrees(-1.93))
+    assert capture.first("devices/can_15/position_deg/real.target") == pytest.approx(math.degrees(0.61 - 2.53))  # inverted to the board frame
+    assert capture.first("tracking_errors_deg/revolute_14/real") == pytest.approx(math.degrees(0.01))
 
 
 def test_board_frame_rows_still_map(tmp_path: Path, monkeypatch):
@@ -59,7 +60,7 @@ def test_board_frame_rows_still_map(tmp_path: Path, monkeypatch):
     doc = {"joints": {"revolute_14": {"can_id": 15, "sign": 1.0, "zero_board_rad": -2.53, "joint_at_zero_rad": 0.0, "rows": rows}}}
     (tmp_path / "run.json").write_text(json.dumps(doc))
     capture = _convert_with_capture(monkeypatch, tmp_path / "run.json", tmp_path / "run.rrd")
-    assert capture.first("positions/revolute_14/real") == pytest.approx(0.60)
+    assert capture.first("positions_deg/revolute_14/real") == pytest.approx(math.degrees(0.60))
 
 
 WRIST_AB = Path("/archive/datasets/bam_rig/rack_2026-11-13/wrist_ab/wrist_ab_194839/wrist_ab.json")
@@ -70,8 +71,8 @@ def test_the_real_wrist_ab_run_lands_in_the_joint_frame(tmp_path: Path, monkeypa
         pytest.skip("not on this machine")
     first_row = json.loads(WRIST_AB.read_text())["joints"]["revolute_14"]["rows"][0]
     capture = _convert_with_capture(monkeypatch, WRIST_AB, tmp_path / "ab.rrd")
-    assert capture.first("positions/revolute_14/real") == pytest.approx(first_row["q"])
-    assert capture.first("devices/can_15/position/real") == pytest.approx(first_row["q_board"])
+    assert capture.first("positions_deg/revolute_14/real") == pytest.approx(math.degrees(first_row["q"]))
+    assert capture.first("devices/can_15/position_deg/real") == pytest.approx(math.degrees(first_row["q_board"]))
 
 
 def test_a_hidden_camera_stays_in_the_layout_but_switched_off():

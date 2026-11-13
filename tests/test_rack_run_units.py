@@ -62,9 +62,9 @@ def test_sim_rows_overlay_as_domain_sim(tmp_path: Path):
     doc["joints"]["revolute_11"]["sim_rows"] = [{"t_wall": T0 + 0.01 * k, "q": 0.01 * k, "qd": 0.1} for k in range(50)]
     path.write_text(json.dumps(doc))
     rows = rrd_rows(rack_run.convert(path, tmp_path / "sim.rrd", homed=None))
-    assert rows["/positions/revolute_11/sim"] == 50
-    assert rows["/velocities/revolute_11/sim"] == 50
-    assert rows["/positions/revolute_11/real"] == N and rows["/positions/revolute_11/real.target"] == N
+    assert rows["/positions_deg/revolute_11/sim"] == 50
+    assert rows["/velocities_deg_s/revolute_11/sim"] == 50
+    assert rows["/positions_deg/revolute_11/real"] == N and rows["/positions_deg/revolute_11/real.target"] == N
 
 
 def test_sim_board_rows_use_the_joints_own_sign_and_zero(tmp_path: Path):

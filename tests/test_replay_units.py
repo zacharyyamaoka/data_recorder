@@ -55,7 +55,7 @@ def test_replay_without_a_findable_urdf_still_writes_the_recording(tmp_path: Pat
     subprocess.run([sys.executable, "-m", "data_recorder.replay", str(evidence), "--urdf", str(tmp_path / "missing.urdf"), "-o", str(out)],
                    check=True, timeout=300)
     rows = rrd_rows(out)
-    assert rows["/positions/revolute_11/real"] == N
+    assert rows["/positions_deg/revolute_11/real"] == N
     assert not any(path.startswith("/robot/") for path in rows)
 
 

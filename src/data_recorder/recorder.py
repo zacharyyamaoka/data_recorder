@@ -15,6 +15,7 @@ import numpy as np
 import rerun as rr
 
 from data_recorder import moteus, schema
+from data_recorder.robots import joint_label
 from data_recorder.blueprint import default_blueprint
 from data_recorder.sinks import FileSink, Record, Sink
 
@@ -38,6 +39,7 @@ class Recorder:
         self._fired: list[str] = []
         self._fault_state: dict[str, float] = {}
         self._limit_state: dict[str, float] = {}
+        self._names: dict[str, str] = {}  # entity -> legend text with its unit
         self._last_seen: dict[str, float] = {}
         self._joints: dict[str, None] = {}
         self._devices: dict[str, dict[str, None]] = {}
@@ -105,8 +107,11 @@ class Recorder:
         with self._lock:
             for field, values in (("positions", positions), ("velocities", velocities), ("efforts", efforts),
                                   ("currents", currents), ("tracking_errors", tracking_errors)):
+                scale, unit = schema.JOINT_DISPLAY[field]
                 for joint, value in (values or {}).items():
-                    if self._scalar(schema.joint_path(field, joint, domain or self.domain, kind), value) and field == "positions":
+                    entity = schema.joint_path(field, joint, domain or self.domain, kind)
+                    name = f"{joint_label(joint)} {schema.series(domain or self.domain, kind)} [{unit}]"
+                    if self._scalar(entity, value, scale=scale, name=name) and field == "positions":
                         self._note(self._joints, joint)
             self._finish()
 
@@ -117,8 +122,10 @@ class Recorder:
         with self._lock:
             self._touch(name)
             for field, value in fields.items():
-                if self._scalar(schema.device_path(name, field, self.domain, kind), value):
-                    self._note(self._devices.setdefault(name, {}), field)
+                path_name, scale, unit = schema.device_field(field)
+                label = f"{name} {field} {schema.series(self.domain, kind)}" + (f" [{unit}]" if unit else "")
+                if self._scalar(schema.device_path(name, field, self.domain, kind), value, scale=scale, name=label):
+                    self._note(self._devices.setdefault(name, {}), path_name)
                 # WHY measured only: a fault trigger is a reading from the board, not a number someone sent or asked for.
                 if field == "fault" and kind == "measured" and self._watch_fault(name, value):
                     self._emit(schema.events_path(self.domain),
@@ -247,7 +254,8 @@ class Recorder:
             seen[name] = None
             self._blueprint_dirty = True
 
-    def _scalar(self, entity: str, value: Any) -> bool:
+    def _scalar(self, entity: str, value: Any, *, scale: float = 1.0, name: str | None = None) -> bool:
+        """`value` in SI; `scale` converts it to the display unit (rad -> deg). `name` is the legend text (blueprint)."""
         if value is None:
             return False
         try:
@@ -258,7 +266,12 @@ class Recorder:
         if not math.isfinite(number):
             self.stats["skipped_non_finite"] += 1
             return False
-        self._emit(entity, rr.Scalars(number))
+        # WHY the legend name goes in the blueprint, not the data: it is display config, and a static legend row would add a
+        # row to every series (Rerun's reader counts it); the blueprint is re-sent when a new series appears.
+        if name is not None and self._names.get(entity) != name:
+            self._names[entity] = name
+            self._blueprint_dirty = True
+        self._emit(entity, rr.Scalars(number * scale))
         return True
 
     def _watch_fault(self, device: str, code: Any) -> bool:
@@ -322,7 +335,10 @@ class Recorder:
             return
         self._blueprint_sent = now
         self._blueprint_dirty = False
-        layout = self._blueprint_layout(self._joints, self._devices, self._cameras, self._videos)
+        try:
+            layout = self._blueprint_layout(self._joints, self._devices, self._cameras, self._videos, names=dict(self._names))
+        except TypeError:  # a caller's own layout that takes no legend names
+            layout = self._blueprint_layout(self._joints, self._devices, self._cameras, self._videos)
         pinned = self._pinned or (0.0, None, None)
         self._fan_out(Record(pinned[1], pinned[0], None, "blueprint", layout, True, "blueprint"))
 

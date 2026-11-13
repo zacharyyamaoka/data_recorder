@@ -24,10 +24,10 @@ def test_device_kind_picks_the_series(tmp_path: Path):
             rec.device("can_14", kind="command", position=0.1 * k + 0.01)
             rec.device("can_14", kind="target", position=0.1 * k + 0.02, velocity=0.0)
     rows = rrd_rows(out)
-    assert rows["/devices/can_14/position/real"] == 5
-    assert rows["/devices/can_14/position/real.command"] == 5
-    assert rows["/devices/can_14/position/real.target"] == 5
-    assert rows["/devices/can_14/velocity/real.target"] == 5
+    assert rows["/devices/can_14/position_deg/real"] == 5
+    assert rows["/devices/can_14/position_deg/real.command"] == 5
+    assert rows["/devices/can_14/position_deg/real.target"] == 5
+    assert rows["/devices/can_14/velocity_deg_s/real.target"] == 5
     assert "/devices/can_14/velocity/real" not in rows
 
 
@@ -55,8 +55,8 @@ def test_tracking_errors_land_beside_the_other_joint_fields(tmp_path: Path):
             rec.joints({"revolute_11": 0.5}, tracking_errors={"revolute_11": 0.002})
             rec.joints({"revolute_11": 0.502}, kind="target")
     rows = rrd_rows(out)
-    assert rows["/tracking_errors/revolute_11/real"] == 4
-    assert rows["/positions/revolute_11/real.target"] == 4
+    assert rows["/tracking_errors_deg/revolute_11/real"] == 4
+    assert rows["/positions_deg/revolute_11/real.target"] == 4
 
 
 def _video(path: Path, frames: int = 20, fps: int = 10) -> None:

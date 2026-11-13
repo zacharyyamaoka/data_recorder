@@ -19,8 +19,23 @@ TIMELINE_T = "t"  # duration, seconds since the recording started (robot_msgs' t
 TIMELINE_WALL = "wall"  # timestamp, unix seconds, on live data
 TIMELINE_STEP = "step"  # sequence, for sims that have steps
 
-JOINT_FIELDS = {"positions": "positions", "velocities": "velocities", "efforts": "efforts", "currents": "currents",
-                "tracking_errors": "tracking_errors"}
+# WHY degrees in Rerun (Zach's standing rule, restated 2026-11-13 over a tracking-error plot of "+-0.04" with no unit): code and
+# stored data stay SI (rad); every angle shown to him is in degrees, converted at the display edge. Rerun 0.40 has no unit or
+# axis-label support on Scalars, so the unit lives in the entity path, the legend name and the view title.
+RAD_TO_DEG = 57.29577951308232
+JOINT_FIELDS = {"positions": "positions_deg", "velocities": "velocities_deg_s", "efforts": "efforts", "currents": "currents",
+                "tracking_errors": "tracking_errors_deg"}
+JOINT_DISPLAY = {"positions": (RAD_TO_DEG, "deg"), "velocities": (RAD_TO_DEG, "deg/s"), "efforts": (1.0, "N·m"),
+                 "currents": (1.0, "A"), "tracking_errors": (RAD_TO_DEG, "deg")}
+# device fields the caller passes in SI -> (path name, scale, unit); a field not listed keeps its own name and no scale
+DEVICE_DISPLAY = {"position": ("position_deg", RAD_TO_DEG, "deg"), "velocity": ("velocity_deg_s", RAD_TO_DEG, "deg/s"),
+                  "torque": ("torque", 1.0, "N·m"), "i_q": ("i_q", 1.0, "A"), "i_d": ("i_d", 1.0, "A"),
+                  "voltage": ("voltage", 1.0, "V"), "temp_c": ("temp_c", 1.0, "°C"), "power_w": ("power_w", 1.0, "W")}
+
+
+def device_field(field: str) -> tuple[str, float, str]:
+    """(path name, scale from SI, display unit) for a device field."""
+    return DEVICE_DISPLAY.get(field, (field, 1.0, ""))
 KINDS = ("measured", "target", "command")  # what a series is: the reading, the reference it should follow, what was sent
 AXIS_LENGTH = 0.1  # metres: the triad drawn at every pose, as robot_msgs does
 
@@ -44,7 +59,7 @@ def device_root(device: str) -> str:
 
 
 def device_path(device: str, field: str, domain: str, kind: str = "measured") -> str:
-    return f"{device_root(device)}/{path_part(field)}/{path_part(series(domain, kind))}"
+    return f"{device_root(device)}/{path_part(device_field(field)[0])}/{path_part(series(domain, kind))}"
 
 
 def image_path(camera: str, domain: str) -> str:
