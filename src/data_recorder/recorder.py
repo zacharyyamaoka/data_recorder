@@ -24,7 +24,7 @@ _BLUEPRINT_MIN_PERIOD_S = 1.0
 
 class Recorder:
     def __init__(self, domain: str = "real", episode: str | None = None, sinks: Sequence[Sink] = (), *,
-                 source: str | None = None, blueprint: bool = True) -> None:
+                 source: str | None = None, blueprint: bool | Callable[..., Any] = True) -> None:
         self.domain = domain
         self.episode = episode
         self.source = source or "data_recorder"
@@ -41,7 +41,11 @@ class Recorder:
         self._joints: dict[str, None] = {}
         self._devices: dict[str, dict[str, None]] = {}
         self._cameras: dict[str, None] = {}
-        self._blueprint_on = blueprint
+        self._videos: dict[str, None] = {}
+        # WHY a callable is allowed: a review replay lays its view out differently from the live cell; it gets the same
+        # (joints, devices, cameras, videos) the default layout does.
+        self._blueprint_on = bool(blueprint)
+        self._blueprint_layout = blueprint if callable(blueprint) else default_blueprint
         self._blueprint_dirty = False
         self._blueprint_sent = float("-inf")
         self._closed = False
@@ -93,22 +97,28 @@ class Recorder:
 
     def joints(self, positions: Mapping[str, float | None] | None = None, kind: str = "measured",
                velocities: Mapping[str, float | None] | None = None, efforts: Mapping[str, float | None] | None = None,
-               currents: Mapping[str, float | None] | None = None) -> None:
+               currents: Mapping[str, float | None] | None = None,
+               tracking_errors: Mapping[str, float | None] | None = None) -> None:
+        """`tracking_errors` is target - measured (rad), logged at `/tracking_errors/<joint>/<series>` like the other fields."""
         with self._lock:
             for field, values in (("positions", positions), ("velocities", velocities), ("efforts", efforts),
-                                  ("currents", currents)):
+                                  ("currents", currents), ("tracking_errors", tracking_errors)):
                 for joint, value in (values or {}).items():
                     if self._scalar(schema.joint_path(field, joint, self.domain, kind), value) and field == "positions":
                         self._note(self._joints, joint)
             self._finish()
 
-    def device(self, name: str, /, **fields: float | None) -> None:
+    def device(self, name: str, /, *, kind: str = "measured", **fields: float | None) -> None:
+        """A device's raw fields. `kind` picks the series like a joint's: `real`, `real.target` (the reference), `real.command`."""
+        if kind not in schema.KINDS:
+            raise ValueError(f"device kind must be one of {schema.KINDS}, not {kind!r}")
         with self._lock:
             self._touch(name)
             for field, value in fields.items():
-                if self._scalar(schema.device_path(name, field, self.domain), value):
+                if self._scalar(schema.device_path(name, field, self.domain, kind), value):
                     self._note(self._devices.setdefault(name, {}), field)
-                if field == "fault":
+                # WHY measured only: a fault trigger is a reading from the board, not a number someone sent or asked for.
+                if field == "fault" and kind == "measured":
                     self._watch_fault(name, value)
             self._finish()
 
@@ -125,6 +135,31 @@ class Recorder:
             self._touch(camera)
             self._note(self._cameras, camera)
             self._emit(schema.image_path(camera, self.domain), archetype)
+            self._finish()
+
+    def video(self, camera: str, mp4_path: str | Path, frame_walls: Sequence[float]) -> None:
+        """An MP4 as one static `AssetVideo` plus one `VideoFrameReference` per frame at that frame's wall time.
+
+        `frame_walls[i]` (unix seconds) is the wall time of the i-th frame; the in-video timestamps come from the file itself.
+        Frames beyond the shorter of the two are dropped, and a WARN event at the first frame says so."""
+        asset = rr.AssetVideo(path=str(mp4_path))
+        in_video_nanos = asset.read_frame_timestamps_nanos()
+        count = min(len(in_video_nanos), len(frame_walls))
+        with self._lock:
+            self._note(self._videos, camera)
+            entity = schema.video_path(camera, self.domain)
+            self._emit(entity, asset, static=True)
+            for nanos, wall in zip(in_video_nanos[:count], frame_walls[:count]):
+                if not _finite(wall):
+                    self.stats["skipped_non_finite"] += 1
+                    continue
+                with self.at(wall=float(wall)):
+                    self._emit(entity, rr.VideoFrameReference(nanoseconds=int(nanos)))
+            if count and (count != len(in_video_nanos) or count != len(frame_walls)):
+                # WHY at the first frame: an unpinned event would be stamped with the clock, far from the recording's own time.
+                with self.at(wall=float(frame_walls[0])):
+                    self.event(f"video {camera}: {len(in_video_nanos)} frames in the file, {len(frame_walls)} wall times; "
+                               f"paired the first {count}", level="WARN")
             self._finish()
 
     def stage(self, name: str) -> None:
@@ -262,7 +297,7 @@ class Recorder:
             return
         self._blueprint_sent = now
         self._blueprint_dirty = False
-        layout = default_blueprint(self._joints, self._devices, self._cameras)
+        layout = self._blueprint_layout(self._joints, self._devices, self._cameras, self._videos)
         pinned = self._pinned or (0.0, None, None)
         self._fan_out(Record(pinned[1], pinned[0], None, "blueprint", layout, True, "blueprint"))
 

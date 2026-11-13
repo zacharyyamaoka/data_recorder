@@ -118,6 +118,11 @@ class FileSink(Sink):
         self.path = Path(path)
         self._writer = StreamWriter(_new_stream(self.path))
 
+    @property
+    def stream(self) -> rr.RecordingStream:
+        """The file's RecordingStream, for a caller that must log what the schema has no record for (the replay's URDF)."""
+        return self._writer.stream
+
     def write(self, record: Record) -> None:
         self._writer.write(record)
 

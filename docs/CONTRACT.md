@@ -28,8 +28,10 @@ Every name segment goes through `robot_msgs.viz.rerun.path_part`.
 | What | Entity path | Archetype |
 |---|---|---|
 | joint position / velocity / effort / current | `/positions/<joint>/<series>`, `/velocities/…`, `/efforts/…`, `/currents/…` | `Scalars` |
-| a device's raw field (board angle, i_q, V, °C, fault code, mode) | `/devices/<device>/<field>/<domain>` | `Scalars` |
+| a joint's tracking error (target − measured, rad) | `/tracking_errors/<joint>/<series>` | `Scalars` |
+| a device's raw field (board angle, i_q, V, °C, fault code, mode) | `/devices/<device>/<field>/<series>` (`real` measured, `real.target` the reference, `real.command` what was sent) | `Scalars` |
 | a camera frame | `/devices/<camera>/image/<domain>` | `EncodedImage` (JPEG/PNG bytes) or `Image` (H×W×3 uint8 RGB) |
+| a camera's recorded video | `/devices/<camera>/video/<domain>` | static `AssetVideo` plus one `VideoFrameReference` per frame at that frame's wall time |
 | a stage / state transition | `/stage/<domain>` | `StateChange(state=name)` |
 | a per-step boolean (collision, contact, grasped) | `/flags/<name>/<domain>` | `StateChange(state=name or "no <name>")` |
 | notes, warnings, faults | `/events/<domain>` | `TextLog` (fault → level ERROR) |
@@ -49,9 +51,11 @@ carry `schema`, `domain`, `episode` and `source`. Application id: `data_recorder
 rec = Recorder(domain="real", episode=None, sinks=[...])      # live service builds this from a config
 rec = Recorder.to_file("run.rrd", domain="mujoco", episode="pick-0007")   # offline adapter: one call
 rec.set_time(t_s, step=None, wall=None)       # optional; default t = now - start, wall = now
-rec.joints({"revolute_5": 0.31}, kind="measured", velocities=None, efforts=None, currents=None)
+rec.joints({"revolute_5": 0.31}, kind="measured", velocities=None, efforts=None, currents=None, tracking_errors=None)
 rec.device("can_17", position=0.31, velocity=0.0, voltage=36.5, temp_c=31.0, fault=0, mode=10, i_q=0.2)
+rec.device("can_17", kind="command", position=0.30)       # kind: "measured" | "target" | "command" -> real, real.target, real.command
 rec.image("obsbot", jpeg_bytes_or_rgb_array)
+rec.video("side_d435", "side.mp4", frame_walls)           # frame_walls[i] = unix wall time of the i-th frame (from the camera's CSV)
 rec.stage("homing:touch")
 rec.flag("collision", True)
 rec.event("text", level="INFO")               # INFO | WARN | ERROR
@@ -61,6 +65,11 @@ rec.close()                                   # also a context manager
 ```
 
 - `set_time` with only `wall` sets `t = wall - (first wall seen)`; with neither, both come from the clock.
+- `tracking_errors` is `target - measured` in rad, a measured-kind field: `rec.joints(tracking_errors={"revolute_11": 0.002})` lands at
+  `/tracking_errors/revolute_11/real`. It is logged beside the target and measured positions, never computed by the recorder.
+- `video` reads the in-video frame timestamps from the MP4 (`AssetVideo.read_frame_timestamps_nanos()`) and pairs them with
+  `frame_walls` by index; a count mismatch pairs the overlap and logs a WARN event. The blueprint gets a 2D view per video camera.
+- A device `fault` raises a trigger only for `kind="measured"`.
 - `None` values are skipped, never logged as NaN. A non-finite number is skipped and counted.
 - **A fault trigger fires on a rising edge**: `fault(...)` with a non-zero code, or `device(..., fault=k)`
   with `k != 0` where that device's previous fault was `0`/`None`. Listeners registered with

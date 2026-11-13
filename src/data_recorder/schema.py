@@ -19,7 +19,9 @@ TIMELINE_T = "t"  # duration, seconds since the recording started (robot_msgs' t
 TIMELINE_WALL = "wall"  # timestamp, unix seconds, on live data
 TIMELINE_STEP = "step"  # sequence, for sims that have steps
 
-JOINT_FIELDS = {"positions": "positions", "velocities": "velocities", "efforts": "efforts", "currents": "currents"}
+JOINT_FIELDS = {"positions": "positions", "velocities": "velocities", "efforts": "efforts", "currents": "currents",
+                "tracking_errors": "tracking_errors"}
+KINDS = ("measured", "target", "command")  # what a series is: the reading, the reference it should follow, what was sent
 AXIS_LENGTH = 0.1  # metres: the triad drawn at every pose, as robot_msgs does
 
 DEFAULT_GRPC_PORT = 9876
@@ -41,12 +43,16 @@ def device_root(device: str) -> str:
     return f"/devices/{path_part(device)}"
 
 
-def device_path(device: str, field: str, domain: str) -> str:
-    return f"{device_root(device)}/{path_part(field)}/{path_part(domain)}"
+def device_path(device: str, field: str, domain: str, kind: str = "measured") -> str:
+    return f"{device_root(device)}/{path_part(field)}/{path_part(series(domain, kind))}"
 
 
 def image_path(camera: str, domain: str) -> str:
     return f"{device_root(camera)}/image/{path_part(domain)}"
+
+
+def video_path(camera: str, domain: str) -> str:
+    return f"{device_root(camera)}/video/{path_part(domain)}"
 
 
 def stage_path(domain: str) -> str:

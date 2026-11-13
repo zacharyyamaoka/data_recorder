@@ -18,9 +18,17 @@ import rerun.blueprint as rrb
 from data_recorder.schema import JOINT_FIELDS, device_root, path_part
 
 
+def camera_views(cameras: Collection[str] = (), videos: Collection[str] = ()) -> list[Any]:
+    """One 2D view per camera that logs images (`/devices/<camera>/image`) and per camera that logs a video."""
+    return ([rrb.Spatial2DView(origin=f"{device_root(camera)}/image", name=camera) for camera in sorted(cameras)]
+            + [rrb.Spatial2DView(origin=f"{device_root(camera)}/video", name=f"{camera} (video)" if camera in cameras else camera)
+               for camera in sorted(videos)])
+
+
 def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collection[str]] | None = None,
-                      cameras: Collection[str] = ()) -> Any:
-    """`devices` maps a device name to the scalar fields it logs; `cameras` are the names that log images."""
+                      cameras: Collection[str] = (), videos: Collection[str] = ()) -> Any:
+    """`devices` maps a device name to the scalar fields it logs; `cameras` are the names that log images and `videos`
+    the names that log an MP4 (`Recorder.video`)."""
     devices = devices or {}
     tabs: list[Any] = []
     if joints:
@@ -38,8 +46,8 @@ def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collec
     top: list[Any] = []
     if tabs:
         top.append(tabs[0] if len(tabs) == 1 else rrb.Tabs(*tabs))
-    if cameras:
-        views = [rrb.Spatial2DView(origin=f"{device_root(camera)}/image", name=camera) for camera in sorted(cameras)]
+    if cameras or videos:
+        views = camera_views(cameras, videos)
         top.append(views[0] if len(views) == 1 else rrb.Vertical(*views))
     lanes = rrb.Horizontal(
         rrb.StateTimelineView(origin="/", contents=["+ /stage/**", "+ /flags/**"], name="stage"),
