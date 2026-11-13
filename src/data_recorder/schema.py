@@ -1,0 +1,71 @@
+"""The ONE place entity paths, timelines and ids are defined: schema `data-recorder/1` (docs/CONTRACT.md).
+
+WHY one module: real, kinematic sim and MuJoCo runs must land on the same paths so they overlay in one plot per joint.
+A second spelling of a path anywhere else is a second schema.
+"""
+
+from __future__ import annotations
+
+from urllib.parse import quote
+
+# WHY robot_msgs' path_part, never our own regex: an entity name here must equal the one robot_msgs.show() writes for the
+# same joint, or the two recordings stop overlaying.
+from robot_msgs.viz.rerun import path_part
+
+APPLICATION_ID = "data_recorder"
+SCHEMA = "data-recorder/1"
+
+TIMELINE_T = "t"  # duration, seconds since the recording started (robot_msgs' timeline)
+TIMELINE_WALL = "wall"  # timestamp, unix seconds, on live data
+TIMELINE_STEP = "step"  # sequence, for sims that have steps
+
+JOINT_FIELDS = {"positions": "positions", "velocities": "velocities", "efforts": "efforts", "currents": "currents"}
+AXIS_LENGTH = 0.1  # metres: the triad drawn at every pose, as robot_msgs does
+
+DEFAULT_GRPC_PORT = 9876
+DEFAULT_WEB_PORT = 9090
+DEFAULT_UDP_PORT = 47800
+LOOPBACK = "127.0.0.1"
+
+
+def series(domain: str, kind: str = "measured") -> str:
+    """`real` for measured values, `real.command` / `kin.target` for the others."""
+    return domain if kind == "measured" else f"{domain}.{kind}"
+
+
+def joint_path(field: str, joint: str, domain: str, kind: str = "measured") -> str:
+    return f"/{JOINT_FIELDS[field]}/{path_part(joint)}/{path_part(series(domain, kind))}"
+
+
+def device_root(device: str) -> str:
+    return f"/devices/{path_part(device)}"
+
+
+def device_path(device: str, field: str, domain: str) -> str:
+    return f"{device_root(device)}/{path_part(field)}/{path_part(domain)}"
+
+
+def image_path(camera: str, domain: str) -> str:
+    return f"{device_root(camera)}/image/{path_part(domain)}"
+
+
+def stage_path(domain: str) -> str:
+    return f"/stage/{path_part(domain)}"
+
+
+def flag_path(name: str, domain: str) -> str:
+    return f"/flags/{path_part(name)}/{path_part(domain)}"
+
+
+def events_path(domain: str) -> str:
+    return f"/events/{path_part(domain)}"
+
+
+def pose_path(name: str, domain: str) -> str:
+    return f"/world/{path_part(domain)}/{path_part(name)}"
+
+
+def viewer_url(grpc_port: int, web_port: int) -> str:
+    """The web viewer pointed at the gRPC proxy, e.g. http://127.0.0.1:9090/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A9876%2Fproxy."""
+    proxy = f"rerun+http://{LOOPBACK}:{grpc_port}/proxy"
+    return f"http://{LOOPBACK}:{web_port}/?url={quote(proxy, safe='')}"
