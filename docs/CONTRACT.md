@@ -33,6 +33,7 @@ Every name segment goes through `robot_msgs.viz.rerun.path_part`.
 | a named run or move metric (cost J, RMS error) | `/metrics/<name>/<domain>` | `Scalars` |
 | a camera frame | `/devices/<camera>/image/<domain>` | `EncodedImage` (JPEG/PNG bytes) or `Image` (H×W×3 uint8 RGB) |
 | a camera's recorded video | `/devices/<camera>/video/<domain>` | static `AssetVideo` plus one `VideoFrameReference` per frame at that frame's wall time |
+| a camera's twin overlay (the twin blended over its frames) | `/devices/<camera>/overlay/<domain>` | `EncodedImage` (JPEG) per frame at that frame's wall time |
 | a stage / state transition | `/stage/<domain>` | `StateChange(state=name)` |
 | a per-step boolean (collision, contact, grasped) | `/flags/<name>/<domain>` | `StateChange(state=name or "no <name>")` |
 | notes, warnings, faults | `/events/<domain>` | `TextLog` (fault → level ERROR) |
@@ -105,6 +106,10 @@ rec.close()                                   # also a context manager
 - `python -m data_recorder.replay <evidence.json> [--videos DIR] [--homed PATH] [--urdf PATH | --no-urdf] [-o OUT]`: rack_run plus
   each `<name>.mp4` with its `<name>.csv` (`frame_index,t_wall`) via `rec.video`, plus the bam_fb_v2 URDF under `/robot` animated by
   every mapped joint (`/robot/joint_transforms/<joint>`), with the "A->B review" blueprint.
+  `--overlay <camera>` (off by default; `[overlay]` extra) adds `/devices/<camera>/overlay/<domain>`, that camera's device fields
+  `anchor_reproj_px`, `anchor_shift_mm`, `oracle_reproj_px` per frame, and `<evidence stem>_overlay_<camera>.mp4` beside the evidence
+  (`data_recorder.overlay`; `data-recorder overlay <json> --videos DIR [-o MP4]` writes only the MP4). Added 2026-11-13 (Zach via the
+  Sprint Agent): adds-only, no existing path changes.
 
 ## Service (`data-recorder run --config rigs/bam_arm.toml`)
 
