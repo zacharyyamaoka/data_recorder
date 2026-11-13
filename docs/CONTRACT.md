@@ -108,7 +108,9 @@ rec.close()                                   # also a context manager
   every mapped joint (`/robot/joint_transforms/<joint>`), with the "A->B review" blueprint.
   `--overlay <camera>` (off by default; `[overlay]` extra) adds `/devices/<camera>/overlay/<domain>`, that camera's device fields
   `anchor_reproj_px`, `anchor_shift_mm`, `oracle_reproj_px` per frame, and `<evidence stem>_overlay_<camera>.mp4` beside the evidence
-  (`data_recorder.overlay`; `data-recorder overlay <json> --videos DIR [-o MP4]` writes only the MP4). Added 2026-11-13 (Zach via the
+  (`data_recorder.overlay`; `data-recorder overlay <json> --videos DIR [-o MP4]` writes only the MP4). `--overlay-anchor MODE` and
+  `--overlay-mp4 PATH` pick the anchor's constraint and the MP4's name; below the marker check's bar the view title and a WARN event
+  at t = 0 carry `EXPERIMENTAL (±N mm, ...)`. Added 2026-11-13 (Zach via the
   Sprint Agent): adds-only, no existing path changes.
 
 ## Service (`data-recorder run --config rigs/bam_arm.toml`)

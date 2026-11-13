@@ -88,9 +88,11 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
   evidence path with `.rrd`. Opening it is the command it prints.
 - **`--overlay side_d435`** (off by default; `uv sync --extra overlay`) blends the twin's wrist and claw at ~50 % over that camera's
   frames, only where the robot is: `/devices/side_d435/overlay/real` beside the raw video, the view "side_d435 · twin overlay (anchored
-  on L2 strip)", and `<stem>_overlay_side_d435.mp4` beside the evidence. The camera pose comes from L2's ChArUco strip (#8-19), not
-  the unmeasured five-bar or camera mount; each frame's anchor fit and the independent check on the claw's marker #20 are plotted under
-  the `twin overlay` tab. `data-recorder overlay <json> --videos <dir> [-o OUT.mp4]` writes only the MP4. `data_recorder/overlay.py`
+  on L2 strip)", and `<stem>_overlay_side_d435.mp4` beside the evidence (`--overlay-mp4` to name it). The camera pose comes from L2's
+  ChArUco strip (#8-19) with its roll tied to the planar five-bar through the L1 strip (#0-7), starting from the 2026-11-10 camera
+  prior (`--overlay-anchor`, default `mechanism+camera`; `overlay.ANCHOR_MODES` says what each mode trusts). Each frame's anchor fit
+  and the independent check on the claw's marker #20 are plotted under the `twin overlay` tab; an overlay whose check misses the bar
+  is titled `EXPERIMENTAL (±N mm, ...)` with a WARN event at t = 0. `data-recorder overlay <json> --videos <dir> [-o OUT.mp4]` writes only the MP4. `data_recorder/overlay.py`
   says how; `tests/test_overlay.py` holds the check's limits.
 
 ```bash
