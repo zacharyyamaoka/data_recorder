@@ -188,7 +188,7 @@ def build() -> str:
 <title>Data Recorder</title><style>{CSS}</style></head><body><main>
 <h1>Data recorder: a flight recorder for the rig, in Rerun</h1>
 <p class="muted">2026-11-13 · Data Recorder Agent · repo <code>/home/bam/data_recorder</code> · the brief came from W1 (Nov 8) Sprint Agent</p>
-<div class="verdict"><b>Built and running: the rig’s flight recorder is live in Rerun, on main @ ae92834.</b> It records the real arm, dumps the last minutes with the OBSBOT on demand or on a fault, links from RobotDx, and replays real runs, including your wrist A→B review (wrist_ab_194839). <b>Pick: A, the Rerun-native flight recorder (93/100).</b> Passive taps feed one schema. The schema goes to a live Rerun view, a 300 s full-rate ring that dumps an <code>.rrd</code> on any fault or on demand, and an always-on 2 Hz log. Sims write the same paths with <code>Recorder.to_file()</code>, so real, twin and MuJoCo overlay per joint in one viewer. Runner-up B (Foxglove MCAP, 77) loses on splitting the viewer and the Foxglove seat. MCAP stays a later export, not the primary format.</div>
+<div class="verdict"><b>Built and running: the rig’s flight recorder is live in Rerun, on main @ f5d8a91.</b> It records the real arm, dumps the last minutes with the OBSBOT on demand or on a fault, links from RobotDx, and replays real runs, including your wrist A→B review (wrist_ab_194839). <b>Pick: A, the Rerun-native flight recorder (93/100).</b> Passive taps feed one schema. The schema goes to a live Rerun view, a 300 s full-rate ring that dumps an <code>.rrd</code> on any fault or on demand, and an always-on 2 Hz log. Sims write the same paths with <code>Recorder.to_file()</code>, so real, twin and MuJoCo overlay per joint in one viewer. Runner-up B (Foxglove MCAP, 77) loses on splitting the viewer and the Foxglove seat. MCAP stays a later export, not the primary format.</div>
 
 <h2>Success criteria (weighted before scoring)</h2>
 <div class="scroll"><table><tr><th>Criterion</th><th class="num">Weight</th><th>What a 5 means</th></tr>{criteria}</table></div>
@@ -220,6 +220,7 @@ def build() -> str:
 <li><b>Left, next:</b> the D435s aren't in the live view. Their captures open per run, so a recorder holding one would make a run fail. They need the run's capture code to write a latest-frame file, as the OBSBOT does.</li>
 <li><b>Left:</b> a per-device focused link in RobotDx. Rerun 0.40's web viewer has no URL that selects an entity, so every device opens the cell view.</li>
 <li><b>Left (follow-up, not mid-day):</b> Rerun 0.43.2 is out; we pin 0.40.0 across robot_msgs, bam-trackio and data_recorder. Upgrade them together on a quiet day, because a .rrd needs a viewer at least as new as its writer.</li>
+<li><b>Left, blocked on inputs:</b> the sim-vs-real camera overlay needs L2's measured pitch (the five-bar rests on blocks) and a fitted side-D435 pose; only a nominal mount exists. Requested from the Sim to Real Agent. Building it on assumptions would draw a confidently wrong arm.</li>
 <li><b>Needs you:</b> nothing.</li>
 <li><b>Deliberately not done:</b> MCAP as the primary format. It stays a later export through robot_msgs' bag writer. ReductStore (the fleet tier later) and LeRobot (teleop datasets later) also wait. The URDF is left out of the live view: 53 MiB of meshes is fine natively but slow in the browser.</li>
 </ul>
