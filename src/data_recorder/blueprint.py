@@ -96,11 +96,15 @@ def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collec
 GHOST_RGBA = (125, 140, 175, round(0.22 * 255))
 
 
+OVERLAY_TITLE = "{camera} · twin overlay (anchored on L2 strip)"
+
+
 def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: Collection[str] = (),
-                     ghost_paths: Collection[str] = (), arm_name: str = "arm") -> Callable[..., Any]:
+                     ghost_paths: Collection[str] = (), arm_name: str = "arm", overlays: Collection[str] = ()) -> Callable[..., Any]:
     """The "A->B review" layout as a `Recorder(blueprint=...)` callable: the recorder passes it (joints, devices, cameras, videos).
 
-        top     one 2D view per video, and the arm's 3D view when a URDF was logged under `/robot`
+        top     one 2D view per video (a camera in `overlays` gets its twin overlay view beside it), and the arm's 3D view
+                when a URDF was logged under `/robot`
         middle  tabs: per-joint q vs q_ref (everything under `/positions/<joint>`: real, real.target, real.command, sim),
                 tracking error, i_q, temperature, and the move metrics when there are any
         bottom  stage lane + events
@@ -130,11 +134,24 @@ def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: 
                                                overrides=_legend(names, *(f"{device_root(d)}/{field}" for d in devices))))
         if metrics:
             tabs.append(rrb.TimeSeriesView(origin="/metrics", name="J per move"))
+        if overlays:
+            fields = (("anchor_reproj_px", "oracle_reproj_px"), ("anchor_shift_mm",))
+            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin="/devices", name=name, contents=[
+                f"+ {device_root(camera)}/{path_part(field)}/**" for camera in sorted(overlays) for field in group])
+                for name, group in zip(("anchor fit and marker #20 check [px]", "anchor shift from its run estimate [mm]"), fields)),
+                name="twin overlay"))
         # WHY one row: stacked, three 16:9 cameras each got a sliver of the height (seen on wrist_ab_194839); side by side
         # each is readable, and the 3D arm sits in the same row so cameras, arm and plots all share one time cursor.
         # WHY hidden, not dropped: an uninformative stream for this run (the overhead D435 looks at the belt, never the wrist,
         # in wrist runs: Sim to Real Agent, 2026-11-13) stays in the file and one click away, but the row goes to the others.
-        top: list[Any] = camera_views(cameras, videos, hidden=hidden_cameras)
+        top: list[Any] = []
+        for view in camera_views(cameras, videos, hidden=hidden_cameras):
+            top.append(view)
+            camera = next((c for c in overlays if str(view.origin) == f"{device_root(c)}/video"), None)
+            if camera is not None:
+                # WHY beside its camera: the raw frame and the twin over it share one row and one time cursor, so the eye goes
+                # straight from "what the camera saw" to "where the twin disagrees".
+                top.append(rrb.Spatial2DView(origin=f"{device_root(camera)}/overlay", name=OVERLAY_TITLE.format(camera=camera)))
         if urdf:
             # WHY hidden, not excluded (Zach via W1, 2026-11-13): the collision boxes outline every link and bury the visual
             # meshes; they stay in the view's tree one eye-click away.

@@ -1,4 +1,4 @@
-"""`data-recorder run | dump | status | view | import`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
+"""`data-recorder run | dump | status | view | import | overlay`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
 
 from __future__ import annotations
 
@@ -36,8 +36,30 @@ def main(argv: list[str] | None = None) -> int:
     pick = sources.add_parser("pick-loop", help="a full-arm twin pick-loop run directory")
     pick.add_argument("path", help="the run directory (commands.npz, timeline.npz, wrist.npz, attempts.jsonl)")
     pick.add_argument("-o", "--out", help="output .rrd (default: <dir>/<dir name>.rrd)")
+    overlay = commands.add_parser("overlay", help="the twin's wrist blended over a camera's video of a rack run, as an MP4")
+    overlay.add_argument("evidence", help="a rack-run evidence JSON (wrist_ab)")
+    overlay.add_argument("--videos", required=True, help="the run's folder of <camera>.mp4 + <camera>.csv")
+    overlay.add_argument("--camera", default="side_d435")
+    overlay.add_argument("-o", "--out", help="output .mp4 (default: <evidence stem>_overlay_<camera>.mp4 beside the JSON)")
+    overlay.add_argument("--alpha", type=float, default=0.5, help="the twin's opacity where it covers the frame")
+    overlay.add_argument("--link", action="append", default=None, help="a URDF link that blends (repeatable; default: below L2)")
+    overlay.add_argument("--homed", default=None, help="bam-homed/1 file (default: the latest homed record under /archive)")
+    overlay.add_argument("--urdf", default=None, help="the URDF (default: bam_fb_v2 from the description registry)")
     args = parser.parse_args(argv)
-    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "import": _import}[args.command](args)
+    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "import": _import, "overlay": _overlay}[args.command](args)
+
+
+def _overlay(args: argparse.Namespace) -> int:
+    from data_recorder import replay
+    from data_recorder.adapters import rack_run
+    from data_recorder.overlay import OverlayConfig
+
+    config = OverlayConfig(camera=args.camera, alpha=args.alpha, links=tuple(args.link) if args.link else None)
+    result = replay.overlay(Path(args.evidence), Path(args.videos), args.camera, Path(args.out) if args.out else None,
+                            homed=Path(args.homed) if args.homed else rack_run.DEFAULT_HOMED,
+                            urdf=Path(args.urdf) if args.urdf else None, config=config, progress=print)
+    print(json.dumps({key: value for key, value in result.summary.items()}, indent=1))
+    return 0
 
 
 def _view(args: argparse.Namespace) -> int:
