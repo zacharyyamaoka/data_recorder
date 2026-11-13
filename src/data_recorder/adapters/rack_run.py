@@ -61,6 +61,9 @@ class BoardMapping:
     def __call__(self, board_rad: float) -> float:
         return self.sign * (board_rad - self.zero_board_rad) + self.joint_at_zero_rad
 
+    def to_board(self, joint_rad: float) -> float:
+        return (joint_rad - self.joint_at_zero_rad) / self.sign + self.zero_board_rad
+
 
 @dataclass(frozen=True, slots=True)
 class Move:
@@ -147,17 +150,31 @@ def log(rec: Recorder, run: RackRun) -> None:
             if not run.moves and row.get("phase") is not None and row["phase"] != phase:
                 phase = row["phase"]
                 rec.stage(str(phase))
+            mapping = run.mappings.get(can_id)
+            # WHY two frames: wrist_ab rows (2026-11-13) carry q / q_ref / q_target ALREADY in the URDF joint frame and the board
+            # angle as q_board; the older rack tools put the board angle in q. Mapping a joint-frame q again put revolute_14 at
+            # 3.13 rad instead of 0.60 (measured on wrist_ab_194839). A row with q_board is joint-frame for everything else.
+            joint_frame = row.get("q_board") is not None
             measured = {field_name: _number(row.get(key)) for key, field_name in _MEASURED.items()}
+            if joint_frame:
+                measured["position"] = _number(row.get("q_board"))
+                if mapping is not None and measured.get("velocity") is not None:
+                    measured["velocity"] = mapping.sign * measured["velocity"]
             # WHY split: 96-105 in an active mode are limiter flags, not faults (data_recorder/moteus.py); the Recorder logs a
             # fault's rising edge as ERROR and a limiter's as WARN.
             measured["fault"], measured["limit"] = moteus.split_fault(measured.get("fault"), measured.get("mode"))
             rec.device(device, **measured)
             # WHY command and target are different series: q_target is what the board was sent, q_ref the Ruckig reference
             # that command was meant to follow; a tracking error is measured against the reference when there is one.
-            rec.device(device, kind="command", position=_number(row.get("q_target")), velocity=_number(row.get("qd_target")))
-            rec.device(device, kind="target", position=_number(row.get("q_ref")), velocity=_number(row.get("qd_ref")))
-            mapping = run.mappings.get(can_id)
-            if mapping is not None:
+            for kind, position_key, velocity_key in (("command", "q_target", "qd_target"), ("target", "q_ref", "qd_ref")):
+                position, velocity = _number(row.get(position_key)), _number(row.get(velocity_key))
+                if joint_frame:  # device series stay in the board frame: invert the run's own mapping, or skip
+                    position = None if (position is None or mapping is None) else mapping.to_board(position)
+                    velocity = None if (velocity is None or mapping is None) else mapping.sign * velocity
+                rec.device(device, kind=kind, position=position, velocity=velocity)
+            if joint_frame and mapping is not None:
+                _log_joint(rec, mapping, row, joint_frame=True)
+            elif mapping is not None:
                 _log_joint(rec, mapping, row)
     flush(math.inf)
 
@@ -235,8 +252,12 @@ def _sim_rows(document: Any, run: RackRun) -> list[tuple[float, str, float, floa
 # ── the board -> URDF joint ───────────────────────────────────────────────────────────────────────────────
 
 
-def _log_joint(rec: Recorder, mapping: BoardMapping, row: dict[str, Any]) -> None:
-    joint, sign = mapping.joint, mapping.sign
+def _log_joint(rec: Recorder, mapping: BoardMapping, row: dict[str, Any], *, joint_frame: bool = False) -> None:
+    """`joint_frame`: the row's q / q_ref / q_target / rates / tau are already URDF-joint values (wrist_ab), so log them as-is."""
+    joint = mapping.joint
+    sign = 1.0 if joint_frame else mapping.sign
+    if joint_frame:
+        mapping = BoardMapping(joint, 1.0, 0.0, 0.0)  # identity
     q, qd, tau = _number(row.get("q")), _number(row.get("qd")), _number(row.get("tau"))
     measured = None if q is None else mapping(q)
     rec.joints({joint: measured}, velocities={joint: None if qd is None else sign * qd},

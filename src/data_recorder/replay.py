@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import re
 import sys
 import warnings
@@ -30,20 +31,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m data_recorder.replay", description="Evidence JSON (+ videos) -> one .rrd for review.")
     parser.add_argument("evidence", type=Path, help="a rack-run evidence JSON")
     parser.add_argument("--videos", type=Path, help="a folder of <name>.mp4 + <name>.csv (frame_index,t_wall) pairs")
+    parser.add_argument("--pad-s", type=float, default=2.0, help="keep video frames within the run's wall span +- this (default 2 s)")
+    parser.add_argument("--no-trim", action="store_true", help="keep every video frame, even long before or after the run")
     parser.add_argument("--homed", type=Path, default=rack_run.DEFAULT_HOMED, help="bam-homed/1 file (board angle -> URDF joint)")
     urdf = parser.add_mutually_exclusive_group()
     urdf.add_argument("--urdf", type=Path, help="the URDF to animate (default: bam_fb_v2 from the description registry)")
     urdf.add_argument("--no-urdf", action="store_true", help="skip the 3D arm")
     parser.add_argument("-o", "--out", type=Path, help="output .rrd (default: the evidence path with .rrd)")
     args = parser.parse_args(argv)
-    out = replay(args.evidence, args.out, videos=args.videos, homed=args.homed, urdf=None if args.no_urdf else (args.urdf or True))
+    out = replay(args.evidence, args.out, videos=args.videos, homed=args.homed, urdf=None if args.no_urdf else (args.urdf or True),
+                 pad_s=None if args.no_trim else args.pad_s)
     print(f"wrote {out}")
     print(f"open it: {Path(sys.executable).with_name('rerun')} {out}")
     return 0
 
 
 def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = None, homed: Path | None = rack_run.DEFAULT_HOMED,
-           urdf: Path | bool | None = True) -> Path:
+           urdf: Path | bool | None = True, pad_s: float | None = 2.0) -> Path:
     """`urdf`: a path to use, True to find bam_fb_v2, None for no 3D arm. Returns the output path."""
     from data_recorder.recorder import Recorder
     from data_recorder.sinks import FileSink
@@ -52,6 +56,13 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
     out = Path(out) if out is not None else evidence.with_suffix(".rrd")
     run = rack_run.parse(evidence, homed)
     clips = _clips(videos) if videos else []
+    # WHY trim to the run (+-pad_s): a camera recorder may start long before the run (wrist_ab_193737: ~57 s) and the review
+    # would open on a minute of video with no robot data. Frames outside the window get a NaN wall, which Recorder.video skips,
+    # so the in-video timestamps stay paired by index.
+    run_walls = [wall for wall, _, _ in run.samples]
+    if clips and run_walls and pad_s is not None:
+        low, high = min(run_walls) - pad_s, max(run_walls) + pad_s
+        clips = [(name, mp4, [wall if low <= wall <= high else math.nan for wall in walls]) for name, mp4, walls in clips]
     urdf_path: Path | None = None
     if urdf is not None:
         urdf_path = Path(urdf) if urdf is not True else find_urdf()
@@ -61,7 +72,8 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
         warnings.warn("replay: no board -> joint mapping (no homed file entry, none in the run): only devices are logged")
 
     # WHY the earliest wall of anything is t = 0: the camera may start before the first row, and a negative t would hide it.
-    origin = min([wall for wall in (run.first_wall, *(walls[0] for _, _, walls in clips)) if wall is not None], default=None)
+    first_frames = [next((w for w in walls if not math.isnan(w)), None) for _, _, walls in clips]
+    origin = min([wall for wall in (run.first_wall, *first_frames) if wall is not None], default=None)
     sink = FileSink(out)
     rec = Recorder("real", episode=evidence.stem, sinks=[sink], source=f"replay:{evidence}",
                    blueprint=review_blueprint(urdf=urdf_path is not None, metrics=bool(run.moves)))
