@@ -39,7 +39,7 @@ port = 47800
 [[tap]]
 kind = "jpeg-file"
 camera = "obsbot"
-path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
+path = "/run/user/1000/data-recorder/cameras/obsbot.jpg"   # tmpfs: a latest-frame file at 10 Hz must not wear the SSD (~60 GB/day)
 
 # Devices RobotDx links to. Keys are exactly what RobotDx computes on this machine (RobotDx Agent, 2026-11-13):
 # moteus:<serial the fdcanusb reports>/can:<id>, usb:<vid>:<pid>:<serial>, or usb:<vid>:<pid>@<port> for a device without a serial.
