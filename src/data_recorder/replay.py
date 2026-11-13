@@ -33,6 +33,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--videos", type=Path, help="a folder of <name>.mp4 + <name>.csv (frame_index,t_wall) pairs")
     parser.add_argument("--pad-s", type=float, default=2.0, help="keep video frames within the run's wall span +- this (default 2 s)")
     parser.add_argument("--no-trim", action="store_true", help="keep every video frame, even long before or after the run")
+    parser.add_argument("--hide-camera", action="append", default=[], metavar="NAME",
+                        help="log this camera but leave its view off in the layout (repeatable), e.g. overhead_d435 on wrist runs")
     parser.add_argument("--homed", type=Path, default=rack_run.DEFAULT_HOMED, help="bam-homed/1 file (board angle -> URDF joint)")
     urdf = parser.add_mutually_exclusive_group()
     urdf.add_argument("--urdf", type=Path, help="the URDF to animate (default: bam_fb_v2 from the description registry)")
@@ -40,14 +42,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-o", "--out", type=Path, help="output .rrd (default: the evidence path with .rrd)")
     args = parser.parse_args(argv)
     out = replay(args.evidence, args.out, videos=args.videos, homed=args.homed, urdf=None if args.no_urdf else (args.urdf or True),
-                 pad_s=None if args.no_trim else args.pad_s)
+                 pad_s=None if args.no_trim else args.pad_s, hidden_cameras=tuple(args.hide_camera))
     print(f"wrote {out}")
     print(f"open it: {Path(sys.executable).with_name('rerun')} {out}")
     return 0
 
 
 def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = None, homed: Path | None = rack_run.DEFAULT_HOMED,
-           urdf: Path | bool | None = True, pad_s: float | None = 2.0) -> Path:
+           urdf: Path | bool | None = True, pad_s: float | None = 2.0, hidden_cameras: tuple[str, ...] = ()) -> Path:
     """`urdf`: a path to use, True to find bam_fb_v2, None for no 3D arm. Returns the output path."""
     from data_recorder.recorder import Recorder
     from data_recorder.sinks import FileSink
@@ -76,7 +78,7 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
     origin = min([wall for wall in (run.first_wall, *first_frames) if wall is not None], default=None)
     sink = FileSink(out)
     rec = Recorder("real", episode=evidence.stem, sinks=[sink], source=f"replay:{evidence}",
-                   blueprint=review_blueprint(urdf=urdf_path is not None, metrics=bool(run.moves)))
+                   blueprint=review_blueprint(urdf=urdf_path is not None, metrics=bool(run.moves), hidden_cameras=hidden_cameras))
     try:
         if origin is not None:
             rec.set_time(wall=origin)

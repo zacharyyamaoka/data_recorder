@@ -72,3 +72,13 @@ def test_the_real_wrist_ab_run_lands_in_the_joint_frame(tmp_path: Path, monkeypa
     capture = _convert_with_capture(monkeypatch, WRIST_AB, tmp_path / "ab.rrd")
     assert capture.first("positions/revolute_14/real") == pytest.approx(first_row["q"])
     assert capture.first("devices/can_15/position/real") == pytest.approx(first_row["q_board"])
+
+
+def test_a_hidden_camera_stays_in_the_layout_but_switched_off():
+    """The overhead D435 never sees the wrist in wrist runs (Sim to Real Agent, 2026-11-13): logged, but its view starts off."""
+    from data_recorder.blueprint import camera_views
+
+    views = {view.name: view for view in camera_views((), ("obsbot", "overhead_d435", "side_d435"), hidden=("overhead_d435",))}
+    assert set(views) == {"obsbot", "overhead_d435", "side_d435"}
+    assert views["overhead_d435"].visible is False
+    assert views["side_d435"].visible is not False and views["obsbot"].visible is not False

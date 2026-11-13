@@ -18,10 +18,14 @@ import rerun.blueprint as rrb
 from data_recorder.schema import JOINT_FIELDS, device_root, path_part
 
 
-def camera_views(cameras: Collection[str] = (), videos: Collection[str] = ()) -> list[Any]:
-    """One 2D view per camera that logs images (`/devices/<camera>/image`) and per camera that logs a video."""
-    return ([rrb.Spatial2DView(origin=f"{device_root(camera)}/image", name=camera) for camera in sorted(cameras)]
-            + [rrb.Spatial2DView(origin=f"{device_root(camera)}/video", name=f"{camera} (video)" if camera in cameras else camera)
+def camera_views(cameras: Collection[str] = (), videos: Collection[str] = (), hidden: Collection[str] = ()) -> list[Any]:
+    """One 2D view per camera that logs images (`/devices/<camera>/image`) and per camera that logs a video. A `hidden` camera's
+    view is in the layout but switched off (its eye icon in the blueprint panel brings it back), so it takes no space."""
+    hidden = set(hidden)
+    return ([rrb.Spatial2DView(origin=f"{device_root(camera)}/image", name=camera, visible=camera not in hidden)
+             for camera in sorted(cameras)]
+            + [rrb.Spatial2DView(origin=f"{device_root(camera)}/video", name=f"{camera} (video)" if camera in cameras else camera,
+                                 visible=camera not in hidden)
                for camera in sorted(videos)])
 
 
@@ -60,7 +64,7 @@ def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collec
     return rrb.Blueprint(rrb.Vertical(upper, lanes, row_shares=[5, 1]), collapse_panels=False)
 
 
-def review_blueprint(urdf: bool = False, metrics: bool = False) -> Callable[..., Any]:
+def review_blueprint(urdf: bool = False, metrics: bool = False, hidden_cameras: Collection[str] = ()) -> Callable[..., Any]:
     """The "A->B review" layout as a `Recorder(blueprint=...)` callable: the recorder passes it (joints, devices, cameras, videos).
 
         top     one 2D view per video, and the arm's 3D view when a URDF was logged under `/robot`
@@ -91,7 +95,9 @@ def review_blueprint(urdf: bool = False, metrics: bool = False) -> Callable[...,
             tabs.append(rrb.TimeSeriesView(origin="/metrics", name="metrics"))
         # WHY one row: stacked, three 16:9 cameras each got a sliver of the height (seen on wrist_ab_194839); side by side
         # each is readable, and the 3D arm sits in the same row so cameras, arm and plots all share one time cursor.
-        top: list[Any] = [*camera_views(cameras, videos)]
+        # WHY hidden, not dropped: an uninformative stream for this run (the overhead D435 looks at the belt, never the wrist,
+        # in wrist runs: Sim to Real Agent, 2026-11-13) stays in the file and one click away, but the row goes to the others.
+        top: list[Any] = camera_views(cameras, videos, hidden=hidden_cameras)
         if urdf:
             top.append(rrb.Spatial3DView(origin="/robot", name="arm"))
         lanes = rrb.Horizontal(
