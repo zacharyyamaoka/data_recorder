@@ -92,6 +92,20 @@ rec.close()                                   # also a context manager
   always kept. It rotates to a new file every `rotate_s`. When the directory passes `max_bytes`, it deletes the oldest of
   **its own** segment files (pattern `lowrate_*.rrd`) and nothing else.
 
+## Offline adapters (files in, one `.rrd` out)
+
+- `data-recorder import rack-run <json> [-o OUT] [--homed PATH]` (`data_recorder.adapters.rack_run.convert`): the Sim to Real Agent's
+  rack-run evidence JSONs. Every `rows` list with `q` becomes `device("can_<id>", ...)` on the run's domain (`q_target` as
+  `kind="command"`, `q_ref` as `kind="target"`); a board mapped to a URDF joint (the run's own `sign`/`zero_board_rad`/
+  `joint_at_zero_rad`, else `bam-homed/1`) also logs `joints` and `tracking_errors`. Optional top-level `moves` with `t_wall_start`
+  become the stage lane and `/metrics/J`; `joints/<joint>/sim_rows` (`sim_board_rows` in the board frame) land as domain `sim`.
+- `data-recorder import pick-loop <dir> [-o OUT]` (`adapters.pick_loop.convert`): the PnP agent's full-arm twin run on domain `twin`,
+  on plant time `t`: J2/C1 commanded and measured at revolute_6 / revolute_7, the wrist measured and target, one stage per move, one
+  event per attempt outcome.
+- `python -m data_recorder.replay <evidence.json> [--videos DIR] [--homed PATH] [--urdf PATH | --no-urdf] [-o OUT]`: rack_run plus
+  each `<name>.mp4` with its `<name>.csv` (`frame_index,t_wall`) via `rec.video`, plus the bam_fb_v2 URDF under `/robot` animated by
+  every mapped joint (`/robot/joint_transforms/<joint>`), with the "A->B review" blueprint.
+
 ## Service (`data-recorder run --config rigs/bam_arm.toml`)
 
 Taps → `Recorder(domain=…, sinks=[LiveSink, RingSink, LowRateSink])` → discovery doc. On a trigger, the

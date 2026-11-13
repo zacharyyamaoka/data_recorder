@@ -59,6 +59,34 @@ with Recorder.to_file("run.rrd", domain="mujoco", episode="pick-0007") as rec:
 
 Open it with `rerun run.rrd`, next to a real dump.
 
+## Replays from files
+
+Producers' own files become one `.rrd` with the same schema, so a rack run, a twin run and a live dump open in the same viewer
+(`/home/bam/data_recorder/.venv/bin/rerun <file.rrd>`).
+
+```bash
+/home/bam/data_recorder/.venv/bin/data-recorder import rack-run /archive/datasets/bam_rig/rack_2026-11-13/wrist_home_v1/wrist_home_v1_182448.json -o /tmp/wrist_home.rrd
+```
+
+```bash
+/home/bam/data_recorder/.venv/bin/data-recorder import pick-loop /archive/datasets/bam_rig/rack_2026-11-10/fivebar_real/pick_loop_full_arm_twin_1113_5983a8220_173543 -o /tmp/pick_loop.rrd
+```
+
+```bash
+/home/bam/data_recorder/.venv/bin/python -m data_recorder.replay /archive/datasets/bam_rig/rack_2026-11-13/wrist_home_v1/wrist_home_v1_182448.json --videos /path/to/videos -o /tmp/wrist_ab.rrd
+```
+
+- **`import rack-run`** reads claw_jog / wrist_home_v1 / wrist_bringup / wrist_burnin / wrist_ab evidence JSONs: every `rows` list with
+  `q`, per board (`/devices/can_<id>/...`), plus the URDF joints (measured, target, command, tracking error) when the run's own
+  `sign`/`zero_board_rad` or the `bam-homed/1` file (`--homed`) maps the board. A run with no `t_wall` gets its wall times from the file's
+  mtime (the module docstring says how), so copy such a file with its mtime. Optional `moves` (with `t_wall_start`) become the stage
+  lane and `/metrics/J`; `joints/<joint>/sim_rows` land as domain `sim` beside the real series.
+- **`import pick-loop`** reads a full-arm twin run directory on the `twin` domain (plant seconds, no wall).
+- **`python -m data_recorder.replay`** is the A->B review: `rack_run` + every `<name>.mp4` in `--videos` with its
+  `<name>.csv` (`frame_index,t_wall`) + the bam_fb_v2 URDF animated at every row (`--urdf PATH` to pick another, `--no-urdf` to skip;
+  the URDF is found through the description registry's record; its CAD meshes make the `.rrd` about 40 MB). Output defaults to the
+  evidence path with `.rrd`. Opening it is the command it prints.
+
 ## Dump now
 
 ```bash

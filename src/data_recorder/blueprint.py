@@ -10,7 +10,7 @@ commands and a MuJoCo replay of the same joint compare by eye. Same rule as robo
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 import rerun.blueprint as rrb
@@ -58,3 +58,51 @@ def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collec
         return rrb.Blueprint(lanes, collapse_panels=False)
     upper = top[0] if len(top) == 1 else rrb.Horizontal(*top, column_shares=[3, 2])
     return rrb.Blueprint(rrb.Vertical(upper, lanes, row_shares=[5, 1]), collapse_panels=False)
+
+
+def review_blueprint(urdf: bool = False, metrics: bool = False) -> Callable[..., Any]:
+    """The "A->B review" layout as a `Recorder(blueprint=...)` callable: the recorder passes it (joints, devices, cameras, videos).
+
+        top     one 2D view per video, and the arm's 3D view when a URDF was logged under `/robot`
+        middle  tabs: per-joint q vs q_ref (everything under `/positions/<joint>`: real, real.target, real.command, sim),
+                tracking error, i_q, temperature, and the move metrics when there are any
+        bottom  stage lane + events
+
+    WHY the per-joint plot is the whole `/positions/<joint>` origin: the reference, the reading and a sim of the same move
+    share one plot, which is what an A->B comparison is looked at with."""
+
+    def layout(joints: Collection[str], devices: Mapping[str, Collection[str]], cameras: Collection[str], videos: Collection[str]) -> Any:
+        def by_field(field: str) -> list[str]:
+            return [f"+ {device_root(device)}/{path_part(field)}/**" for device, fields in sorted(devices.items()) if field in fields]
+
+        tabs: list[Any] = []
+        if joints:
+            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['positions']}/{path_part(joint)}", name=joint)
+                                   for joint in sorted(joints)), name="q vs q_ref"))
+        else:
+            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"{device_root(device)}/position", name=device)
+                                   for device, fields in sorted(devices.items()) if "position" in fields), name="q vs q_ref"))
+        if joints:
+            tabs.append(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['tracking_errors']}", name="tracking error"))
+        for field, name in (("i_q", "i_q"), ("temp_c", "temperature")):
+            if by_field(field):
+                tabs.append(rrb.TimeSeriesView(origin="/devices", contents=by_field(field), name=name))
+        if metrics:
+            tabs.append(rrb.TimeSeriesView(origin="/metrics", name="metrics"))
+        top: list[Any] = [*camera_views(cameras, videos)]
+        if len(top) > 1:
+            top = [rrb.Vertical(*top)]
+        if urdf:
+            top.append(rrb.Spatial3DView(origin="/robot", name="arm"))
+        lanes = rrb.Horizontal(
+            rrb.StateTimelineView(origin="/", contents=["+ /stage/**", "+ /flags/**"], name="stage"),
+            rrb.TextLogView(origin="/events", name="events"),
+            column_shares=[3, 2],
+        )
+        middle = rrb.Tabs(*tabs)
+        if not top:
+            return rrb.Blueprint(rrb.Vertical(middle, lanes, row_shares=[5, 1]), collapse_panels=False)
+        upper = top[0] if len(top) == 1 else rrb.Horizontal(*top, column_shares=[3, 2])
+        return rrb.Blueprint(rrb.Vertical(upper, middle, lanes, row_shares=[4, 3, 1]), collapse_panels=False)
+
+    return layout
