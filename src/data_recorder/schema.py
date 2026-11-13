@@ -30,7 +30,10 @@ JOINT_DISPLAY = {"positions": (RAD_TO_DEG, "deg"), "velocities": (RAD_TO_DEG, "d
 # device fields the caller passes in SI -> (path name, scale, unit); a field not listed keeps its own name and no scale
 DEVICE_DISPLAY = {"position": ("position_deg", RAD_TO_DEG, "deg"), "velocity": ("velocity_deg_s", RAD_TO_DEG, "deg/s"),
                   "torque": ("torque", 1.0, "N·m"), "i_q": ("i_q", 1.0, "A"), "i_d": ("i_d", 1.0, "A"),
-                  "voltage": ("voltage", 1.0, "V"), "temp_c": ("temp_c", 1.0, "°C"), "power_w": ("power_w", 1.0, "W")}
+                  "voltage": ("voltage", 1.0, "V"), "temp_c": ("temp_c", 1.0, "°C"), "power_w": ("power_w", 1.0, "W"),
+                  # a camera's twin overlay (data_recorder.overlay): its anchor's fit and the independent marker check
+                  "anchor_reproj_px": ("anchor_reproj_px", 1.0, "px"), "anchor_shift": ("anchor_shift_mm", 1000.0, "mm"),
+                  "oracle_reproj_px": ("oracle_reproj_px", 1.0, "px")}
 
 
 def device_field(field: str) -> tuple[str, float, str]:
@@ -68,6 +71,11 @@ def image_path(camera: str, domain: str) -> str:
 
 def video_path(camera: str, domain: str) -> str:
     return f"{device_root(camera)}/video/{path_part(domain)}"
+
+
+def overlay_path(camera: str, domain: str) -> str:
+    """A camera's frames with the twin blended over them (data_recorder.overlay), next to its `video`."""
+    return f"{device_root(camera)}/overlay/{path_part(domain)}"
 
 
 def metric_path(name: str, domain: str) -> str:

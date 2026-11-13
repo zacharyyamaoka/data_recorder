@@ -1,15 +1,20 @@
-"""`python -m data_recorder.replay <evidence.json> [--videos DIR] [--homed PATH] [--urdf PATH | --no-urdf] [-o OUT]`
+"""`python -m data_recorder.replay <evidence.json> [--videos DIR] [--homed PATH] [--urdf PATH | --no-urdf] [--overlay CAMERA] [-o OUT]`
 
 One Rerun recording of a rack run for an A->B review: the evidence JSON through `adapters.rack_run`, every `<name>.mp4` in
 `--videos` beside its `<name>.csv` (columns frame_index,t_wall) as a video on the wall clock, and the bam_fb_v2 URDF animated
 by every mapped joint at every row. Default output: the evidence path with `.rrd`.
+
+`--overlay side_d435` (off by default; needs the `[overlay]` extra) adds that camera's frames with the twin's wrist blended over
+them (`data_recorder.overlay`) at `/devices/<camera>/overlay/real`, and writes the same as `<evidence stem>_overlay_<camera>.mp4`
+beside the evidence.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-from collections.abc import Mapping
+import dataclasses
+from collections.abc import Callable, Mapping
 import math
 import re
 import sys
@@ -40,10 +45,31 @@ def main(argv: list[str] | None = None) -> int:
     urdf = parser.add_mutually_exclusive_group()
     urdf.add_argument("--urdf", type=Path, help="the URDF to animate (default: bam_fb_v2 from the description registry)")
     urdf.add_argument("--no-urdf", action="store_true", help="skip the 3D arm")
+    parser.add_argument("--overlay", action="append", default=[], metavar="CAMERA",
+                        help="blend the twin's wrist over this camera's video, anchored on the L2 strip (repeatable), e.g. side_d435")
+    parser.add_argument("--overlay-alpha", type=float, default=0.5, help="the twin's opacity where it covers the frame (default 0.5)")
+    parser.add_argument("--overlay-link", action="append", default=None, metavar="LINK",
+                        help="a URDF link that blends (repeatable; default: every link below L2, i.e. the wrist and the claw)")
+    parser.add_argument("--overlay-anchor", default=None, metavar="MODE",
+                        help="what the camera anchor may move: free | rotation | mechanism | mechanism+camera-rotation | "
+                             "mechanism+camera (default; overlay.ANCHOR_MODES says what each trusts)")
+    parser.add_argument("--overlay-mp4", type=Path, default=None,
+                        help="the overlay MP4 (one --overlay only; default <evidence stem>_overlay_<camera>.mp4 beside the evidence)")
     parser.add_argument("-o", "--out", type=Path, help="output .rrd (default: the evidence path with .rrd)")
     args = parser.parse_args(argv)
+    if args.overlay and args.no_urdf:
+        parser.error("--overlay renders the URDF: it cannot go with --no-urdf")
+    if args.overlay_mp4 is not None and len(args.overlay) != 1:
+        parser.error("--overlay-mp4 names one file: give exactly one --overlay")
+    from data_recorder.overlay import ANCHOR_MODES, OverlayConfig
+
+    if args.overlay_anchor is not None and args.overlay_anchor not in ANCHOR_MODES:
+        parser.error(f"--overlay-anchor must be one of {', '.join(ANCHOR_MODES)}")
+    config = OverlayConfig(alpha=args.overlay_alpha, links=tuple(args.overlay_link) if args.overlay_link else None,
+                           **({"anchor": args.overlay_anchor} if args.overlay_anchor else {}))
     out = replay(args.evidence, args.out, videos=args.videos, homed=args.homed, urdf=None if args.no_urdf else (args.urdf or True),
-                 pad_s=None if args.no_trim else args.pad_s, hidden_cameras=tuple(args.hide_camera))
+                 pad_s=None if args.no_trim else args.pad_s, hidden_cameras=tuple(args.hide_camera), overlays=tuple(args.overlay),
+                 overlay_config=config, overlay_mp4=args.overlay_mp4, progress=print)
     print(f"wrote {out}")
     # WHY the wrapper and not `rerun <out>`: a bare native viewer binds its own server to 0.0.0.0 (data_recorder/viewer.py).
     print(f"open it: {Path(sys.executable).with_name('data-recorder')} view {out}")
@@ -51,22 +77,20 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = None, homed: Path | None = rack_run.DEFAULT_HOMED,
-           urdf: Path | bool | None = True, pad_s: float | None = 2.0, hidden_cameras: tuple[str, ...] = ()) -> Path:
-    """`urdf`: a path to use, True to find bam_fb_v2, None for no 3D arm. Returns the output path."""
+           urdf: Path | bool | None = True, pad_s: float | None = 2.0, hidden_cameras: tuple[str, ...] = (),
+           overlays: tuple[str, ...] = (), overlay_config: object | None = None, overlay_mp4: Path | None = None,
+           progress: Callable[[str], None] | None = None) -> Path:
+    """`urdf`: a path to use, True to find bam_fb_v2, None for no 3D arm. `overlays`: cameras to blend the twin over
+    (`overlay.OverlayConfig` in `overlay_config`), each also written as `<evidence stem>_overlay_<camera>.mp4` (or `overlay_mp4`
+    for a single camera). An overlay below the trusted bar is labelled EXPERIMENTAL with its measured error in its view's title
+    and in a WARN event at t = 0. Returns the output path."""
     from data_recorder.recorder import Recorder
     from data_recorder.sinks import FileSink
 
     evidence = Path(evidence)
     out = Path(out) if out is not None else evidence.with_suffix(".rrd")
     run = rack_run.parse(evidence, homed)
-    clips = _clips(videos) if videos else []
-    # WHY trim to the run (+-pad_s): a camera recorder may start long before the run (wrist_ab_193737: ~57 s) and the review
-    # would open on a minute of video with no robot data. Frames outside the window get a NaN wall, which Recorder.video skips,
-    # so the in-video timestamps stay paired by index.
-    run_walls = [wall for wall, _, _ in run.samples]
-    if clips and run_walls and pad_s is not None:
-        low, high = min(run_walls) - pad_s, max(run_walls) + pad_s
-        clips = [(name, mp4, [wall if low <= wall <= high else math.nan for wall in walls]) for name, mp4, walls in clips]
+    clips = _trim(_clips(videos), run, pad_s) if videos else []
     urdf_path: Path | None = None
     if urdf is not None:
         urdf_path = Path(urdf) if urdf is not True else find_urdf()
@@ -89,10 +113,24 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
                 ghost = _fivebar_visual_paths(urdf_path, fivebar)
             except Exception as error:  # noqa: BLE001 - a bad URDF must cost the ghosting, never the recording
                 warnings.warn(f"replay: could not read {urdf_path} for the five-bar ghost ({type(error).__name__}: {error})")
+    # WHY the overlays are built before the recording opens: the view's title carries the overlay's measured trust label, and
+    # the blueprint is written with the recording.
+    built: dict[str, object] = {}
+    failed: dict[str, str] = {}
+    for camera in overlays:
+        try:
+            if urdf_path is None or origin is None:
+                raise ValueError("needs the URDF and a run with data")
+            mp4_out = overlay_mp4 if overlay_mp4 is not None else evidence.parent / f"{evidence.stem}_overlay_{camera}.mp4"
+            built[camera] = _build_overlay(run, camera, clips, urdf_path, overlay_config, mp4_out, progress)
+        except Exception as error:  # noqa: BLE001 - a failed overlay must cost the overlay, never the recording
+            warnings.warn(f"replay: no {camera} overlay ({type(error).__name__}: {error})")
+            failed[camera] = f"{type(error).__name__}: {error}"
+    labels = {camera: result.summary["label"] for camera, result in built.items()}  # type: ignore[attr-defined]
     sink = FileSink(out)
     rec = Recorder("real", episode=evidence.stem, sinks=[sink], source=f"replay:{evidence}",
                    blueprint=review_blueprint(urdf=urdf_path is not None, metrics=bool(run.moves), hidden_cameras=hidden_cameras,
-                                              ghost_paths=ghost, arm_name=arm_name))
+                                              ghost_paths=ghost, arm_name=arm_name, overlays=overlays, overlay_labels=labels))
     try:
         if origin is not None:
             rec.set_time(wall=origin)
@@ -108,9 +146,107 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
                 _log_urdf(sink, run, urdf_path, origin)
             except Exception as error:  # noqa: BLE001 - a bad URDF must cost the 3D view, never the recording
                 warnings.warn(f"replay: could not log the URDF {urdf_path} ({type(error).__name__}: {error}); continuing without it")
+        for camera, result in built.items():
+            _log_overlay(rec, sink, camera, result, origin)  # type: ignore[arg-type]
+        for camera, why in failed.items():
+            with rec.at(wall=origin):
+                rec.event(f"no {camera} twin overlay: {why}", level="WARN")
     finally:
         rec.close()
     return out
+
+
+def overlay(evidence: Path, videos: Path, camera: str = "side_d435", out: Path | None = None, *,
+            homed: Path | None = rack_run.DEFAULT_HOMED, urdf: Path | None = None, pad_s: float | None = 2.0,
+            config: object | None = None, progress: Callable[[str], None] | None = None):
+    """Only the overlay of one camera, as an MP4 (default `<evidence stem>_overlay_<camera>.mp4` beside the evidence): the
+    same frames, window and anchor as `replay(..., overlays=(camera,))`. Returns the `overlay.OverlayResult`."""
+    evidence = Path(evidence)
+    run = rack_run.parse(evidence, homed)
+    urdf_path = Path(urdf) if urdf is not None else find_urdf()
+    if urdf_path is None:
+        raise FileNotFoundError(f"no {URDF_DESCRIPTION_ID} URDF found")
+    out = Path(out) if out is not None else evidence.parent / f"{evidence.stem}_overlay_{camera}.mp4"
+    return _build_overlay(run, camera, _trim(_clips(Path(videos)), run, pad_s), urdf_path, config, out, progress)
+
+
+def overlay_config_for(run: rack_run.RackRun, camera: str, config: object | None = None):
+    """The overlay's config for this run and camera: J1 at the pose the run states for the five-bar (`assumed_fivebar`)."""
+    from data_recorder import overlay as overlay_module
+
+    config = config or overlay_module.OverlayConfig()
+    j1 = assumed_fivebar(run).get(overlay_module.FIVEBAR_J1, config.j1_rad)  # type: ignore[attr-defined]
+    return dataclasses.replace(config, camera=camera, j1_rad=j1)  # type: ignore[type-var]
+
+
+def overlay_inputs(evidence: Path, videos: Path, camera: str, *, homed: Path | None = rack_run.DEFAULT_HOMED,
+                   pad_s: float | None = 2.0) -> tuple[dict[str, tuple[list[float], list[float]]], Path, list[float]]:
+    """(joint -> (walls, URDF angles rad), the camera's MP4, its per-frame walls with NaN outside the run's window): what
+    `overlay.build` / `overlay.measure` take, cut the same way `replay` cuts its videos."""
+    run = rack_run.parse(Path(evidence), homed)
+    clip = next(((mp4, walls) for name, mp4, walls in _trim(_clips(Path(videos)), run, pad_s) if name == camera), None)
+    if clip is None:
+        raise FileNotFoundError(f"no {camera}.mp4 with {camera}.csv in {videos}")
+    return urdf_angles(run), clip[0], clip[1]
+
+
+def _build_overlay(run: rack_run.RackRun, camera: str, clips: list[tuple[str, Path, list[float]]], urdf_path: Path,
+                   config: object | None, mp4_out: Path, progress: Callable[[str], None] | None):
+    from data_recorder import overlay as overlay_module
+
+    clip = next(((mp4, walls) for name, mp4, walls in clips if name == camera), None)
+    if clip is None:
+        raise FileNotFoundError(f"no {camera}.mp4 with {camera}.csv in the videos folder")
+    return overlay_module.build(urdf_angles(run), clip[0], clip[1], urdf_path, overlay_config_for(run, camera, config),
+                                mp4_out=mp4_out, progress=progress)
+
+
+def _log_overlay(rec: object, sink: object, camera: str, result: object, origin: float) -> None:
+    """One built overlay: its composites as JPEG images at `/devices/<camera>/overlay/<domain>` on the wall/t timelines, the
+    anchor's fit and the marker check per frame as that camera's device fields, a summary event, and (below the trusted bar)
+    the EXPERIMENTAL warning at t = 0."""
+    import rerun as rr
+
+    from data_recorder import overlay as overlay_module
+
+    stream = sink.stream  # type: ignore[attr-defined]
+    stream.flush()  # WHY: the same Rerun 0.40 batcher deadlock as _log_urdf, with ~50 MB of JPEGs behind buffered scalars
+    walls = np.asarray(result.walls, dtype=np.float64)
+    entity = schema.overlay_path(camera, rec.domain)  # type: ignore[attr-defined]
+    for start in range(0, len(walls), 100):
+        part = slice(start, start + 100)
+        stream.send_columns(entity, indexes=[rr.TimeColumn(schema.TIMELINE_T, duration=walls[part] - origin),
+                                             rr.TimeColumn(schema.TIMELINE_WALL, timestamp=walls[part])],
+                            columns=rr.EncodedImage.columns(blob=result.jpegs[part], media_type=["image/jpeg"] * len(walls[part])))
+    anchor = result.anchor  # type: ignore[attr-defined]
+    for k, wall in enumerate(result.walls):  # type: ignore[attr-defined]
+        seen = [errors[k] for errors in result.oracle_px.values() if math.isfinite(errors[k])]
+        with rec.at(wall=wall):  # type: ignore[attr-defined]
+            rec.device(camera, anchor_reproj_px=_finite(anchor.reproj_px[k]),  # type: ignore[attr-defined]
+                       anchor_shift=None if not math.isfinite(anchor.shift_mm[k]) else anchor.shift_mm[k] / 1000.0,
+                       oracle_reproj_px=float(np.sqrt(np.mean(np.square(seen)))) if seen else None)
+    with rec.at(wall=float(walls[0])):  # type: ignore[attr-defined]
+        rec.event(overlay_module.describe(result))  # type: ignore[attr-defined]
+    if not result.summary["trusted"]:  # type: ignore[attr-defined]
+        with rec.at(wall=origin):  # type: ignore[attr-defined]
+            rec.event(f"{camera} twin overlay is {result.summary['label']}: below the trusted bar (marker check median <= "  # type: ignore[attr-defined]
+                      f"{overlay_module.TRUSTED_MEDIAN_PX:g} px, p95 <= {overlay_module.TRUSTED_P95_PX:g} px); read differences "
+                      "smaller than that error as noise", level="WARN")
+
+
+def _finite(value: float) -> float | None:
+    return value if math.isfinite(value) else None
+
+
+def _trim(clips: list[tuple[str, Path, list[float]]], run: rack_run.RackRun, pad_s: float | None) -> list[tuple[str, Path, list[float]]]:
+    """WHY trim to the run (+-pad_s): a camera recorder may start long before the run (wrist_ab_193737: ~57 s) and the review
+    would open on a minute of video with no robot data. Frames outside the window get a NaN wall, which Recorder.video (and the
+    overlay) skip, so the in-video timestamps stay paired by index."""
+    run_walls = [wall for wall, _, _ in run.samples]
+    if not clips or not run_walls or pad_s is None:
+        return clips
+    low, high = min(run_walls) - pad_s, max(run_walls) + pad_s
+    return [(name, mp4, [wall if low <= wall <= high else math.nan for wall in walls]) for name, mp4, walls in clips]
 
 
 def find_urdf(description_id: str = URDF_DESCRIPTION_ID) -> Path | None:
