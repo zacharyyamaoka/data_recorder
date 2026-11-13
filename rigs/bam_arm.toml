@@ -38,6 +38,16 @@ port = 47800
 
 [[tap]]
 kind = "jpeg-file"
+camera = "side_d435"
+path = "/run/user/1000/data-recorder/cameras/side_d435.jpg"   # written by the D435 capture's owner while it holds the camera
+
+[[tap]]
+kind = "jpeg-file"
+camera = "overhead_d435"
+path = "/run/user/1000/data-recorder/cameras/overhead_d435.jpg"
+
+[[tap]]
+kind = "jpeg-file"
 camera = "obsbot"
 path = "/run/user/1000/data-recorder/cameras/obsbot.jpg"   # tmpfs: a latest-frame file at 10 Hz must not wear the SSD (~60 GB/day)
 
