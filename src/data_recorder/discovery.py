@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import json
 import os
 import tempfile
@@ -36,7 +38,9 @@ def build_discovery(config: Config, last_seen: dict[str, float], now: float) -> 
         "updated": now,
         "viewer_url": cell_url,
         "cell_url": cell_url,
-        "start_cmd": f"data-recorder run --config {config_arg}",
+        # WHY absolute: RobotDx shows this as the fix for "Recorder not running", pasted into any shell; `data-recorder` is
+        # only on PATH inside the venv, so the bare name would fail exactly when someone needs it.
+        "start_cmd": f"{Path(sys.executable).with_name('data-recorder')} run --config {config_arg}",
         "rrd_dir": str(config.dumps_dir),
         "devices": devices,
     }
