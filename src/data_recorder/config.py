@@ -33,6 +33,12 @@ class LiveConfig:
 class RingConfig:
     seconds: float = 300.0
     after_s: float = 5.0
+    # WHY a ceiling that REFUSES rather than deletes: dumps are the evidence of faults; a fault storm must not fill the
+    # disk, and the recorder must never delete a dump (W1 / Zach, 2026-11-13: disk use bounded, a stated GB ceiling).
+    max_dump_bytes: int = 20 * 1024**3
+    # WHY a cooldown: a flapping fault would otherwise write a 300 s dump every after_s; requests inside the cooldown
+    # coalesce into the next dump instead.
+    min_interval_s: float = 30.0
 
 
 @dataclass(frozen=True)

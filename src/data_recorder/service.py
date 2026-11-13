@@ -29,6 +29,7 @@ class Service:
         self._cond = threading.Condition()
         self._pending: list[str] = []
         self._deadline = 0.0
+        self._last_dump_mono = float("-inf")
         self._stopping = False
         self._threads: list[threading.Thread] = []
         self._stop_discovery = threading.Event()
@@ -89,7 +90,8 @@ class Service:
         """Dump the ring after `after_s`; requests inside that window coalesce into one dump."""
         with self._cond:
             if not self._pending:
-                self._deadline = time.monotonic() + self.config.ring.after_s
+                ring = self.config.ring
+                self._deadline = max(time.monotonic() + ring.after_s, self._last_dump_mono + ring.min_interval_s)
             self._pending.append(reason)
             self._cond.notify_all()
 
@@ -113,6 +115,18 @@ class Service:
 
     def _write_dump(self, reasons: list[str]) -> None:
         assert self.ring is not None
+        self._last_dump_mono = time.monotonic()
+        used = dumps_bytes(self.config.dumps_dir)
+        if used >= self.config.ring.max_dump_bytes:
+            self.stats["dumps_refused"] = self.stats.get("dumps_refused", 0) + 1
+            self.last_error = (f"dump refused: {self.config.dumps_dir} holds {used / 1024**3:.1f} GiB, over the "
+                               f"{self.config.ring.max_dump_bytes / 1024**3:.0f} GiB ceiling ({'; '.join(reasons)[:120]})")
+            print(f"data-recorder: {self.last_error}", file=sys.stderr)
+            try:
+                self.recorder.event(self.last_error, level="ERROR")
+            except Exception:  # noqa: BLE001
+                pass
+            return
         try:
             wall = time.time()
             local = time.localtime(wall)
@@ -156,6 +170,17 @@ class Service:
             except Exception:  # noqa: BLE001
                 pass
         self._taps.clear()
+
+
+def dumps_bytes(dumps_dir: Path) -> int:
+    """Bytes held by dump files (`*.rrd`) under `dumps_dir`."""
+    total = 0
+    for path in Path(dumps_dir).rglob("*.rrd"):
+        try:
+            total += path.stat().st_size
+        except OSError:
+            pass
+    return total
 
 
 def dumps_index(dumps_dir: Path, limit: int = 5) -> list[dict]:
