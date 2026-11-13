@@ -43,7 +43,8 @@ def test_the_real_rig_config_loads():
     config = load_config(ROOT / "rigs" / "bam_arm.toml")
     assert config.rig == "bam-arm" and config.live.web_port == 9090 and config.ring.after_s == 5.0
     assert [tap.kind for tap in config.taps] == ["bam-joint-state", "udp", "jpeg-file"]
-    assert {d.name for d in config.devices} >= {"can_13", "can_17", "can_1", "overhead_d435", "side_d435", "obsbot"}
+    assert {d.name for d in config.devices} >= {"can_11", "can_13", "can_17", "overhead_d435", "side_d435", "wrist_d405", "obsbot"}
+    assert all("UNKNOWN" not in d.key for d in config.devices)
     assert all("~" not in str(tap.path) for tap in config.taps if tap.path)
 
 
@@ -199,7 +200,7 @@ def test_cli_status_reads_the_discovery_doc(tmp_path: Path, capsys):
     write_discovery(doc, tmp_path / "rerun.json")
     assert cli.main(["status", "--discovery", str(tmp_path / "rerun.json")]) == 0
     out = capsys.readouterr().out
-    assert "FRESH" in out and "claw (CAN 17)" in out and "fault can_17 code 33" in out
+    assert "FRESH" in out and "claw · revolute_5 (CAN 17)" in out and "fault can_17 code 33" in out
     assert cli.main(["status", "--discovery", str(tmp_path / "missing.json")]) == 1
 
 
