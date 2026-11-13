@@ -10,6 +10,7 @@ Stdlib only: the viewer is a separate process, so this never imports rerun.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -55,6 +56,45 @@ def viewer_command(files: Sequence[str | Path] = (), *, live_url: str = DEFAULT_
     return command + ["--connect", live_url]
 
 
+def check_recording(path: str | Path) -> str | None:
+    """None when `path` is a complete, loadable recording; otherwise why not (incl. which process is writing it).
+
+    WHY: a viewer opened on a half-written file shows a blank window and "Data source finished without loading a recording";
+    the command must name the bad file instead (2026-11-13)."""
+    path = Path(path)
+    if not path.exists():
+        return f"{path}: no such recording"
+    writers = _writers(path)
+    if writers:
+        return f"{path}: being written by pid {', '.join(map(str, writers))}; try again when it finishes"
+    result = subprocess.run([rerun_binary(), "rrd", "verify", str(path)], capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["unreadable"]
+        return f"{path}: not a complete recording ({detail[0][:160]})"
+    return None
+
+
+def _writers(path: Path) -> list[int]:
+    """PIDs holding `path` or its in-progress temp files open (Linux /proc)."""
+    targets = {str(path.resolve())}
+    targets |= {str(p.resolve()) for p in path.parent.glob(f".{path.name}.*.tmp")}
+    pids: list[int] = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            for fd in (proc / "fd").iterdir():
+                try:
+                    if os.readlink(fd) in targets:
+                        pids.append(int(proc.name))
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return [pid for pid in pids if pid != os.getpid()]
+
+
 def open_viewer(files: Sequence[str | Path] = (), *, live_url: str = DEFAULT_LIVE_URL, confirm_s: float = 8.0,
                 log: Path | None = None) -> tuple[subprocess.Popen, str]:
     """Start a NEW viewer detached (its own session) and confirm it came up with its own server.
@@ -69,6 +109,9 @@ def open_viewer(files: Sequence[str | Path] = (), *, live_url: str = DEFAULT_LIV
     missing = [str(path) for path in files if not Path(path).exists()]
     if missing:
         raise FileNotFoundError(f"no such recording: {', '.join(missing)}")
+    problems = [problem for problem in (check_recording(path) for path in files) if problem]
+    if problems:
+        raise RuntimeError("; ".join(problems))
     log = log or Path(tempfile.gettempdir()) / f"data-recorder-view-{int(time.time() * 1000)}.log"
     handle = log.open("w")
     process = subprocess.Popen(viewer_command(files, live_url=live_url), stdin=subprocess.DEVNULL, stdout=handle,

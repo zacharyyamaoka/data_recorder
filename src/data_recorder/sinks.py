@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import collections
+import os
 import shutil
 import socket
 import subprocess
@@ -111,12 +112,34 @@ def _new_stream(path: Path | None = None) -> rr.RecordingStream:
     return stream
 
 
+def _temp_beside(path: Path) -> Path:
+    """A hidden temp name in the same directory (same filesystem, so os.replace is atomic)."""
+    return path.with_name(f".{path.name}.{os.getpid()}.tmp")
+
+
+def _publish(temp: Path, path: Path) -> None:
+    """fsync the finished temp file, then atomically put it at `path`.
+
+    WHY (2026-11-13): a replay re-exported in place truncated wrist_ab.rrd while Zach had it open ("Data source finished
+    without loading a recording"). A reader must only ever see the old complete file or the new complete one."""
+    with temp.open("rb") as handle:
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 class FileSink(Sink):
-    """Every record to one .rrd (the offline sim adapter; `Recorder.to_file`)."""
+    """Every record to one .rrd (the offline sim adapter; `Recorder.to_file`), published atomically on close()."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self._writer = StreamWriter(_new_stream(self.path))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._temp = _temp_beside(self.path)
+        self._writer = StreamWriter(_new_stream(self._temp))
 
     @property
     def stream(self) -> rr.RecordingStream:
@@ -128,6 +151,8 @@ class FileSink(Sink):
 
     def close(self) -> None:
         self._writer.close()
+        if self._temp.exists():
+            _publish(self._temp, self.path)
 
 
 class LiveSink(Sink):
@@ -251,7 +276,9 @@ class RingSink(Sink):
         with self._lock:  # copy, then log outside the lock so taps are never held up by a slow disk
             statics = list(self._statics.values())
             records = list(self._records)
-        writer = StreamWriter(_new_stream(path))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = _temp_beside(path)
+        writer = StreamWriter(_new_stream(temp))
         try:
             writer.stream.send_property("dump", rr.AnyValues(reason=reason, wall=time.time(), seconds=self._span(records)))
             for record in statics:
@@ -260,6 +287,7 @@ class RingSink(Sink):
                 writer.write(record)
         finally:
             writer.close()
+        _publish(temp, path)
         self.last_dump = {"path": str(path), "seconds": self._span(records), "records": len(records)}
         return path
 

@@ -181,3 +181,42 @@ def _free_tcp_port() -> int:
     with _socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def test_a_file_export_is_atomic_readers_see_old_or_new_never_partial(tmp_path: Path):
+    """WHY: an in-place re-export truncated wrist_ab.rrd while Zach had it open (2026-11-13)."""
+    from data_recorder import Recorder
+    from data_recorder.viewer import check_recording
+
+    out = tmp_path / "run.rrd"
+    with Recorder.to_file(out, domain="sim") as rec:
+        rec.joints({"revolute_11": 0.1})
+    old = out.read_bytes()
+    assert check_recording(out) is None
+    rec = Recorder.to_file(out, domain="sim")  # a re-export in progress
+    for k in range(2000):
+        rec.set_time(k * 0.01)
+        rec.joints({"revolute_11": 0.001 * k})
+    assert out.read_bytes() == old  # mid-export, the published file is still the old complete one
+    assert check_recording(out) is None
+    rec.close()
+    assert out.read_bytes() != old and check_recording(out) is None
+    assert not list(tmp_path.glob(".run.rrd.*.tmp"))  # no temp left behind
+
+
+def test_view_names_a_truncated_file_instead_of_opening_a_blank_viewer(tmp_path: Path):
+    from data_recorder import Recorder
+    from data_recorder.viewer import check_recording
+
+    good = tmp_path / "good.rrd"
+    with Recorder.to_file(good, domain="sim") as rec:
+        for k in range(500):
+            rec.set_time(k * 0.01)
+            rec.joints({"revolute_11": 0.001 * k})
+    bad = tmp_path / "bad.rrd"
+    bad.write_bytes(good.read_bytes()[: len(good.read_bytes()) // 3])
+    problem = check_recording(bad)
+    assert problem and "bad.rrd" in problem
+    result = subprocess.run([sys.executable, "-m", "data_recorder", "view", str(good), str(bad)], capture_output=True, text=True,
+                            timeout=60)
+    assert result.returncode == 1 and "bad.rrd" in result.stderr
