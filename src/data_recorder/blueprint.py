@@ -96,9 +96,10 @@ def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collec
 GHOST_RGBA = (125, 140, 175, round(0.22 * 255))
 
 
-def worlds_blueprint(label: str = "") -> Callable[..., Any]:
+def worlds_blueprint(label: str = "", streams: Collection[tuple[str, str]] = ()) -> Callable[..., Any]:
     """The pick-worlds layout (`adapters.pick_worlds`) as a `Recorder(blueprint=...)` callable: one recording, two worlds.
 
+        top     `streams` ((camera, world) pairs): one 2D view per rendered stream, a row per camera, the worlds side by side
         middle  tabs: one plot per revolute joint (kin, mujoco, mujoco.target overlaid) [deg], one per prismatic joint [mm]
                 (`/devices/<joint>/linear_position_mm`), and the tracking error
         bottom  stage + flags (`/flags/collision/<world>`) as state lanes, and the event log
@@ -126,9 +127,17 @@ def worlds_blueprint(label: str = "") -> Callable[..., Any]:
             rrb.TextLogView(origin="/events", name="events"),
             column_shares=[3, 2],
         )
-        if not tabs:
+        # WHY the renders on top and visible by default (Zach, 2026-11-13: "I cannot see any video of what is going on"): the
+        # picture of the pick is what the plots and lanes below are read against, on the same time cursor.
+        rows = [rrb.Horizontal(*(rrb.Spatial2DView(origin=f"{device_root(camera)}/video/{path_part(world)}",
+                                                   name=f"{camera.replace('_', ' ')} · {world}")
+                                 for other, world in sorted(streams) if other == camera))
+                for camera in sorted({camera for camera, _ in streams})]
+        if not tabs and not rows:
             return rrb.Blueprint(lanes, collapse_panels=False)
-        return rrb.Blueprint(rrb.Vertical(rrb.Tabs(*tabs), lanes, row_shares=[4, 2]), collapse_panels=False)
+        parts = ([rrb.Vertical(*rows)] if rows else []) + ([rrb.Tabs(*tabs)] if tabs else []) + [lanes]
+        shares = ([5] if rows else []) + ([3] if tabs else []) + [2]
+        return rrb.Blueprint(rrb.Vertical(*parts, row_shares=shares), collapse_panels=False)
 
     return layout
 

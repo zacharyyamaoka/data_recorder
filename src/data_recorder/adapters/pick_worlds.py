@@ -25,6 +25,15 @@ Per world per case:
   - `/events/<world>`: the world's own events, every contact (rejected: WARN), the outcome at the world's last sample (ERROR when it
     failed), and at the case's start one line naming the case.
 
+Video (Zach, 2026-11-13: "I cannot see any video of what is going on"): unless `video=False`, the seed's cases are rendered first by
+`pick_worlds_render.py` under bam_pick_worlds' own environment (it drives that package's renderer; read its docstring), into
+`<out>/<name>_videos/`: one H.264 MP4 per (camera, world) - `overhead_d435`, `three_quarter` x kinematic, MuJoCo - with a CSV
+saying which case and tape t each frame shows. Each lands at `/devices/<camera>/video/<world>` (`Recorder.video(frame_times=...)`)
+on the same `t` as the lanes, and is checked first: every frame's t must be one of that world's own sample times for its case
+(a frame shows the log, so it is exactly one), and the MP4's frame count must equal its CSV's (`Recorder.video` warns otherwise).
+A render that is already there for the same cases is reused. No run folder read so far has per-case MP4s of its own (only some
+have one `hero.mp4`, a single case with both worlds tiled), so nothing is taken from the run itself.
+
 A five-bar run made before the left-hand fix (bam_ws cf718545f, 2026-11-13: "Robot3's single arm is the real arm's hand, the left
 one") planned and ran the MIRROR image of the real arm. Its case files carry no `scene.mount.hand`; the fixed runner writes -1. Such a
 recording says `MIRROR_LABEL` in its recording name, its file name, its joint tabs, a WARN event at t = 0 and every case's first line.
@@ -32,8 +41,12 @@ recording says `MIRROR_LABEL` in its recording name, its file name, its joint ta
 
 from __future__ import annotations
 
+import csv
 import json
+import os
 import re
+import subprocess
+import sys
 import warnings
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -52,12 +65,19 @@ MIRROR_LABEL = "mirror-image arm (pre left-hand fix)"
 LINEAR_JOINTS = frozenset({"x_joint", "y_joint", "z_joint", "rail_joint", "grasp_width_joint"})
 LINEAR_SUFFIXES = ("_width", "_aperture")
 SWITCH_PREFIXES = ("suction_",)  # 0 / 1 commands: neither an angle nor a length, logged as a plain `value`
+# bam_pick_worlds' environment, for the renderer; its installed bam_controllers lags the workspace's source (no goal_status), so the
+# source goes first on the path, as the workspace resolves it
+PICK_WORLDS_PYTHON = Path(os.environ.get("BAM_PICK_WORLDS_PYTHON", "/home/bam/bam_ws/src/dev/bam_pick_worlds/.venv/bin/python"))
+PICK_WORLDS_PYTHONPATH = os.environ.get("BAM_PICK_WORLDS_PYTHONPATH",
+                                        "/home/bam/bam_ws/src/core/mdp/agent/controllers/bam_controllers/src")
+RENDER_SCRIPT = Path(__file__).with_name("pick_worlds_render.py")
+VIDEO_CAMERAS = ("overhead_d435", "three_quarter")
 
 
 def convert(run_dir: str | Path, out: str | Path | None = None, *, seeds: Iterable[int] | None = None,
-            cases: Iterable[int] | None = None, progress: Callable[[str], None] | None = None) -> list[Path]:
-    """One `.rrd` per seed of a pick-worlds run, in `out` (a directory; default: the run dir). `seeds` / `cases` pick a subset.
-    Returns the written paths."""
+            cases: Iterable[int] | None = None, video: bool = True, progress: Callable[[str], None] | None = None) -> list[Path]:
+    """One `.rrd` per seed of a pick-worlds run, in `out` (a directory; default: the run dir). `seeds` / `cases` pick a subset;
+    `video=False` skips the render. Returns the written paths."""
     run_dir = Path(run_dir)
     out_dir = Path(out) if out is not None else run_dir
     wanted_seeds = None if seeds is None else {int(seed) for seed in seeds}
@@ -73,14 +93,14 @@ def convert(run_dir: str | Path, out: str | Path | None = None, *, seeds: Iterab
         numbers = [number for number in numbers if wanted_cases is None or number in wanted_cases]
         if not numbers:
             continue
-        written.append(convert_seed(seed_dir, out_dir, numbers, linear=linear, progress=progress))
+        written.append(convert_seed(seed_dir, out_dir, numbers, linear=linear, video=video, progress=progress))
     if not written:
         raise FileNotFoundError(f"no seed<N>/{{kinematic,mujoco}}/case_NNNN.json under {run_dir}"
                                 + (" for the seeds / cases asked" if seeds is not None or cases is not None else ""))
     return written
 
 
-def convert_seed(seed_dir: Path, out_dir: Path, cases: list[int], *, linear: frozenset[str] | None = None,
+def convert_seed(seed_dir: Path, out_dir: Path, cases: list[int], *, linear: frozenset[str] | None = None, video: bool = True,
                  progress: Callable[[str], None] | None = None) -> Path:
     from data_recorder.sinks import FileSink
 
@@ -91,12 +111,16 @@ def convert_seed(seed_dir: Path, out_dir: Path, cases: list[int], *, linear: fro
     label = MIRROR_LABEL if mirror else ""
     name = f"{run_name}_seed{seed}" + ("_mirror-image-arm" if mirror else "")
     out = Path(out_dir) / f"{name}.rrd"
+    clips, why_none = render(seed_dir, Path(out_dir) / f"{name}_videos", cases, progress) if video else ({}, "video=False")
     sink = FileSink(out)
     recording = f"{run_name} · seed {seed}" + (f" · {label}" if label else "")
     sink.stream.send_recording_name(recording)  # type: ignore[attr-defined]
-    rec = Recorder("kin+mujoco", episode=recording, sinks=[sink], source=f"pick-worlds:{seed_dir}", blueprint=worlds_blueprint(label))
+    rec = Recorder("kin+mujoco", episode=recording, sinks=[sink], source=f"pick-worlds:{seed_dir}",
+                   blueprint=worlds_blueprint(label, streams=sorted(clips)))
     try:
         offset = 0.0
+        offsets: dict[int, float] = {}
+        sample_times: dict[tuple[int, str], set[float]] = {}
         if mirror:
             rec.set_time(0.0)
             for _, domain in WORLDS:
@@ -109,12 +133,75 @@ def convert_seed(seed_dir: Path, out_dir: Path, cases: list[int], *, linear: fro
             tape = _read(seed_dir / "trajectories" / f"case_{case:04d}.json")
             case_label = label if any(mirror_image_arm(doc) for _, doc in worlds) else ""
             duration = _log_case(rec, seed, case, worlds, tape, offset, linear, case_label)
+            offsets[case] = offset
+            for domain, doc in worlds:
+                sample_times[(case, domain)] = {float(t) for t in (doc.get("samples") or {}).get("t") or []}
             offset += duration + GAP_S
             if progress:
                 progress(f"{run_name} seed {seed} case {case:04d}: {', '.join(domain for domain, _ in worlds)}")
+        rec.set_time(0.0)
+        if not clips:
+            for _, domain in WORLDS:
+                rec.event(f"no video: {why_none}", level="WARN", domain=domain)
+        for (camera, domain), (mp4, rows) in sorted(clips.items()):
+            _log_clip(rec, camera, domain, mp4, rows, offsets, sample_times)
     finally:
         rec.close()
     return out
+
+
+def render(seed_dir: Path, video_dir: Path, cases: list[int], progress: Callable[[str], None] | None = None,
+           ) -> tuple[dict[tuple[str, str], tuple[Path, list[tuple[int, float]]]], str]:
+    """(camera, domain) -> (its MP4, its frames' (case, tape t)), rendering the seed's `cases` into `video_dir` unless a render of
+    exactly those cases is already there; ({}, why) when there is no video."""
+    wanted = [str(case) for case in cases]
+    record = video_dir / "render.json"
+    try:
+        done = sorted(json.loads(record.read_text()).get("cases") or {}, key=int) == sorted(wanted, key=int)
+    except (OSError, ValueError):
+        done = False
+    if not done:
+        if not PICK_WORLDS_PYTHON.exists():
+            return {}, f"bam_pick_worlds' environment ({PICK_WORLDS_PYTHON}) is not on this machine"
+        command = [str(PICK_WORLDS_PYTHON), "-B", str(RENDER_SCRIPT), str(seed_dir.parent), "--seed", seed_dir.name.removeprefix("seed"),
+                   "-o", str(video_dir)] + [arg for case in cases for arg in ("--case", str(case))]
+        env = {**os.environ, "MUJOCO_GL": "egl", "PYTHONPATH": os.pathsep.join(filter(None, [PICK_WORLDS_PYTHONPATH,
+                                                                                               os.environ.get("PYTHONPATH")]))}
+        env.pop("VIRTUAL_ENV", None)
+        if progress:
+            progress(f"rendering {len(cases)} case(s) into {video_dir}")
+        done_process = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if progress:
+            for line in done_process.stdout.splitlines():
+                progress(f"  render: {line}")
+        if done_process.returncode != 0 or not record.exists():
+            tail = " | ".join(line for line in done_process.stderr.splitlines()[-3:] if line.strip())
+            warnings.warn(f"pick_worlds: the render failed (exit {done_process.returncode}): {tail}")
+            print(done_process.stderr[-4000:], file=sys.stderr)
+            return {}, f"the render failed (exit {done_process.returncode}): {tail}"
+    clips = {}
+    for folder, domain in WORLDS:
+        for camera in VIDEO_CAMERAS:
+            mp4, table = video_dir / f"{camera}_{folder}.mp4", video_dir / f"{camera}_{folder}.csv"
+            if mp4.exists() and table.exists():
+                with table.open(newline="") as handle:
+                    rows = [(int(row["case"]), float(row["t"])) for row in csv.DictReader(handle)]
+                clips[(camera, domain)] = (mp4, rows)
+    return clips, "" if clips else f"the render wrote no MP4 into {video_dir}"
+
+
+def _log_clip(rec: Recorder, camera: str, domain: str, mp4: Path, rows: list[tuple[int, float]], offsets: dict[int, float],
+              sample_times: dict[tuple[int, str], set[float]]) -> None:
+    """One rendered stream at `/devices/<camera>/video/<domain>`, each frame at its case's offset + its tape t, after the timing check:
+    a frame must show one of that world's own samples of its case, inside the case."""
+    off = [(case, t) for case, t in rows if case not in offsets or t not in sample_times.get((case, domain), ())]
+    if off:
+        rec.event(f"video {camera} {domain}: {len(off)} of {len(rows)} frames are not at one of the world's own sample times "
+                  f"(first: case {off[0][0]}, t = {off[0][1]:.4f} s); not logged", level="ERROR", domain=domain)
+        return
+    rec.video(camera, mp4, frame_times=[offsets[case] + t for case, t in rows], domain=domain)
+    rec.event(f"video {camera} {domain}: {len(rows)} frames over {len({case for case, _ in rows})} case(s), every frame at one of "
+              f"the world's own sample times", domain=domain)
 
 
 def mirror_image_arm(case: dict[str, Any]) -> bool:

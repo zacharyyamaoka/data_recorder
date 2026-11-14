@@ -95,6 +95,13 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
   it stays "collision" after it); the events are each world's own, every contact, and the outcome. A five-bar run from before the
   left-hand fix (no `scene.mount.hand` in its case files) models the **mirror-image arm**: its file, recording name, joint tabs and
   events say `mirror-image arm (pre left-hand fix)`. A seed of 32 five-bar cases took 101 s and wrote 100 MB (Belt0.Static-lefthand seed 20260731, 2026-11-13, host loaded).
+  **Video**: each world of each case is rendered first (MuJoCo offscreen, `MUJOCO_GL=egl`) by bam_pick_worlds' own renderer, in its
+  own environment (`adapters/pick_worlds_render.py` drives `failures._load_episode`, `render.CellRenderer` and `pose_from_log`;
+  the kinematic world is drawn in the same cell from its log, as bam_pick_worlds' hero clips draw it), from two fixed cameras:
+  `overhead_d435` (the D435's field of view and tilt over the pick; not its calibrated position, which has no map into the
+  sim cell) and `three_quarter`. Four H.264 streams land at `/devices/<camera>/video/{kin,mujoco}` on the lanes' `t`, shown on top
+  of the layout, each frame checked to be one of its world's own samples. The render goes to `<out>/<name>_videos/` and is reused
+  when it covers the same cases; `--no-video` skips it.
 - **`python -m data_recorder.replay`** is the A->B review: `rack_run` + every `<name>.mp4` in `--videos` with its
   `<name>.csv` (`frame_index,t_wall`) + the bam_fb_v2 URDF animated at every row (`--urdf PATH` to pick another, `--no-urdf` to skip;
   the URDF is found through the description registry's record; its CAD meshes make the `.rrd` about 40 MB). Output defaults to the

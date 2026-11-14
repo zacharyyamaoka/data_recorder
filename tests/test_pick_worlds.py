@@ -79,7 +79,8 @@ def _times(path: Path, entity: str) -> list[float]:
 def test_synthetic_run_overlays_both_worlds_per_case(tmp_path: Path):
     run = _run(tmp_path, hand=-1)
     out_dir = tmp_path / "out"
-    subprocess.run([sys.executable, "-m", "data_recorder", "import", "pick-worlds", str(run), "-o", str(out_dir)], check=True, timeout=300)
+    subprocess.run([sys.executable, "-m", "data_recorder", "import", "pick-worlds", str(run), "-o", str(out_dir), "--no-video"], check=True,
+                   timeout=300)
     out = out_dir / "Robot3.synthetic_seed7.rrd"
     rrd_verify(out)
     rows = rrd_rows(out)
@@ -114,7 +115,7 @@ def test_a_five_bar_run_without_the_left_hand_says_mirror_image(tmp_path: Path):
     from data_recorder.adapters import pick_worlds
 
     run = _run(tmp_path, hand=None)
-    [out] = pick_worlds.convert(run, tmp_path / "out", cases=[0])
+    [out] = pick_worlds.convert(run, tmp_path / "out", cases=[0], video=False)
     assert out.name == "Robot3.synthetic_seed7_mirror-image-arm.rrd"
     assert _texts(out, "/__properties") == [f"Robot3.synthetic · seed 7 · {pick_worlds.MIRROR_LABEL}"]
     for domain in ("kin", "mujoco"):
@@ -136,7 +137,7 @@ def test_phase_names_drop_their_interpolation_suffixes():
 def test_real_case_rows_and_collisions(tmp_path: Path):
     from data_recorder.adapters import pick_worlds
 
-    [out] = pick_worlds.convert(R0_RUN, tmp_path, seeds=[20260733], cases=[10])
+    [out] = pick_worlds.convert(R0_RUN, tmp_path, seeds=[20260733], cases=[10], video=False)
     rrd_verify(out)
     rows = rrd_rows(out)
     seed = R0_RUN / "seed20260733"
@@ -159,11 +160,45 @@ def test_real_case_rows_and_collisions(tmp_path: Path):
 def test_real_runs_before_the_left_hand_fix_are_labelled_and_after_it_are_not(tmp_path: Path):
     from data_recorder.adapters import pick_worlds
 
-    [mirror] = pick_worlds.convert(MIRROR_RUN, tmp_path, seeds=[20260731], cases=[3])
-    [left] = pick_worlds.convert(LEFT_HAND_RUN, tmp_path, seeds=[20260731], cases=[0])
+    [mirror] = pick_worlds.convert(MIRROR_RUN, tmp_path, seeds=[20260731], cases=[3], video=False)
+    [left] = pick_worlds.convert(LEFT_HAND_RUN, tmp_path, seeds=[20260731], cases=[0], video=False)
     assert mirror.name.endswith("_mirror-image-arm.rrd") and pick_worlds.MIRROR_LABEL in _texts(mirror, "/__properties")[0]
     assert "mirror" not in left.name and not any("mirror" in text for text in _texts(left, "/events/kin") + _texts(left, "/__properties"))
     rows = rrd_rows(left)
     assert rows["/positions_deg/shoulder_joint/kin"] == len(json.loads(
         (LEFT_HAND_RUN / "seed20260731" / "kinematic" / "case_0000.json").read_text())["samples"]["t"])
     assert "/positions_deg/rail_joint/kin" not in rows and rows["/devices/rail_joint/linear_position_mm/kin"] > 0
+
+
+@pytest.mark.skipif(not (LEFT_HAND_RUN / "seed20260731" / "mujoco" / "case_0001.json").exists() or not
+                    __import__("data_recorder.adapters.pick_worlds", fromlist=["x"]).PICK_WORLDS_PYTHON.exists(),
+                    reason="bam_ws pick-worlds reports or bam_pick_worlds' environment absent")
+def test_real_cases_get_a_video_per_camera_and_world_on_the_lanes_t(tmp_path: Path):
+    """The render (bam_pick_worlds' own renderer, its own venv) of two cases: four streams, each frame at one of its world's
+    sample times, case 1's frames after case 1's start on t, and as many references as the MP4 has frames."""
+    import csv
+
+    from data_recorder.adapters import pick_worlds
+
+    [out] = pick_worlds.convert(LEFT_HAND_RUN, tmp_path, seeds=[20260731], cases=[0, 1])
+    rrd_verify(out)
+    rows = rrd_rows(out)
+    videos = out.with_name(out.stem + "_videos")
+    seed = LEFT_HAND_RUN / "seed20260731"
+    kin0 = json.loads((seed / "kinematic" / "case_0000.json").read_text())["samples"]["t"]
+    mj0 = json.loads((seed / "mujoco" / "case_0000.json").read_text())["samples"]["t"]
+    case1_start = max(kin0[-1], mj0[-1]) + pick_worlds.GAP_S
+    for folder, domain in pick_worlds.WORLDS:
+        for camera in pick_worlds.VIDEO_CAMERAS:
+            with (videos / f"{camera}_{folder}.csv").open(newline="") as handle:
+                frames = list(csv.DictReader(handle))
+            entity = f"/devices/{camera}/video/{domain}"
+            assert rows[entity] == len(frames) + 1  # one static AssetVideo + one VideoFrameReference per frame
+            times = _times(out, entity)
+            assert times[0] == pytest.approx(0.0)
+            first_of_case1 = next(float(f["t"]) for f in frames if f["case"] == "1")
+            assert case1_start + first_of_case1 == pytest.approx(min(t for t in times if t >= case1_start))
+            events = _texts(out, f"/events/{domain}")
+            assert (f"video {camera} {domain}: {len(frames)} frames over 2 case(s), every frame at one of the world's own sample "
+                    "times") in events
+            assert not any("paired the first" in text or "not at one of" in text for text in events)

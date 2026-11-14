@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     worlds.add_argument("-o", "--out", help="output directory (default: the run directory); files <run>_seed<N>.rrd")
     worlds.add_argument("--seed", type=int, action="append", default=None, help="only this seed (repeatable)")
     worlds.add_argument("--case", type=int, action="append", default=None, help="only this case number (repeatable)")
+    worlds.add_argument("--no-video", action="store_true", help="skip the MuJoCo / kinematic renders (bam_pick_worlds' renderer)")
     overlay = commands.add_parser("overlay", help="the twin's wrist blended over a camera's video of a rack run, as an MP4")
     overlay.add_argument("evidence", help="a rack-run evidence JSON (wrist_ab)")
     overlay.add_argument("--videos", required=True, help="the run's folder of <camera>.mp4 + <camera>.csv")
@@ -154,7 +155,7 @@ def _import(args: argparse.Namespace) -> int:
     elif args.source == "pick-worlds":
         from data_recorder.adapters import pick_worlds
 
-        for out in pick_worlds.convert(args.path, args.out, seeds=args.seed, cases=args.case, progress=print):
+        for out in pick_worlds.convert(args.path, args.out, seeds=args.seed, cases=args.case, video=not args.no_video, progress=print):
             print(f"wrote {out}")
         return 0
     else:

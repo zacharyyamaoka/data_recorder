@@ -155,29 +155,36 @@ class Recorder:
             self._emit(schema.image_path(camera, self.domain), archetype)
             self._finish()
 
-    def video(self, camera: str, mp4_path: str | Path, frame_walls: Sequence[float]) -> None:
+    def video(self, camera: str, mp4_path: str | Path, frame_walls: Sequence[float] = (), *,
+              frame_times: Sequence[float] | None = None, domain: str | None = None) -> None:
         """An MP4 as one static `AssetVideo` plus one `VideoFrameReference` per frame at that frame's wall time.
 
         `frame_walls[i]` (unix seconds) is the wall time of the i-th frame; the in-video timestamps come from the file itself.
+        `frame_times` instead places each frame on `t` (seconds), for a recording with no wall clock (a sim's render).
         Frames beyond the shorter of the two are dropped, and a WARN event at the first frame says so."""
         asset = rr.AssetVideo(path=str(mp4_path))
         in_video_nanos = asset.read_frame_timestamps_nanos()
-        count = min(len(in_video_nanos), len(frame_walls))
+        times = list(frame_walls if frame_times is None else frame_times)
+        count = min(len(in_video_nanos), len(times))
+
+        def at(when: float) -> contextlib.AbstractContextManager[None]:
+            return self.at(wall=when) if frame_times is None else self.at(t_s=when)
+
         with self._lock:
             self._note(self._videos, camera)
-            entity = schema.video_path(camera, self.domain)
+            entity = schema.video_path(camera, domain or self.domain)
             self._emit(entity, asset, static=True)
-            for nanos, wall in zip(in_video_nanos[:count], frame_walls[:count]):
-                if not _finite(wall):
+            for nanos, when in zip(in_video_nanos[:count], times[:count]):
+                if not _finite(when):
                     self.stats["skipped_non_finite"] += 1
                     continue
-                with self.at(wall=float(wall)):
+                with at(float(when)):
                     self._emit(entity, rr.VideoFrameReference(nanoseconds=int(nanos)))
-            if count and (count != len(in_video_nanos) or count != len(frame_walls)):
+            if count and (count != len(in_video_nanos) or count != len(times)):
                 # WHY at the first frame: an unpinned event would be stamped with the clock, far from the recording's own time.
-                with self.at(wall=float(frame_walls[0])):
-                    self.event(f"video {camera}: {len(in_video_nanos)} frames in the file, {len(frame_walls)} wall times; "
-                               f"paired the first {count}", level="WARN")
+                with at(float(times[0])):
+                    self.event(f"video {camera}: {len(in_video_nanos)} frames in the file, {len(times)} frame times; "
+                               f"paired the first {count}", level="WARN", domain=domain)
             self._finish()
 
     def metric(self, name: str, value: float | None, domain: str | None = None) -> None:

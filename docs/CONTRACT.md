@@ -62,6 +62,7 @@ rec.joints({"revolute_11": 0.3}, domain="sim")            # one-call domain over
 rec.stage("lift", domain="mujoco")                        # the same override on device / metric / stage / flag / event
 rec.image("obsbot", jpeg_bytes_or_rgb_array)
 rec.video("side_d435", "side.mp4", frame_walls)           # frame_walls[i] = unix wall time of the i-th frame (from the camera's CSV)
+rec.video("three_quarter", "r.mp4", frame_times=ts, domain="mujoco")  # or on t (s): a sim's render, no wall clock
 rec.stage("homing:touch")
 rec.flag("collision", True)
 rec.event("text", level="INFO")               # INFO | WARN | ERROR
@@ -128,6 +129,11 @@ rec.close()                                   # also a context manager
   the world's events, contacts and outcome. Recording property `domain` is `kin+mujoco`. A five-bar case without
   `scene.mount.hand == -1` (planned before bam_ws cf718545f) is labelled `mirror-image arm (pre left-hand fix)` in the file name,
   the recording name, the joint tabs and a WARN event at t = 0. Added 2026-11-13: adds-only.
+  Video (unless `--no-video`): `/devices/overhead_d435/video/<domain>` and `/devices/three_quarter/video/<domain>`, one static
+  `AssetVideo` per stream (the seed's cases in order) plus one `VideoFrameReference` per frame at the case's offset + the tape t of
+  the log sample the frame shows (`Recorder.video(frame_times=...)`), rendered by `adapters/pick_worlds_render.py` under
+  bam_pick_worlds' environment into `<out>/<name>_videos/` (`<camera>_<world>.mp4` + `.csv` `frame_index,case,t`, `render.json`).
+  A stream whose frames are not all at its world's own sample times is not logged (ERROR event). Added 2026-11-13: adds-only.
 
 ## Service (`data-recorder run --config rigs/bam_arm.toml`)
 
