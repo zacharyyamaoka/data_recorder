@@ -38,6 +38,7 @@ Every name segment goes through `robot_msgs.viz.rerun.path_part`.
 | a per-step boolean (collision, contact, grasped) | `/flags/<name>/<domain>` | `StateChange(state=name or "no <name>")` |
 | notes, warnings, faults | `/events/<domain>` | `TextLog` (fault → level ERROR) |
 | a pose (tool, object) | `/world/<domain>/<name>` | `Transform3D` + axes |
+| a sim's prismatic joint (rail, cartesian axis, gripper width; m) | `/devices/<joint>/linear_position_mm/<series>` | `Scalars` (mm) |
 
 Joints use URDF joint names (bam_fb_v2: `revolute_3` J1, `revolute_6` J2, `revolute_7` C1, wrist
 `revolute_11/14/17`, claw `revolute_5`). Devices use rig names from the config (`can_17`, `overhead_d435`,
@@ -58,6 +59,7 @@ rec.device("can_17", position=0.31, velocity=0.0, voltage=36.5, temp_c=31.0, fau
 rec.device("can_17", kind="command", position=0.30)       # kind: "measured" | "target" | "command" -> real, real.target, real.command
 rec.metric("J", 1.2)                                      # /metrics/J/<domain>
 rec.joints({"revolute_11": 0.3}, domain="sim")            # one-call domain override: lands at /positions/revolute_11/sim
+rec.stage("lift", domain="mujoco")                        # the same override on device / metric / stage / flag / event
 rec.image("obsbot", jpeg_bytes_or_rgb_array)
 rec.video("side_d435", "side.mp4", frame_walls)           # frame_walls[i] = unix wall time of the i-th frame (from the camera's CSV)
 rec.stage("homing:touch")
@@ -112,6 +114,20 @@ rec.close()                                   # also a context manager
   `--overlay-mp4 PATH` pick the anchor's constraint and the MP4's name; below the marker check's bar the view title and a WARN event
   at t = 0 carry `EXPERIMENTAL (±N mm, ...)`. Added 2026-11-13 (Zach via the
   Sprint Agent): adds-only, no existing path changes.
+  A homing run (a `joints/<joint>` entry with a `seek`, a `homed_t_wall` or a row with `homed: true`; `rack_run.RackRun.homing`)
+  logs each such joint's child-link visual geometry at t = 0 on the timelines (not static: a static mesh shadows every temporal
+  albedo in Rerun 0.40), its albedo `GHOST_RGBA` at t = 0 and its own colour at the moment the joint was homed: `homed_t_wall`, else
+  the first `homed: true` row, else (`homed: true`) the last `seek*` row. A joint tried and never homed stays ghosted; a joint the run
+  did not home keeps static, normal geometry. The five-bar's static blueprint ghost stays for joints with no rows in the run.
+  Added 2026-11-13: adds-only.
+- `data-recorder import pick-worlds <run dir> [-o DIR] [--seed N] [--case N]` (`adapters.pick_worlds.convert`): a bam_pick_worlds
+  run, one `.rrd` per seed (`<run>_seed<N>.rrd`), cases back to back on `t` (`GAP_S` = 1 s apart), each case's kinematic and MuJoCo
+  episode logs on domains `kin` and `mujoco` at the same `t`. Joints under the tape's `joint_names` (revolute in degrees; prismatic at
+  `/devices/<joint>/linear_position_mm`), `q_target` as kind `target` where it differs from `q`, `/stage/<domain>` the tape's phase,
+  `/flags/collision/<domain>` "no collision" at each case's start and "collision" at its first rejected contact, `/events/<domain>`
+  the world's events, contacts and outcome. Recording property `domain` is `kin+mujoco`. A five-bar case without
+  `scene.mount.hand == -1` (planned before bam_ws cf718545f) is labelled `mirror-image arm (pre left-hand fix)` in the file name,
+  the recording name, the joint tabs and a WARN event at t = 0. Added 2026-11-13: adds-only.
 
 ## Service (`data-recorder run --config rigs/bam_arm.toml`)
 

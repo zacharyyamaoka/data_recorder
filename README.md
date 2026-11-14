@@ -76,16 +76,31 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
 /home/bam/data_recorder/.venv/bin/python -m data_recorder.replay /archive/datasets/bam_rig/rack_2026-11-13/wrist_home_v1/wrist_home_v1_182448.json --videos /path/to/videos -o /tmp/wrist_ab.rrd
 ```
 
+```bash
+/home/bam/data_recorder/.venv/bin/data-recorder import pick-worlds /home/bam/bam_ws/reports/media/pick-worlds-2026-11-13/Robot3.FiveBar_CrabClaw-Obj0.Rectangles-Belt0.Static-lefthand -o /tmp/pick_worlds --seed 20260731
+```
+
 - **`import rack-run`** reads claw_jog / wrist_home_v1 / wrist_bringup / wrist_burnin / wrist_ab evidence JSONs: every `rows` list with
   `q`, per board (`/devices/can_<id>/...`), plus the URDF joints (measured, target, command, tracking error) when the run's own
   `sign`/`zero_board_rad` or the `bam-homed/1` file (`--homed`) maps the board. A run with no `t_wall` gets its wall times from the file's
   mtime (the module docstring says how), so copy such a file with its mtime. Optional `moves` (with `t_wall_start`) become the stage
   lane and `/metrics/J`; `joints/<joint>/sim_rows` land as domain `sim` beside the real series.
 - **`import pick-loop`** reads a full-arm twin run directory on the `twin` domain (plant seconds, no wall).
+- **`import pick-worlds`** reads a bam_pick_worlds run (`seed<N>/{kinematic,mujoco,trajectories}/case_NNNN.json`) and writes **one
+  `.rrd` per seed** (`<run>_seed<N>.rrd` in `-o`, default the run dir; `--seed` / `--case` pick a subset). Its cases sit back to back
+  on `t`, 1 s apart, and each case's two worlds share that `t`: domain `kin` and `mujoco`, so one plot per joint overlays kin, mujoco
+  and mujoco.target. Joints keep the run's own URDF names (`joint_names` of the tape); prismatic ones (rail, cartesian x/y/z, gripper
+  width) are millimetres under `/devices/<joint>/linear_position_mm`, never degrees. The stage lane is the tape's phase; the
+  `collision` lane is "no collision" until the case's first rejected contact (the files keep only each contact's first sample, so
+  it stays "collision" after it); the events are each world's own, every contact, and the outcome. A five-bar run from before the
+  left-hand fix (no `scene.mount.hand` in its case files) models the **mirror-image arm**: its file, recording name, joint tabs and
+  events say `mirror-image arm (pre left-hand fix)`. A seed of 32 five-bar cases took 101 s and wrote 100 MB (Belt0.Static-lefthand seed 20260731, 2026-11-13, host loaded).
 - **`python -m data_recorder.replay`** is the A->B review: `rack_run` + every `<name>.mp4` in `--videos` with its
   `<name>.csv` (`frame_index,t_wall`) + the bam_fb_v2 URDF animated at every row (`--urdf PATH` to pick another, `--no-urdf` to skip;
   the URDF is found through the description registry's record; its CAD meshes make the `.rrd` about 40 MB). Output defaults to the
-  evidence path with `.rrd`. Opening it is the command it prints.
+  evidence path with `.rrd`. Opening it is the command it prints. A homing run (wrist_home_v1, and any run whose `joints/<joint>`
+  entries carry a `seek` or a `homed_t_wall`) draws each homed joint's child link ghosted until that joint is homed (the end of its
+  seek), then in its own colour; a joint the run never homed stays ghosted, one homed before the run (the claw) is drawn normal.
 - **`--overlay side_d435`** (off by default; `uv sync --extra overlay`) blends the twin's wrist and claw at ~50 % over that camera's
   frames, only where the robot is: `/devices/side_d435/overlay/real` beside the raw video, the view "side_d435 · twin overlay (anchored
   on L2 strip)", and `<stem>_overlay_side_d435.mp4` beside the evidence (`--overlay-mp4` to name it). The camera pose comes from L2's

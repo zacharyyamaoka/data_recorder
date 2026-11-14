@@ -104,6 +104,7 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
     origin = min([wall for wall in (run.first_wall, *first_frames) if wall is not None], default=None)
     ghost: list[str] = []
     arm_name = "arm"
+    homing = run.homing if urdf_path is not None else {}
     fivebar = assumed_fivebar(run) if urdf_path is not None else {}
     if fivebar:
         measured = bool((run.fivebar_pose or {}).get("angles_deg"))
@@ -113,6 +114,8 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
                 ghost = _fivebar_visual_paths(urdf_path, fivebar)
             except Exception as error:  # noqa: BLE001 - a bad URDF must cost the ghosting, never the recording
                 warnings.warn(f"replay: could not read {urdf_path} for the five-bar ghost ({type(error).__name__}: {error})")
+    if homing:
+        arm_name += " · a link is ghosted until its joint is homed"
     # WHY the overlays are built before the recording opens: the view's title carries the overlay's measured trust label, and
     # the blueprint is written with the recording.
     built: dict[str, object] = {}
@@ -139,11 +142,16 @@ def replay(evidence: Path, out: Path | None = None, *, videos: Path | None = Non
             with rec.at(wall=origin):
                 rec.event("five-bar drawn at an ASSUMED pose (" + str((run.fivebar_pose or {}).get("state") or "unpowered")
                           + "): not measured; ghosted in the 3D view", level="WARN")
+        if homing and origin is not None:
+            with rec.at(wall=origin):
+                rec.event("homing: each joint's link drawn ghosted until that joint is homed (the end of its seek); "
+                          + ", ".join(f"{joint} homed at t = {wall - origin:.2f} s" if wall is not None else f"{joint} never homed"
+                                      for joint, wall in sorted(homing.items())))
         for name, mp4, walls in clips:
             rec.video(name, mp4, walls)
         if urdf_path is not None and origin is not None:
             try:
-                _log_urdf(sink, run, urdf_path, origin)
+                _log_urdf(sink, run, urdf_path, origin, homing)
             except Exception as error:  # noqa: BLE001 - a bad URDF must cost the 3D view, never the recording
                 warnings.warn(f"replay: could not log the URDF {urdf_path} ({type(error).__name__}: {error}); continuing without it")
         for camera, result in built.items():
@@ -340,15 +348,84 @@ def urdf_angles(run: rack_run.RackRun) -> dict[str, tuple[list[float], list[floa
 
 def assumed_fivebar(run: rack_run.RackRun) -> dict[str, float]:
     """Five-bar joints with no rows -> the pose the run states for them (rad): `fivebar_pose.angles_deg` when measured, else
-    its `assumed_for_gravity_deg`, else the description's zero."""
-    mapped = {mapping.joint for mapping in run.mappings.values()}
+    its `assumed_for_gravity_deg`, else the description's zero.
+
+    WHY rows and not a mapping: the homed file can map J1/J2/C1 (it does since 2026-11-14) for a run that never moved them
+    (wrist_home_v1_182448); with no rows they are assumed for the whole run, and a mapping alone left them unlogged and unghosted."""
+    mapped = set(urdf_angles(run))
     stated = run.fivebar_pose or {}
     degrees = stated.get("angles_deg") or stated.get("assumed_for_gravity_deg") or {}
     return {joint: math.radians(float(degrees.get(joint, 0.0) or 0.0)) for joint in FIVEBAR_JOINTS if joint not in mapped}
 
 
-def _log_urdf(sink: object, run: rack_run.RackRun, urdf_path: Path, origin: float) -> None:
-    """The URDF's geometry once, then every mapped joint's transform at each of its measured rows."""
+# component that colours each URDF geometry archetype rerun.urdf logs (meshes: albedo factor; primitives: colours)
+_COLOUR_FIELDS = {"Asset3D": "albedo_factor", "Mesh3D": "albedo_factor", "Boxes3D": "colors", "Cylinders3D": "colors",
+                  "Ellipsoids3D": "colors", "Capsules3D": "colors"}
+_WHITE = 0xFFFFFFFF
+
+
+def homing_visual_paths(tree: object, homing: Mapping[str, float | None]) -> dict[str, list[str]]:
+    """joint -> the visual-geometry entity paths of its child link (what is ghosted until that joint is homed)."""
+    paths: dict[str, list[str]] = {}
+    for name in homing:
+        joint = tree.get_joint_by_name(name)  # type: ignore[attr-defined]
+        if joint is not None:
+            paths[name] = [path.replace("\\", "") for path in tree.get_visual_geometry_paths(tree.get_joint_child(joint))]  # type: ignore[attr-defined]
+    return paths
+
+
+def _log_ghosted_geometry(stream: object, tree: object, homing: Mapping[str, float | None], origin: float) -> None:
+    """The URDF as `log_urdf_to_recording` logs it, except each homing joint's child-link geometry: GHOST_RGBA from t = 0, its own
+    colour from the moment the joint was homed, ghosted the whole run if it never was.
+
+    WHY the geometry is re-logged at t = 0 instead of static (Rerun 0.40; bam_3d_status_grammar's mockup hit it): a component
+    logged static shadows every temporal value of the same component, and the URDF's static mesh carries its albedo, so a later
+    temporal albedo_factor never shows. The colour column is dropped from that chunk and logged on the timelines instead. Joints
+    the run did not home (already homed before it) keep the static geometry and draw normal."""
+    import pyarrow as pa
+    import rerun as rr
+    from rerun.chunk import Chunk
+
+    from data_recorder.blueprint import GHOST_RGBA
+
+    homed_at = {path: homing[joint] for joint, paths in homing_visual_paths(tree, homing).items() for path in paths}
+    own_colour: dict[tuple[str, str], int] = {}
+    t0_ns, wall0_ns = 0, int(round(origin * 1e9))
+    for chunk in tree.stream(include_joint_transforms=True):  # type: ignore[attr-defined]
+        batch = chunk.to_record_batch()
+        archetypes = {name.split(":")[0] for name in batch.schema.names if ":" in name}
+        coloured = [arch for arch in archetypes if arch in _COLOUR_FIELDS]
+        if chunk.entity_path not in homed_at or not coloured:
+            rr.send_chunks(chunk, recording=stream)
+            continue
+        keep = [index for index, field in enumerate(batch.schema)
+                if field.name != "rerun.controls.RowId" and field.name not in {f"{arch}:{_COLOUR_FIELDS[arch]}" for arch in coloured}]
+        for arch in coloured:
+            column = f"{arch}:{_COLOUR_FIELDS[arch]}"
+            values = batch.column(column).to_pylist() if column in batch.schema.names else [None]
+            own_colour[(chunk.entity_path, arch)] = next((int(v[0]) for v in values if v), _WHITE)
+        rows = batch.num_rows
+        fields = [batch.schema.field(index) for index in keep] + [pa.field(schema.TIMELINE_T, pa.duration("ns")),
+                                                                 pa.field(schema.TIMELINE_WALL, pa.timestamp("ns"))]
+        columns = [batch.column(index) for index in keep] + [pa.array([t0_ns] * rows, pa.duration("ns")),
+                                                            pa.array([wall0_ns] * rows, pa.timestamp("ns"))]
+        metadata = {key: value for key, value in (batch.schema.metadata or {}).items() if key != b"rerun:id"}
+        timed = pa.RecordBatch.from_arrays(columns, schema=pa.schema(fields, metadata=metadata))
+        rr.send_chunks(Chunk.from_record_batch(timed, index=[schema.TIMELINE_T, schema.TIMELINE_WALL]), recording=stream)
+    for (path, arch), colour in sorted(own_colour.items()):
+        when = homed_at[path]
+        for wall, rgba in ((origin, GHOST_RGBA), *(((when, colour),) if when is not None else ())):
+            stream.set_time(schema.TIMELINE_T, duration=max(0.0, wall - origin))  # type: ignore[attr-defined]
+            stream.set_time(schema.TIMELINE_WALL, timestamp=wall)  # type: ignore[attr-defined]
+            stream.log(path, getattr(rr, arch).from_fields(**{_COLOUR_FIELDS[arch]: rgba}))  # type: ignore[attr-defined]
+    # WHY: set_time is sticky, and a later record of the recorder's own without a wall must not inherit this one's
+    stream.disable_timeline(schema.TIMELINE_WALL)  # type: ignore[attr-defined]
+
+
+def _log_urdf(sink: object, run: rack_run.RackRun, urdf_path: Path, origin: float,
+              homing: Mapping[str, float | None] | None = None) -> None:
+    """The URDF's geometry once, then every mapped joint's transform at each of its measured rows. `homing` (joint -> the wall
+    time it was homed, None for never): those joints' child links are ghosted until then (`_log_ghosted_geometry`)."""
     import rerun as rr
 
     stream = sink.stream  # type: ignore[attr-defined]
@@ -356,7 +433,10 @@ def _log_urdf(sink: object, run: rack_run.RackRun, urdf_path: Path, origin: floa
     # (reproduced: 5000 Scalars + log_urdf_to_recording hangs; with a flush between them it takes a second).
     stream.flush()
     tree = rr.urdf.UrdfTree.from_file_path(urdf_path, entity_path_prefix=URDF_ENTITY)
-    tree.log_urdf_to_recording(stream)
+    if homing:
+        _log_ghosted_geometry(stream, tree, homing, origin)
+    else:
+        tree.log_urdf_to_recording(stream)
     stream.log(URDF_ENTITY, rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)  # the v2 export is hung: z up (SEAM.md)
     angles = urdf_angles(run)
     # WHY the five-bar is logged at its stated pose: unpowered joints (J1/J2/C1 and the passives) have no rows, and an unlogged

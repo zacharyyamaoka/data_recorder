@@ -85,6 +85,9 @@ class RackRun:
     sim: list[tuple[float, str, float, float | None, float | None]] = field(default_factory=list)  # (wall, joint, q, qd, tau), URDF frame
     skipped: int = 0  # rows with no usable time, or in a rows-list with no board identity
     fivebar_pose: dict[str, Any] | None = None  # the run's own statement of the unpowered five-bar's pose (wrist_ab), if any
+    # joints this run homes -> the wall time it homed each (None: tried and never homed); a joint not listed was not homed by this
+    # run (already homed before it, or not a homing run at all). See `_homing`.
+    homing: dict[str, float | None] = field(default_factory=dict)
 
     @property
     def first_wall(self) -> float | None:
@@ -125,6 +128,7 @@ def parse(path: str | Path, homed: str | Path | None = DEFAULT_HOMED) -> RackRun
     run.samples.sort(key=lambda sample: sample[0])  # stable: ties keep the file's order
     run.moves = _moves(document)
     run.sim = _sim_rows(document, run)
+    run.homing = _homing(document, mtime, latest_mono)
     return run
 
 
@@ -250,6 +254,42 @@ def _sim_rows(document: Any, run: RackRun) -> list[tuple[float, str, float, floa
                     q, qd, tau = mapping(q), None if qd is None else sign * qd, None if tau is None else sign * tau  # type: ignore[misc]
                 samples.append((wall, str(joint), q, qd, tau))
     return sorted(samples, key=lambda sample: sample[0])
+
+
+def _homing(document: Any, mtime: float, latest_mono: float | None) -> dict[str, float | None]:
+    """joint -> the wall time this run homed it, for every `joints/<joint>` entry that is a homing step (None: never homed).
+
+    WHY the end of the seek (wrist_home_v1, bam_rack_twin/hardware/wrist_home_v1.py run_home): a joint's zero is assigned from the
+    stop its seek stalled on (`zero = found.q_board - stop`) the moment `jog.seek` returns, before the back-off and the move to 0, so
+    the joint is homed at its last `seek*` row. First match wins:
+      1. an explicit `homed_t_wall` (unix s) on the entry, for a producer that states it (the coming full-arm homing may);
+      2. the first of its rows with `homed: true`;
+      3. `homed: true` with a `seek` record: the last row whose phase starts with "seek" (else its last row);
+    an entry with a `seek` (or `homed: false`) and none of the above was tried and never homed. An entry with neither (wrist_ab's
+    sign/zero entries, a bam-homed map) is not a homing step, so its joint is not listed."""
+    homing: dict[str, float | None] = {}
+    joints = document.get("joints") if isinstance(document, dict) else None
+    for key, entry in (joints or {}).items() if isinstance(joints, dict) else ():
+        if not isinstance(entry, dict):
+            continue
+        joint = entry.get("joint") if isinstance(entry.get("joint"), str) else key
+        if not isinstance(joint, str) or not joint.startswith("revolute_"):
+            continue
+        rows = [row for row in entry.get("rows") or [] if isinstance(row, dict)]
+        explicit = _number(entry.get("homed_t_wall"))
+        flagged = next((row for row in rows if row.get("homed") is True), None)
+        if explicit is not None:
+            homing[joint] = explicit
+        elif flagged is not None:
+            homing[joint] = _wall(flagged, mtime, latest_mono)
+        elif "seek" in entry or ("homed" in entry and "rows" in entry):
+            if entry.get("homed") is not True:
+                homing[joint] = None
+                continue
+            seeks = [row for row in rows if str(row.get("phase", "")).startswith("seek")]
+            last = (seeks or rows or [None])[-1]
+            homing[joint] = None if last is None else _wall(last, mtime, latest_mono)
+    return homing
 
 
 # ── the board -> URDF joint ───────────────────────────────────────────────────────────────────────────────
