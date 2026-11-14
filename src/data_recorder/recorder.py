@@ -115,25 +115,27 @@ class Recorder:
                         self._note(self._joints, joint)
             self._finish()
 
-    def device(self, name: str, /, *, kind: str = "measured", **fields: float | None) -> None:
-        """A device's raw fields. `kind` picks the series like a joint's: `real`, `real.target` (the reference), `real.command`."""
+    def device(self, name: str, /, *, kind: str = "measured", domain: str | None = None, **fields: float | None) -> None:
+        """A device's raw fields. `kind` picks the series like a joint's: `real`, `real.target` (the reference), `real.command`.
+        `domain` overrides the recorder's own for this call, as in `joints`."""
         if kind not in schema.KINDS:
             raise ValueError(f"device kind must be one of {schema.KINDS}, not {kind!r}")
+        domain = domain or self.domain
         with self._lock:
             self._touch(name)
             for field, value in fields.items():
                 path_name, scale, unit = schema.device_field(field)
-                label = f"{name} {field} {schema.series(self.domain, kind)}" + (f" [{unit}]" if unit else "")
-                if self._scalar(schema.device_path(name, field, self.domain, kind), value, scale=scale, name=label):
+                label = f"{name} {field} {schema.series(domain, kind)}" + (f" [{unit}]" if unit else "")
+                if self._scalar(schema.device_path(name, field, domain, kind), value, scale=scale, name=label):
                     self._note(self._devices.setdefault(name, {}), path_name)
                 # WHY measured only: a fault trigger is a reading from the board, not a number someone sent or asked for.
                 if field == "fault" and kind == "measured" and self._watch_fault(name, value):
-                    self._emit(schema.events_path(self.domain),
+                    self._emit(schema.events_path(domain),
                                rr.TextLog(f"fault {name} code {float(value):g}", level=rr.TextLogLevel.ERROR))
                 # WHY a limiter is a WARN and never a trigger: the board is still running, riding a cap (moteus.py).
                 if field == "limit" and kind == "measured" and self._watch_limit(name, value):
                     label = moteus.limit_name(value)
-                    self._emit(schema.events_path(self.domain),
+                    self._emit(schema.events_path(domain),
                                rr.TextLog(f"limit {name} code {float(value):g}" + (f" {label}" if label else ""),
                                           level=rr.TextLogLevel.WARN))
             self._finish()
@@ -178,25 +180,28 @@ class Recorder:
                                f"paired the first {count}", level="WARN")
             self._finish()
 
-    def metric(self, name: str, value: float | None) -> None:
+    def metric(self, name: str, value: float | None, domain: str | None = None) -> None:
         """A named scalar for the run or a move (a cost J, an RMS error): `/metrics/<name>/<domain>`."""
         with self._lock:
-            self._scalar(schema.metric_path(name, self.domain), value)
+            self._scalar(schema.metric_path(name, domain or self.domain), value)
             self._finish()
 
-    def stage(self, name: str) -> None:
+    # WHY `domain` on the lanes too: one recording can hold two worlds of the same episode side by side (a pick-worlds case's
+    # kinematic and MuJoCo runs), each on its own stage, flag and event lane, as `joints(domain=...)` already allows for joints.
+    def stage(self, name: str, domain: str | None = None) -> None:
         with self._lock:
-            self._emit(schema.stage_path(self.domain), rr.StateChange(state=name))
+            self._emit(schema.stage_path(domain or self.domain), rr.StateChange(state=name))
             self._finish()
 
-    def flag(self, name: str, value: bool) -> None:
+    def flag(self, name: str, value: bool, domain: str | None = None) -> None:
         with self._lock:
-            self._emit(schema.flag_path(name, self.domain), rr.StateChange(state=name if value else f"no {name}"))
+            self._emit(schema.flag_path(name, domain or self.domain), rr.StateChange(state=name if value else f"no {name}"))
             self._finish()
 
-    def event(self, text: str, level: str = "INFO") -> None:
+    def event(self, text: str, level: str = "INFO", domain: str | None = None) -> None:
         with self._lock:
-            self._emit(schema.events_path(self.domain), rr.TextLog(text, level=_LEVELS.get(level.upper(), rr.TextLogLevel.INFO)))
+            self._emit(schema.events_path(domain or self.domain),
+                       rr.TextLog(text, level=_LEVELS.get(level.upper(), rr.TextLogLevel.INFO)))
             self._finish()
 
     def fault(self, device: str, code: float, message: str = "") -> None:

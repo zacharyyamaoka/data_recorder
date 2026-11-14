@@ -96,6 +96,43 @@ def default_blueprint(joints: Collection[str] = (), devices: Mapping[str, Collec
 GHOST_RGBA = (125, 140, 175, round(0.22 * 255))
 
 
+def worlds_blueprint(label: str = "") -> Callable[..., Any]:
+    """The pick-worlds layout (`adapters.pick_worlds`) as a `Recorder(blueprint=...)` callable: one recording, two worlds.
+
+        middle  tabs: one plot per revolute joint (kin, mujoco, mujoco.target overlaid) [deg], one per prismatic joint [mm]
+                (`/devices/<joint>/linear_position_mm`), and the tracking error
+        bottom  stage + flags (`/flags/collision/<world>`) as state lanes, and the event log
+
+    `label` goes in the joint tabs' names (a run that models the mirror-image arm says so on every plot tab)."""
+    suffix = f" · {label}" if label else ""
+
+    def layout(joints: Collection[str], devices: Mapping[str, Collection[str]], cameras: Collection[str], videos: Collection[str],
+               names: Mapping[str, str] | None = None) -> Any:
+        tabs: list[Any] = []
+        if joints:
+            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['positions']}/{path_part(joint)}", name=_joint_title(joint),
+                                                      overrides=_legend(names, f"/{JOINT_FIELDS['positions']}/{path_part(joint)}"))
+                                   for joint in sorted(joints)), name=f"joints [deg]{suffix}"))
+        linear = sorted(device for device, fields in devices.items() if "linear_position_mm" in fields)
+        if linear:
+            tabs.append(rrb.Grid(*(rrb.TimeSeriesView(origin=f"{device_root(joint)}/linear_position_mm", name=f"{joint} [mm]",
+                                                      overrides=_legend(names, f"{device_root(joint)}/linear_position_mm"))
+                                   for joint in linear), name=f"linear joints [mm]{suffix}"))
+        if joints:
+            tabs.append(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['tracking_errors']}", name="tracking error [deg]",
+                                           overrides=_legend(names, f"/{JOINT_FIELDS['tracking_errors']}")))
+        lanes = rrb.Horizontal(
+            rrb.StateTimelineView(origin="/", contents=["+ /stage/**", "+ /flags/**"], name="stage + collision"),
+            rrb.TextLogView(origin="/events", name="events"),
+            column_shares=[3, 2],
+        )
+        if not tabs:
+            return rrb.Blueprint(lanes, collapse_panels=False)
+        return rrb.Blueprint(rrb.Vertical(rrb.Tabs(*tabs), lanes, row_shares=[4, 2]), collapse_panels=False)
+
+    return layout
+
+
 OVERLAY_TITLE = "{camera} · twin overlay (anchored on L2 strip)"
 OVERLAY_TITLE_LABELLED = "{camera} · twin overlay · {label}"  # below the trusted bar: the measured error, in the title
 

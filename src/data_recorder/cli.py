@@ -39,6 +39,11 @@ def main(argv: list[str] | None = None) -> int:
     pick = sources.add_parser("pick-loop", help="a full-arm twin pick-loop run directory")
     pick.add_argument("path", help="the run directory (commands.npz, timeline.npz, wrist.npz, attempts.jsonl)")
     pick.add_argument("-o", "--out", help="output .rrd (default: <dir>/<dir name>.rrd)")
+    worlds = sources.add_parser("pick-worlds", help="a bam_pick_worlds run: each case's kinematic + MuJoCo episodes, one .rrd per seed")
+    worlds.add_argument("path", help="the run directory (seed<N>/{kinematic,mujoco,trajectories}/case_NNNN.json)")
+    worlds.add_argument("-o", "--out", help="output directory (default: the run directory); files <run>_seed<N>.rrd")
+    worlds.add_argument("--seed", type=int, action="append", default=None, help="only this seed (repeatable)")
+    worlds.add_argument("--case", type=int, action="append", default=None, help="only this case number (repeatable)")
     overlay = commands.add_parser("overlay", help="the twin's wrist blended over a camera's video of a rack run, as an MP4")
     overlay.add_argument("evidence", help="a rack-run evidence JSON (wrist_ab)")
     overlay.add_argument("--videos", required=True, help="the run's folder of <camera>.mp4 + <camera>.csv")
@@ -146,6 +151,12 @@ def _import(args: argparse.Namespace) -> int:
         from data_recorder.adapters import rack_run
 
         out = rack_run.convert(args.path, args.out, **({"homed": args.homed} if args.homed else {}))
+    elif args.source == "pick-worlds":
+        from data_recorder.adapters import pick_worlds
+
+        for out in pick_worlds.convert(args.path, args.out, seeds=args.seed, cases=args.case, progress=print):
+            print(f"wrote {out}")
+        return 0
     else:
         from data_recorder.adapters import pick_loop
 

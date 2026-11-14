@@ -33,7 +33,10 @@ DEVICE_DISPLAY = {"position": ("position_deg", RAD_TO_DEG, "deg"), "velocity": (
                   "voltage": ("voltage", 1.0, "V"), "temp_c": ("temp_c", 1.0, "°C"), "power_w": ("power_w", 1.0, "W"),
                   # a camera's twin overlay (data_recorder.overlay): its anchor's fit and the independent marker check
                   "anchor_reproj_px": ("anchor_reproj_px", 1.0, "px"), "anchor_shift": ("anchor_shift_mm", 1000.0, "mm"),
-                  "oracle_reproj_px": ("oracle_reproj_px", 1.0, "px")}
+                  "oracle_reproj_px": ("oracle_reproj_px", 1.0, "px"),
+                  # a sim's prismatic joint (a rail, a cartesian axis, a gripper width): metres, never an angle, so never under
+                  # /positions_deg (adapters.pick_worlds)
+                  "linear_position": ("linear_position_mm", 1000.0, "mm")}
 
 
 def device_field(field: str) -> tuple[str, float, str]:
