@@ -99,6 +99,17 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
 /home/bam/data_recorder/.venv/bin/python -m data_recorder.replay /archive/datasets/bam_rig/rack_2026-11-13/wrist_ab/wrist_ab_194839/wrist_ab.json --videos /archive/datasets/bam_rig/rack_2026-11-13/wrist_ab/wrist_ab_194839/videos --hide-camera overhead_d435 --overlay side_d435
 ```
 
+- **`python -m data_recorder.pointcloud`** (the `[overlay]` extra) checks a camera pose against the arm in 3D: each saved RGBD frame
+  (bam-hand-eye-capture/1: colour + depth aligned to it) back-projected into base_link through `bam-camera-pose/1`, against the
+  URDF's forearm / wrist / claw meshes at that frame's joints (`--joints`, written by `scripts/hand_eye_capture_joints.py` under
+  bam_rack_twin's environment with the hand-eye fit's own board -> URDF map). Per frame: point-to-mesh, line of sight and the
+  translation that puts each part on the cloud (`--report`), and an `.rrd` with the cloud at `/devices/overhead_d435/points/real`
+  over the arm (its eye icon toggles it). `tests/test_pointcloud.py` holds the synthetic oracle and the bars.
+
+```bash
+/home/bam/data_recorder/.venv/bin/python -m data_recorder.pointcloud /archive/datasets/bam_rig/calibration/hand_eye/run_021955/captures/h02.json --joints /home/bam/data_recorder/tests/data/hand_eye_1114_joints.json -o /tmp/hand_eye_cloud.rrd
+```
+
 ## Dump now
 
 ```bash
