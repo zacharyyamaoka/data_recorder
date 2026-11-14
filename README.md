@@ -110,6 +110,17 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
 /home/bam/data_recorder/.venv/bin/python -m data_recorder.pointcloud /archive/datasets/bam_rig/calibration/hand_eye/run_021955/captures/h02.json --joints /home/bam/data_recorder/tests/data/hand_eye_1114_joints.json -o /tmp/hand_eye_cloud.rrd
 ```
 
+- **`data-recorder handeye-view <run dir> [...]`** is the hand-eye check to look at: per saved capture (one step of the `capture`
+  timeline), the overhead D435's frame with the FK robot as a translucent ghost and every arm marker found (green) vs predicted
+  (magenta); beside it the same robot in 3D with the RGBD cloud in base_link; and the numbers as text (marker px / mm, each flagged in
+  the fit or independent, ghost outline -> image edge px, cloud -> surface mm). Each layer's eye icon toggles it. `--pose` picks the
+  pose file; its joints file must carry that pose's joint offsets (refused otherwise), so a new pose is a second `.rrd` to open beside
+  the first. `data_recorder/handeye_view.py` says what each number measures.
+
+```bash
+/home/bam/data_recorder/.venv/bin/data-recorder handeye-view /archive/datasets/bam_rig/calibration/hand_eye/run_021220 /archive/datasets/bam_rig/calibration/hand_eye/run_021955 /archive/datasets/bam_rig/calibration/hand_eye/run_034036 --joints /home/bam/data_recorder/tests/data/hand_eye_1114_joints.json -o /tmp/handeye_view.rrd
+```
+
 ## Dump now
 
 ```bash

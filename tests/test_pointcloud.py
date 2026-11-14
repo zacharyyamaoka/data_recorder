@@ -163,11 +163,11 @@ def test_real_cloud_lands_on_the_twin_after_the_fit(capsys):
     if urdf_path is None:
         pytest.skip("the bam_fb_v2 bundle is not on this machine")
     T, _, _ = pc.load_camera_pose()
-    joints, urdf = pc.load_joints(JOINTS), load_urdf(urdf_path)
+    joints, urdf = pc.load_joints(JOINTS, pc.load_camera_pose()[2]), load_urdf(urdf_path)
     failures = []
     for path in POST_FIT:
         rgbd = pc.load_capture(path)
-        _, _, report = pc.evaluate(rgbd, T, urdf, joints[rgbd.name])
+        _, _, report = pc.evaluate(rgbd, T, urdf, joints[str(path.resolve())])
         with capsys.disabled():
             print("\n" + pc.describe(report))
         arm, claw = report["groups"]["arm"], report["groups"]["claw"]

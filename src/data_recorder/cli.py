@@ -1,4 +1,4 @@
-"""`data-recorder run | dump | status | view | import | overlay`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
+"""`data-recorder run | dump | status | view | import | overlay | handeye-view`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
 
 from __future__ import annotations
 
@@ -49,8 +49,33 @@ def main(argv: list[str] | None = None) -> int:
     overlay.add_argument("--link", action="append", default=None, help="a URDF link that blends (repeatable; default: below L2)")
     overlay.add_argument("--homed", default=None, help="bam-homed/1 file (default: the latest homed record under /archive)")
     overlay.add_argument("--urdf", default=None, help="the URDF (default: bam_fb_v2 from the description registry)")
+    handeye = commands.add_parser("handeye-view", help="hand-eye check: the FK ghost over the camera's saved frames + the robot and the "
+                                                       "RGBD cloud in 3D, one .rrd (data_recorder/handeye_view.py)")
+    handeye.add_argument("runs", nargs="+", help="hand-eye run folders (their captures/*.json), in the order to show them")
+    handeye.add_argument("--joints", required=True, help="bam-capture-joints/1 for these captures and this pose "
+                                                         "(scripts/hand_eye_capture_joints.py)")
+    handeye.add_argument("--pose", default=None, help="bam-camera-pose/1 (default: the overhead D435's latest.json)")
+    handeye.add_argument("-o", "--out", required=True, help="output .rrd")
+    handeye.add_argument("--report", default=None, help="the per-capture numbers as JSON")
+    handeye.add_argument("--stride", type=int, default=3, help="cloud pixel stride in the recording (the numbers use every pixel)")
+    handeye.add_argument("--fit-markers", default="20", help="comma-separated marker ids the pose's fit used (default: 20)")
+    handeye.add_argument("--no-cloud-metrics", action="store_true", help="log the clouds but skip their (slow) error numbers")
     args = parser.parse_args(argv)
-    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay}[args.command](args)
+    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
+            "handeye-view": _handeye_view}[args.command](args)
+
+
+def _handeye_view(args: argparse.Namespace) -> int:
+    from data_recorder import handeye_view, pointcloud
+
+    out, entries = handeye_view.build(args.runs, args.joints, args.out, pose_path=args.pose or pointcloud.POSE, stride=args.stride,
+                                      fit_markers=[int(v) for v in args.fit_markers.split(",") if v.strip()],
+                                      cloud_metrics=not args.no_cloud_metrics)
+    if args.report:
+        pointcloud._write_json(Path(args.report), {"schema": "bam-handeye-view/1", "pose": str(args.pose or pointcloud.POSE),
+                                                    "joints": args.joints, "captures": entries})
+    print(f"\nwrote {out}\nopen: {Path(sys.argv[0]).resolve().parent / 'data-recorder'} view {Path(out).resolve()}")
+    return 0
 
 
 def _link(args: argparse.Namespace) -> int:

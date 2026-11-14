@@ -85,8 +85,9 @@ def _utc(stamp: str) -> float:
     return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
-def load_capture(path: str | Path) -> Rgbd:
-    """A bam-hand-eye-capture/1 JSON. The colour is the LAST image: the capture states its depth is "the last colour frame's"."""
+def load_capture(path: str | Path, require_depth: bool = True) -> Rgbd:
+    """A bam-hand-eye-capture/1 JSON. The colour is the LAST image: the capture states its depth is "the last colour frame's".
+    Without `require_depth`, a colour-only capture loads with `depth_m` all NaN (no returns)."""
     import cv2
 
     path = Path(path)
@@ -94,6 +95,13 @@ def load_capture(path: str | Path) -> Rgbd:
     if document.get("schema") != "bam-hand-eye-capture/1":
         raise ValueError(f"{path}: not a bam-hand-eye-capture/1 file")
     depth = document.get("depth")
+    if not depth and not require_depth:
+        intr = _intrinsics(document["intrinsics"], f"{path.name} intrinsics")
+        colour = cv2.imread(str(path.parent / document["images"][-1]), cv2.IMREAD_COLOR)
+        if colour is None or colour.shape[:2] != (intr.height, intr.width):
+            raise ValueError(f"{document['images'][-1]}: missing or not {intr.width}x{intr.height}")
+        return Rgbd(document["name"], np.ascontiguousarray(colour[..., ::-1]), np.full((intr.height, intr.width), np.nan, np.float32),
+                    intr, _utc(document["stamp_utc"]), path)
     if not depth:
         raise ValueError(f"{path}: this capture saved no depth (colour only)")
     if depth.get("aligned_to") != "color":
@@ -126,12 +134,20 @@ def load_camera_pose(path: str | Path = POSE) -> tuple[np.ndarray, Intrinsics, d
     return T, _intrinsics(document["intrinsics"], f"{path.name} intrinsics"), document
 
 
-def load_joints(path: str | Path) -> dict[str, dict[str, float]]:
-    """bam-capture-joints/1 -> capture name -> URDF joint angles (rad)."""
+def load_joints(path: str | Path, pose: Mapping | None = None) -> dict[str, dict[str, float]]:
+    """bam-capture-joints/1 -> capture JSON path (str, resolved) -> URDF joint angles (rad). Keyed by path: stop names repeat across runs.
+
+    With `pose` (a bam-camera-pose/1 document), a joints file whose offsets belong to another pose is refused: the joints carry that
+    pose's joint_offsets.json, so a v2 pose needs its own joints file (scripts/hand_eye_capture_joints.py --offsets)."""
     document = json.loads(Path(path).read_text())
     if document.get("schema") != "bam-capture-joints/1":
         raise ValueError(f"{path}: not a bam-capture-joints/1 file")
-    return {entry["name"]: {joint: float(value) for joint, value in entry["q_rad"].items()} for entry in document["captures"].values()}
+    stamp = document.get("camera_pose_stamp_utc") or document.get("offsets", {}).get("camera_pose_stamp_utc")
+    if pose is not None and stamp != pose.get("stamp_utc"):
+        raise ValueError(f"{path}: its joint offsets are for the pose of {stamp}, not {pose.get('stamp_utc')}: regenerate the joints "
+                         "with that pose's joint_offsets.json")
+    return {str(Path(key).resolve()): {joint: float(value) for joint, value in entry["q_rad"].items()}
+            for key, entry in document["captures"].items()}
 
 
 # ── the cloud ───────────────────────────────────────────────────────────────────────────────────────────
@@ -340,7 +356,8 @@ def fit_offset(points: np.ndarray, mesh: Mesh, links: Sequence[str], *, radius_m
 
 
 def compare(cloud: Cloud, mesh: Mesh, rgbd: Rgbd, T_base_camera: np.ndarray, *, radius_m: float = RADIUS_M, far_m: float = FAR_M,
-            stride: int = ZBUFFER_STRIDE, groups: Mapping[str, Sequence[str]] | None = None) -> dict:
+            stride: int = ZBUFFER_STRIDE, groups: Mapping[str, Sequence[str]] | None = None,
+            fit_groups: Sequence[str] | None = None) -> dict:
     """The three error measures (module docstring) for one frame, per link group (default `LINK_GROUPS` and "arm", all of them)."""
     groups = dict(groups) if groups is not None else {**LINK_GROUPS, "arm": ARM_LINKS}
     T_camera_base = inverse(T_base_camera)
@@ -399,7 +416,8 @@ def compare(cloud: Cloud, mesh: Mesh, rgbd: Rgbd, T_base_camera: np.ndarray, *, 
             entry["centroid"] = {"cloud_m": real.tolist(), "twin_m": twin.tolist(), "offset_mm": ((real - twin) * 1000).tolist(),
                                  "distance_mm": float(np.linalg.norm(real - twin) * 1000), "cloud_cells": int(real_cells.sum()),
                                  "twin_cells": int(twin_seen.sum())}
-        entry["fit"] = fit_offset(cloud.points[near_index], mesh, links, radius_m=radius_m)
+        if fit_groups is None or group in fit_groups:  # the fit is most of the time: a caller in a hurry names the groups it needs
+            entry["fit"] = fit_offset(cloud.points[near_index], mesh, links, radius_m=radius_m)
         entries[group] = entry
     return {"frame": rgbd.name, "cloud_points": int(len(cloud.points)), "near_points": int(len(near_index)),
             "radius_mm": radius_m * 1000, "far_mm": far_m * 1000, "zbuffer_stride": stride, "groups": entries}
@@ -435,7 +453,16 @@ def blueprint(eye: Mapping | None = None) -> object:
     # WHY the blueprint panel open: the cloud's eye icon there is the toggle this recording is for (on -> off -> on over the arm)
     return rrb.Blueprint(rrb.Horizontal(view, rrb.TextDocumentView(origin=f"{schema.device_root(CAMERA)}/points/report", name="error"),
                                         column_shares=[3, 1]),
-                         rrb.BlueprintPanel(state="expanded"), rrb.SelectionPanel(state="collapsed"), rrb.TimePanel(state="expanded"))
+                         rrb.BlueprintPanel(state="expanded"), rrb.SelectionPanel(state="collapsed"), rrb.TimePanel(state="collapsed"))
+
+
+EYE_OFFSET_M = (0.12, 0.30, 0.38)  # from the claw: above and beside it, near the overhead camera's side, so the cloud (top-down) is not hidden under the mesh
+
+
+def default_eye(report: Mapping) -> dict:
+    """The 3D view's starting eye: looking at the first frame's claw (its FK origin) from `EYE_OFFSET_M`, z up."""
+    target = np.asarray(report["groups"]["claw"]["fk_origin_m"], dtype=float)
+    return {"kind": "Orbital", "position": (target + EYE_OFFSET_M).tolist(), "look_target": target.tolist(), "eye_up": [0.0, 0.0, 1.0]}
 
 
 def write_recording(out: str | Path, frames: Sequence[tuple[Rgbd, Cloud, Mapping[str, float], dict]], urdf_path: str | Path, *,
@@ -455,6 +482,8 @@ def write_recording(out: str | Path, frames: Sequence[tuple[Rgbd, Cloud, Mapping
     stream.send_chunks(chunks)
     stream.log("robot", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)  # the v2 export is hung: z up (SEAM.md)
     stream.log(POINTS_ENTITY, rr.CoordinateFrame(BASE_FRAME), static=True)
+    if eye is None and frames:
+        eye = default_eye(frames[0][3])
     stream.send_blueprint(blueprint(eye))
     for index, (rgbd, cloud, q, report) in enumerate(frames):
         stream.set_time("capture", sequence=index)
@@ -519,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     T_base_camera, _, pose = load_camera_pose(args.pose)
-    joints = load_joints(args.joints)
+    joints = load_joints(args.joints, pose)
     urdf_path = args.urdf or find_urdf()
     if urdf_path is None:
         parser.error("no bam_fb_v2 URDF found: pass --urdf")
@@ -527,13 +556,14 @@ def main(argv: list[str] | None = None) -> int:
     frames, reports = [], []
     for path in args.captures:
         rgbd = load_capture(path)
-        if rgbd.name not in joints:
-            parser.error(f"{args.joints} has no joints for {rgbd.name}")
-        _, _, report = evaluate(rgbd, T_base_camera, urdf, joints[rgbd.name])
+        q = joints.get(str(path.resolve()))
+        if q is None:
+            parser.error(f"{args.joints} has no joints for {path}")
+        _, _, report = evaluate(rgbd, T_base_camera, urdf, q)
         reports.append(report)
         print(describe(report), end="\n\n", flush=True)
         if args.out:
-            frames.append((rgbd, cloud_in_base(rgbd, T_base_camera, args.stride), joints[rgbd.name], report))
+            frames.append((rgbd, cloud_in_base(rgbd, T_base_camera, args.stride), q, report))
     if args.report:
         _write_json(args.report, {"schema": "bam-pointcloud-check/1", "pose": str(args.pose), "pose_stamp_utc": pose.get("stamp_utc"),
                                   "joints": str(args.joints), "urdf": str(urdf_path), "frames": reports})

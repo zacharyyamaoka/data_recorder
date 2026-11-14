@@ -36,8 +36,15 @@ def main(argv: list[str] | None = None) -> int:
     report = json.loads(args.fit_report.read_text())
     frames = Frames.load(fivebar_homed=Path(report["frames"]["fivebar_homed"]), full_arm_homed=Path(report["frames"]["full_arm_homed"]))
     offsets = json.loads(args.offsets.read_text())
+    # WHY refused: a J1/J2/C1 offset is a motor-side zero; added after the closure it would leave the five-bar's passives where the old
+    # zeros put them. Until the pose file says how its five-bar offsets apply, they go through bam_rack_twin, not a sum here.
+    unsupported = set(offsets["joint_offsets_rad"]) - {"revolute_11", "revolute_14", "revolute_17", "revolute_5"}
+    if unsupported:
+        raise SystemExit(f"{args.offsets}: offsets on {sorted(unsupported)} (five-bar joints) are not applied by a sum; teach this script "
+                         "how the pose's writer applies them (through the closure) before using it")
     arm = Arm()
     out = {"schema": "bam-capture-joints/1", "convention": "q_used = Frames.to_urdf(board_rad) + joint_offsets_rad",
+           "camera_pose_stamp_utc": offsets.get("camera_pose_stamp_utc"),
            "frames": frames.source, "offsets": {"path": str(args.offsets), **offsets}, "captures": {}}
     for folder in args.captures:
         for path in sorted(Path(folder).glob("*.json")):
