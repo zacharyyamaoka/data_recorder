@@ -67,12 +67,21 @@ Tests: <b>{html.escape(tests)}</b></p>
 <h2>2 · The newest run's folder</h2>{block(tree)}
 <h2>3 · Its run.json (written at open with ended_utc null, rewritten at close)</h2>{block(json.dumps(json.loads((run_dir / 'run.json').read_text()), indent=2))}
 <h2>4 · Read back by the stock mcap reader</h2><p class="mute">{summary.statistics.message_count} messages · channels: {html.escape(channels)}</p>{block(chr(10).join(rows))}
-<h2>5 · Decided for you</h2><ul>
+<h2>5 · Live while it records (<code>record(live=…)</code>, 39b1d72)</h2>
+<p>The same <code>run.log()</code> also streams to a viewer, and the MCAP stays the record. No viewer code goes in the script.</p>
+<ul><li><b>auto</b> (default): into the always-on data-recorder viewer (127.0.0.1:9090), as its own recording named after the run; silently file-only if the service is down.</li>
+<li><b>rerun</b>: the service, or else its own loopback server that stops with the run. <b>spawn</b>: Rerun's window. <b>foxglove</b>: ws://127.0.0.1:8765. <code>ROBOT_RUNS_LIVE</code> sets it per shell.</li>
+<li><b>Never blocks the robot:</b> Rerun's <code>log</code> blocks once its 100 MiB queue fills, so each live sink runs on its own thread behind a bounded drop-oldest queue. A test logs 5,000 messages into a stuck viewer in under 2 s.</li>
+<li><b>Proof:</b> Rerun's own <code>rerun --save</code> gRPC receiver gets all 40 rows as <code>position_deg</code>, read back by <code>rerun rrd</code>; a raw <code>foxglove.sdk.v1</code> WebSocket client receives the JSON at the right ns timestamp. Both tests go red when their sink is broken.</li>
+<li><b>NOT VERIFIED IN-APP:</b> the run appearing in the service's 9090 web viewer. The pane was hidden, and headless Chrome would not connect the WASM viewer to the proxy.</li></ul>
+<h2>6 · Domain split (vault note)</h2>
+<p><b>P1: three boxes over one folder.</b> The recorder writes and reads, the Storage Monitor retires by kind/keep, and the Uploader copies data off the machine with its own ledger. All three read the <code>robot_msgs.data</code> intent types (Retention, Replication, RecordingPolicy) and bind to ReductStore/B2 later. Sources and sinks live inside the recorder. The uploader is not a sink, because upload has to survive offline. Five options are scored in the vault note <i>Run Data — Recorder, Storage Monitor, Uploader as Sources and Sinks — Prior Art + Domain Split (2026-11-30)</i>.</p>
+<h2>7 · Decided for you</h2><ul>
 <li><b>Root is <code>/archive/datasets/runs</code>, not <code>/archive/runs</code></b> — <code>/archive</code> is root-owned (needs sudo); same ZFS drive. Undo: <code>ROBOT_RUNS_ROOT=/archive/runs</code> after <code>sudo install -d -o bam -g bam /archive/runs</code>, or edit <code>DEFAULT_ROOT</code>.</li>
 <li><b>JSON-encoded MCAP</b> (jsonschema per type, robot_msgs <code>_type</code> kept) via Foxglove's stock <code>mcap</code> package — Foxglove opens it, no ROS typestore. CDR would be run/2.</li>
 <li><b>Shards split on ~2 GiB of message payload</b> (pre-compression), since the writer buffers chunks.</li></ul>
-<h2>6 · Next</h2><ul><li>Wire producers through it (real-play, rack runs, sims) — each one is a few lines.</li>
-<li>storage-monitor retention by kind (dev 14 d, fault 90 d, keep pins).</li><li>robot_dashboards reads <code>catalog()</code> for its Runs view.</li></ul>
+<h2>8 · Next</h2><ul><li>Wire producers through it (real-play, rack runs, sims) — each one is a few lines.</li><li>Uploader track (rclone to B2 behind <code>Replication</code>) when a second machine needs the data.</li>
+<li>Storage monitor retention by kind: running now as its own track.</li><li>Robot Dashboard (D1 shell, D4 home, D2 runs, D3 Ctrl+K, D5 Open in Rerun): being built in its own session.</li></ul>
 </body></html>"""
     out = HERE / "reports" / f"run-folder-{date.today()}.html"
     out.parent.mkdir(exist_ok=True)
