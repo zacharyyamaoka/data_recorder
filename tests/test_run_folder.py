@@ -164,3 +164,18 @@ while True:
     got = [m[2]["i"] for m in runs.read_messages(path)]
     assert len(got) > 200, len(got)          # ~2+ s of the ~3 s at ~190 Hz survived
     assert got == list(range(len(got)))       # in order, nothing invented
+
+
+def test_run_names_the_robot_description_it_used(root: Path):
+    """run/1.1, optional: which robot description (hardware tree) the run used, so a per-level viewer can open it."""
+    with runs.record("described", description={"ref": "robot_descriptions/bam_arm_v3", "version": "a1b2c3d"}) as run:
+        run.log("/x", {"v": 1}, t=0.0)
+    manifest = json.loads((run.path / "run.json").read_text())
+    assert manifest["description"] == {"ref": "robot_descriptions/bam_arm_v3", "version": "a1b2c3d"}
+    assert runs.Entry.load(run.path).description == {"ref": "robot_descriptions/bam_arm_v3", "version": "a1b2c3d"}
+    with runs.record("bare") as bare:
+        bare.log("/x", {"v": 1}, t=0.0)
+    assert "description" not in json.loads((bare.path / "run.json").read_text())
+    assert runs.Entry.load(bare.path).description is None
+    with pytest.raises(ValueError):
+        runs.record("bad", description={"version": "x"})  # a description without a ref names nothing

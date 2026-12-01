@@ -141,7 +141,9 @@ class Run:
 
     def __init__(self, name: str, *, kind: str, deployment: str | None, robot: str | None, backend: str,
                  tags: Mapping[str, str] | None, keep: bool, root: Path | None, live: Any = None,
-                 fidelity: Any = None) -> None:
+                 fidelity: Any = None, description: Mapping[str, str] | None = None) -> None:
+        if description is not None and not str(description.get("ref", "")).strip():
+            raise ValueError(f"description needs a 'ref' (a robot_descriptions id or package path), got {description!r}")
         self.started = time.time()
         stamp = datetime.fromtimestamp(self.started, timezone.utc)
         self.run_id = f"{stamp:%Y%m%dT%H%M%SZ}-{slug(name)}-{secrets.token_hex(2)}"
@@ -157,6 +159,9 @@ class Run:
             "fidelity": {"tier": "low", "rate_hz": float(fidelity.rate_hz)} if fidelity is not None
             else {"tier": "full", "rate_hz": None},
         }
+        if description is not None:  # run/1.1, optional: the hardware tree this run used (robot_model_viz levels)
+            self.manifest["description"] = {"ref": str(description["ref"]),
+                                            **({"version": str(description["version"])} if description.get("version") else {})}
         self._period = 1.0 / fidelity.rate_hz if fidelity is not None and fidelity.rate_hz > 0 else None
         self._drop_all = fidelity is not None and fidelity.rate_hz == 0
         self._last_kept: dict[str, float] = {}
@@ -344,7 +349,8 @@ class Run:
 
 def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot: str | None = None,
            backend: str = "real", tags: Mapping[str, str] | None = None, keep: bool = False,
-           root: str | os.PathLike[str] | None = None, live: Any = None, fidelity: Any = None) -> Run:
+           root: str | os.PathLike[str] | None = None, live: Any = None, fidelity: Any = None,
+           description: Mapping[str, str] | None = None) -> Run:
     """Open a new run folder. `kind` decides retention and upload (dev, fault, evidence, calibration, sim).
 
     `live` streams the same log calls to a viewer while the run records (data_recorder.live): None = `$ROBOT_RUNS_LIVE`
@@ -352,9 +358,11 @@ def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot
     "foxglove", a list of them, or False for file only.
 
     `fidelity` (a robot_msgs.data.Fidelity) makes this a low-tier run: each topic thinned to `rate_hz`, events kept.
+    `description` = {"ref": <robot_descriptions id or package path>, "version": <sha or semver>} names the hardware tree
+    the run used, so a per-level robot viewer can open it.
     """
     return Run(name, kind=kind, deployment=deployment, robot=robot, backend=backend, tags=tags, keep=keep,
-               root=Path(root) if root else None, live=live, fidelity=fidelity)
+               root=Path(root) if root else None, live=live, fidelity=fidelity, description=description)
 
 
 def _write_json(target: Path, payload: Mapping[str, Any]) -> None:
@@ -386,6 +394,11 @@ class Entry:
     @property
     def run_id(self) -> str:
         return self.manifest["run_id"]
+
+    @property
+    def description(self) -> Mapping[str, str] | None:
+        """The robot description the run used (run/1.1, optional), or None."""
+        return self.manifest.get("description")
 
     @property
     def kind(self) -> str:
