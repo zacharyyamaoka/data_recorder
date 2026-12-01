@@ -48,9 +48,9 @@ def test_relative_t_is_stored_as_absolute_epoch(root: Path):
     (grasp,) = runs.events(runs=[run.path])
     assert abs(grasp.start - (t0 + 75.0)) < 1e-6 and abs(grasp.end - (t0 + 76.0)) < 1e-6
     got = list(runs.load(window=(t0 + 10.0, t0 + 10.25), runs=[run.path]))
-    assert [round(m.t, 6) for m in got] == [10.0, 10.1, 10.2] and abs(got[0].t_ns / 1e9 - (t0 + 10.0)) < 1e-6
-    # a small-number window on ONE run is read on that run's clock (existing scripts keep working)
-    assert [round(m.t, 6) for m in runs.load(window=(10.0, 10.25), runs=[run.path])] == [10.0, 10.1, 10.2]
+    assert [round(m.t - t0, 6) for m in got] == [10.0, 10.1, 10.2] and abs(got[0].t_ns / 1e9 - (t0 + 10.0)) < 1e-6
+    # a small-number window on ONE run is read on that run's clock (existing scripts keep working); answers are epoch
+    assert [round(m.t - t0, 6) for m in runs.load(window=(10.0, 10.25), runs=[run.path])] == [10.0, 10.1, 10.2]
     (clip,) = runs.query("grasp", pad_s=1.0, runs=[run.path], topics=["/q"])
     assert abs(clip.start - (t0 + 74.0)) < 1e-6 and len(clip.messages) == 31
 
@@ -89,7 +89,7 @@ def test_a_run_written_with_relative_log_time_still_reads(root: Path):
     assert (chunk.t_start, chunk.t_end) == (t0, t0 + 49.0)
     assert runs.events(runs=[folder])[0].start == t0 + 20.0
     got = list(runs.load(window=(t0 + 10.0, t0 + 12.0), runs=[folder]))
-    assert [m.t for m in got] == [10.0, 11.0, 12.0] and got[0].t_ns == int((t0 + 10.0) * 1e9)
+    assert [m.t - t0 for m in got] == [10.0, 11.0, 12.0] and got[0].t_ns == int((t0 + 10.0) * 1e9)
     assert [t for _, t, _ in runs.read_messages(folder)][:2] == [0.0, 1.0]
 
 
@@ -113,3 +113,22 @@ def test_a_message_on_a_padded_edge_is_in_the_clip_for_a_relative_run_too(root: 
         for pad in (0.25, 0.5, 1.75, 2.0):
             clips = runs.query("tick", pad_s=pad, runs=[run.path], topics=["/q"])
             assert clips and all(len(c.messages) == int(round(2 * pad * 4)) + 1 for c in clips), (k, pad)
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_the_clock_boundary_epoch_everywhere_but_read_messages(root: Path, relative: bool):
+    """The rule (2026-11-30, after a 56-year offset in the dashboard): every reader speaks epoch seconds except
+    read_messages(), which keeps the producer's clock. An event and a message logged at the same moment agree."""
+    at = 10.0 if relative else 1_764_500_010.0
+    with runs.record("boundary") as run:
+        run.log("/q", {"i": 0}, t=at)
+        run.event("grasp", t=at, outcome="ok")
+    t0 = json.loads((run.path / "run.json").read_text())["t0_epoch"]
+    (event,) = runs.events(runs=[run.path])
+    (message,) = runs.load(runs=[run.path], topics=["/q"])
+    ((_, produced, _),) = [m for m in runs.read_messages(run.path) if m[0] == "/q"]
+    (clip,) = runs.query("grasp", runs=[run.path], topics=["/q"])
+    assert abs(message.t - event.start) < 1e-6 and abs(message.t_ns / 1e9 - event.start) < 1e-6
+    assert abs(clip.start - event.start) < 1e-6
+    assert abs((produced + t0 if relative else produced) - event.start) < 1e-6
+    assert abs(produced - at) < 1e-6  # read_messages(): exactly the producer's clock

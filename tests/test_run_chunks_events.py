@@ -204,7 +204,7 @@ for step in range(150 * 50):
     run.log('/joints/q', {{'i': step}}, t=t)
     if step == 100 * 50:
         run.event('grasp', t=t, outcome='fail')
-time.sleep(2.5)  # the writer thread catches up, flushes, and closes the chunk the high-water mark left behind
+time.sleep(4.0)  # the writer catches up (seconds under load), then chunk 0 idles OPEN_WALL_S (2 s) and closes
 print(run.path, flush=True)
 time.sleep(60)
 """

@@ -611,8 +611,9 @@ def catalog(search: Any = None) -> Iterator[Entry]:
 def read_messages(path: str | os.PathLike[str]) -> Iterator[tuple[str, float, Any]]:
     """`(topic, t_seconds, value)` for every message of a run, across shards, in log-time order per shard.
 
-    `t` is on the producer's own clock: run-relative if it logged run-relative t (run/1.2 stores absolute epoch ns
-    and this subtracts the run's t0 again), epoch if it logged epoch."""
+    THE ONE EXCEPTION to "readers speak epoch" (PEP 0001 §6): `t` here is the producer's own clock, run-relative if it
+    logged run-relative t (run.json clock "relative"; add run.json t0_epoch for epoch), epoch if it logged epoch. Every
+    other reader (load, query, events, chunks, gaps, Message.t) is epoch seconds."""
     path = Path(path)
     manifest = json.loads((path / "run.json").read_text())
     # in time order (a planned future event may have opened run.0001.mcap for a later minute); retired ones skipped
@@ -743,12 +744,13 @@ class GapError(LookupError):
 
 
 class Message(tuple):
-    """`(run_id, topic, t, value, tier)` plus `t_ns`, the exact MCAP log time (ns)."""
+    """`(run_id, topic, t, value, tier)` plus `t_ns`, the exact MCAP log time (ns). `t` is epoch seconds, like every
+    reader here except `read_messages()` (the clock boundary, PEP 0001 §6)."""
 
     __slots__ = ()
 
     def __new__(cls, run_id: str, topic: str, t_ns: int, value: Any, tier: str, t: float | None = None) -> Message:
-        """`t_ns` is absolute epoch (run/1.2); `t` is the producer's own clock (run-relative if it logged relative)."""
+        """`t_ns` is absolute epoch ns; `t` epoch seconds (pass `t` only to override, e.g. from a cache)."""
         return tuple.__new__(cls, (run_id, topic, t_ns / 1e9 if t is None else t, value, tier, t_ns))
 
     run_id = property(lambda self: self[0])
@@ -996,7 +998,7 @@ def _run_events(path: Path) -> list[RunEvent]:
 
 def events(name: str | None = None, where: Mapping[str, Any] | None = None, runs: Any = None) -> list[RunEvent]:
     """Every event named `name` (any if None) whose fields match `where` (equality, or a callable on the value), across
-    `runs` (None = the whole catalog), in time order. Reads only `events.jsonl` sidecars."""
+    `runs` (None = the whole catalog), in time order. Reads only `events.jsonl` sidecars. start / end are epoch s."""
     found = [event for path in _select(runs) for event in _run_events(path)
              if (name is None or event.name == name) and _matches(event.fields, where)]
     return sorted(found, key=lambda e: (e.start, e.run_id))
@@ -1042,6 +1044,9 @@ def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str
     over the runs it selects; its topics and fidelity) or a robot_msgs `Clip` (that clip's span of its run).
     across `runs` (None = the catalog), as one stream in `t` order: stitched across chunks and runs, crashed runs
     included, opening only the chunks the window touches.
+
+    Times are epoch seconds in and out (`window`, `Message.t`, `Message.t_ns` in ns): one clock across runs. A window
+    of small numbers (both ends below 1e9) for exactly one run is read on that run's clock as a convenience.
 
     `fidelity`: "full" or "low" reads that tier only; "best" reads full-tier runs and fills in from low-tier runs only
     where no full-tier run covers that topic at that time (a full run covers its first-to-last message span).
@@ -1103,12 +1108,10 @@ def _load(start: float, end: float, topics: Any, selected: list[Path], fidelity:
     def stream(chunk: Chunk) -> Iterator[Message]:
         reader = _open_chunk(chunk.path)
         reader.offset_ns = chunk.offset_ns
-        t0 = chunk.producer_t0_ns
         for topic, log_time, value in reader.messages(start, end, wanted):
             if chunk.tier == "low" and low_in_play and _covered(log_time, coverage.get(topic, [])):
                 continue  # a full-tier run has this stretch of this topic
-            yield Message(chunk.run_id, topic, log_time, value, chunk.tier,
-                          None if t0 is None else (log_time - t0) / 1e9)
+            yield Message(chunk.run_id, topic, log_time, value, chunk.tier)
 
     # WHY a lazy k-way merge: open a chunk only once the merged stream reaches its t_start, so a long window over many
     # runs never holds every file open, and overlapping runs (or out-of-order writes) still come out in t order.
