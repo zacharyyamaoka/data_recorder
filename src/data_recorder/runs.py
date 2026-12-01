@@ -505,7 +505,8 @@ class Chunk:
 @dataclasses.dataclass(frozen=True)
 class Gap:
     """Part of an asked-for window with no data here. `reason`: "unrecorded" (no run covers it), "missing" (a listed
-    chunk is not on disk: not in this cache), "retired" (storage-monitor deleted it), "offsite" (uploaded, not local)."""
+    chunk is not on disk: not in this cache), "retired" (storage-monitor deleted it), "offsite" (uploaded, not local), "at_edge" (a pool cache's chunk that
+    never left the robot: ask the robot for it)."""
 
     start: float
     end: float
@@ -896,7 +897,7 @@ def gaps(window: Any, runs: Any = None, fidelity: str = "best") -> list[Gap]:
                 present.append((chunk.t_start, stop))
             else:
                 state = states.get(chunk.path.name)
-                reason = {"deleted": "retired", "uploaded": "offsite"}.get(state or "", "missing")
+                reason = {"deleted": "retired", "uploaded": "offsite", "at_edge": "at_edge"}.get(state or "", "missing")
                 missing.append(Gap(chunk.t_start, stop, reason, chunk.run_id, chunk.path.name))
     covered = _merge_intervals(present)
     found: list[Gap] = []

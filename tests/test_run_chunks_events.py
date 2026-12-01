@@ -279,6 +279,9 @@ def test_a_retired_chunk_is_a_gap_not_an_error(root: Path):
     with open(run.path / "chunks.jsonl", "a") as states:
         states.write(json.dumps({"path": "run.0002.mcap", "state": "deleted"}) + "\n")
     assert [(g.reason, g.chunk) for g in runs.gaps(window, runs=[run.path])] == [("retired", "run.0002.mcap")]
+    with open(run.path / "chunks.jsonl", "a") as states:  # the downloader: it never left the robot, ask the robot
+        states.write(json.dumps({"path": "run.0002.mcap", "state": "at_edge"}) + "\n")
+    assert [g.reason for g in runs.gaps(window, runs=[run.path])] == ["at_edge"]
 
 
 # ---------------------------------------------------------------- 5. partial caches and gaps say so (the downloader's case)
