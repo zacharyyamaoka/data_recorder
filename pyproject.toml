@@ -17,11 +17,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "websocket-client>=1.8"]  # websocket-client: the raw Foxglove protocol oracle in test_live
 overlay = [
     "moderngl>=5.13.0",
     "opencv-python-headless>=5.0.0.93",
     "scipy>=1.17.1",
+]
+foxglove = [
+    "foxglove-sdk>=0.31.0",
 ]
 
 [project.scripts]

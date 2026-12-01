@@ -1,0 +1,163 @@
+"""Live sinks for record(): the same run.log() reaches a viewer while the MCAP records — checked with independent receivers
+(Rerun's own `rerun --save` gRPC server read back by `rerun rrd`, and a raw Foxglove WebSocket client), never our own code."""
+
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from data_recorder import live, runs
+from rrd_oracle import _rerun_cli, rrd_rows
+
+
+@pytest.fixture
+def root(tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("ROBOT_RUNS_ROOT", str(tmp_path / "runs"))
+    monkeypatch.setenv("ROBOT_RUNS_ROOTS_FILE", str(tmp_path / "no-roots"))
+    monkeypatch.delenv("ROBOT_RUNS_LIVE", raising=False)
+    monkeypatch.setattr(live, "DISCOVERY", tmp_path / "no-service.json")
+    return tmp_path / "runs"
+
+
+def _port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _wait_port(port: int, timeout: float = 15.0) -> None:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise TimeoutError(port)
+
+
+def test_modes_parse_and_env_overrides(monkeypatch):
+    monkeypatch.delenv("ROBOT_RUNS_LIVE", raising=False)
+    assert live.requested(None) == ["auto"] and live.requested(False) == []
+    assert live.requested(("rerun", "foxglove")) == ["rerun", "foxglove"]
+    monkeypatch.setenv("ROBOT_RUNS_LIVE", "off")
+    assert live.requested(None) == []
+    monkeypatch.setenv("ROBOT_RUNS_LIVE", "foxglove,rerun")
+    assert live.requested(None) == ["foxglove", "rerun"]
+    with pytest.raises(ValueError):
+        live.requested("tv")
+
+
+def test_auto_without_a_service_is_file_only_and_silent(root: Path, capsys):
+    with runs.record("quiet") as run:
+        run.log("/x", {"v": 1}, t=0.0)
+    assert run.live == [] and "live in" not in capsys.readouterr().err
+    assert list(runs.read_messages(run.path)) == [("/x", 0.0, {"v": 1})]
+
+
+def test_auto_streams_into_the_running_service_over_grpc(root: Path, tmp_path: Path, monkeypatch):
+    port = _port()
+    saved = tmp_path / "received.rrd"
+    receiver = subprocess.Popen([_rerun_cli(), "--save", str(saved), "--bind", "127.0.0.1", "--port", str(port)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        _wait_port(port)
+        doc = tmp_path / "service.json"
+        doc.write_text(json.dumps({"updated": time.time(), "viewer_url": "http://viewer",
+                                   "view_cmd": f"data-recorder view --url rerun+http://127.0.0.1:{port}/proxy"}))
+        monkeypatch.setattr(live, "DISCOVERY", doc)
+        with runs.record("streamed") as run:
+            assert [s.url for s in run.live] == ["http://viewer"]
+            for step in range(40):
+                run.log("/joints/revolute_5", {"position": 0.01 * step, "note": "ok" if step == 0 else None}, t=step * 0.01)
+        time.sleep(1.0)
+    finally:
+        receiver.terminate()
+        receiver.wait(10)
+    rows = rrd_rows(saved)
+    # position (rad) arrives as position_deg, the house display unit; the MCAP keeps SI
+    assert rows.get("/joints/revolute_5/position_deg", 0) == 40, rows
+    assert len(list(runs.read_messages(run.path))) == 40
+
+
+def test_rerun_mode_without_service_starts_and_stops_its_own_loopback_server(root: Path, capsys):
+    with runs.record("own server", live="rerun") as run:
+        sink = run.live[0]
+        assert sink.url.startswith("http://127.0.0.1:")
+        server = sink.inner._server
+        assert server.poll() is None
+        run.log("/x", {"v": 1.0}, t=0.0)
+    assert "live in http://127.0.0.1:" in capsys.readouterr().err
+    assert server.wait(10) is not None  # no viewer server outlives the run
+
+
+def test_foxglove_websocket_serves_each_topic(root: Path):
+    websocket = pytest.importorskip("websocket")  # websocket-client: an independent raw protocol client
+    with runs.record("fox", live="foxglove") as run:
+        port = run.live[0].inner.port
+        client = websocket.create_connection(f"ws://127.0.0.1:{port}", subprotocols=["foxglove.sdk.v1"], timeout=5)
+        run.log("/joints/revolute_5", {"position": 0.5}, t=1.0)
+        channels = {}
+        end = time.time() + 5
+        while "/joints/revolute_5" not in channels and time.time() < end:
+            frame = client.recv()
+            if isinstance(frame, str):
+                msg = json.loads(frame)
+                if msg.get("op") == "advertise":
+                    channels.update({c["topic"]: c for c in msg["channels"]})
+        channel = channels["/joints/revolute_5"]
+        assert channel["encoding"] == "json"
+        client.send(json.dumps({"op": "subscribe", "subscriptions": [{"id": 7, "channelId": channel["id"]}]}))
+        time.sleep(0.3)
+        run.log("/joints/revolute_5", {"position": 0.75}, t=2.0)
+        payload = None
+        while payload is None and time.time() < end + 5:
+            frame = client.recv()
+            if isinstance(frame, bytes) and frame[0] == 0x01:
+                assert int.from_bytes(frame[1:5], "little") == 7
+                assert int.from_bytes(frame[5:13], "little") == 2_000_000_000
+                payload = json.loads(frame[13:])
+        client.close()
+    assert payload == {"position": 0.75}
+
+
+def test_a_failing_live_sink_never_stops_the_record(root: Path, monkeypatch):
+    class Broken(live.LiveSink):
+        url = None
+
+        def log(self, *args):
+            raise RuntimeError("viewer gone")
+
+    monkeypatch.setattr(live, "_open", lambda mode, **kw: Broken())
+    with pytest.warns(UserWarning, match="dropped"):
+        with runs.record("survives", live="rerun") as run:
+            for step in range(20):
+                run.log("/x", {"v": step}, t=float(step))
+                time.sleep(0.005)
+    assert run.live == [] and len(list(runs.read_messages(run.path))) == 20
+
+
+def test_a_stuck_viewer_never_blocks_log(root: Path, monkeypatch):
+    gate = __import__("threading").Event()
+
+    class Stuck(live.LiveSink):
+        url = None
+
+        def log(self, *args):
+            gate.wait()
+
+    monkeypatch.setattr(live, "_open", lambda mode, **kw: Stuck())
+    monkeypatch.setattr(live, "QUEUE_MESSAGES", 50)
+    with runs.record("stuck", live="rerun") as run:
+        start = time.perf_counter()
+        for step in range(5000):
+            run.log("/x", {"v": step}, t=float(step))
+        assert time.perf_counter() - start < 2.0
+        assert run.live[0].dropped > 4000
+        gate.set()
+    assert len(list(runs.read_messages(run.path))) == 5000

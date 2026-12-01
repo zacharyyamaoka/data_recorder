@@ -116,7 +116,7 @@ class Run:
     """An open run. `log()` from one thread; close it with the `with` block (or `close()`)."""
 
     def __init__(self, name: str, *, kind: str, deployment: str | None, robot: str | None, backend: str,
-                 tags: Mapping[str, str] | None, keep: bool, root: Path | None) -> None:
+                 tags: Mapping[str, str] | None, keep: bool, root: Path | None, live: Any = None) -> None:
         self.started = time.time()
         stamp = datetime.fromtimestamp(self.started, timezone.utc)
         self.run_id = f"{stamp:%Y%m%dT%H%M%SZ}-{slug(name)}-{secrets.token_hex(2)}"
@@ -137,6 +137,9 @@ class Run:
         self._shard_bytes = 0
         self._closed = False
         self._flush_manifest()
+        from data_recorder import live as live_sinks
+
+        self.live = live_sinks.open_sinks(live_sinks.requested(live), run_id=self.run_id, name=name)
 
     # -- shards: run.mcap, renamed run.0001.mcap once a second shard is needed (contract wording)
     def _open_shard(self) -> None:
@@ -183,6 +186,14 @@ class Run:
         self._writer.add_message(channel_id=self._channels[key], log_time=stamp_ns, publish_time=stamp_ns,
                                  data=data, sequence=self._sequence)
         self._shard_bytes += len(data)
+        for sink in list(self.live):
+            try:
+                sink.log(topic, seconds, tree, value)
+            except Exception as error:  # WHY: a live view is best-effort; the MCAP is the record and keeps going
+                self.live.remove(sink)
+                import warnings
+
+                warnings.warn(f"live sink {type(sink).__name__} dropped: {type(error).__name__}: {error}", stacklevel=2)
         self._sequence += 1
 
     def attach(self, source: str | os.PathLike[str], name: str | None = None) -> Path:
@@ -206,6 +217,11 @@ class Run:
             return
         self._close_shard()
         self._closed = True
+        for sink in self.live:
+            try:
+                sink.close()
+            except Exception:
+                pass
         if error is not None:
             self.manifest["tags"]["error"] = f"{type(error).__name__}: {error}"
         files = [{"path": p.name, "bytes": p.stat().st_size, "format": "mcap"} for p in self._shards]
@@ -227,10 +243,15 @@ class Run:
 
 def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot: str | None = None,
            backend: str = "real", tags: Mapping[str, str] | None = None, keep: bool = False,
-           root: str | os.PathLike[str] | None = None) -> Run:
-    """Open a new run folder. `kind` decides retention and upload (dev, fault, evidence, calibration, sim)."""
+           root: str | os.PathLike[str] | None = None, live: Any = None) -> Run:
+    """Open a new run folder. `kind` decides retention and upload (dev, fault, evidence, calibration, sim).
+
+    `live` streams the same log calls to a viewer while the run records (data_recorder.live): None = `$ROBOT_RUNS_LIVE`
+    or "auto" (into the running data-recorder's Rerun viewer, silently nothing if it is down); "rerun", "spawn",
+    "foxglove", a list of them, or False for file only.
+    """
     return Run(name, kind=kind, deployment=deployment, robot=robot, backend=backend, tags=tags, keep=keep,
-               root=Path(root) if root else None)
+               root=Path(root) if root else None, live=live)
 
 
 def _write_json(target: Path, payload: Mapping[str, Any]) -> None:

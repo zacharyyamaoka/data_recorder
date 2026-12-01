@@ -1,0 +1,320 @@
+"""Live sinks for a run/1 `record()`: the same `run.log()` call that writes the MCAP also streams to a live viewer.
+
+    record("sine", live="auto")       # default: stream into the always-on data-recorder's Rerun viewer if it is running
+    record("sine", live="rerun")      # that viewer, or our own loopback Rerun server if the service is down (prints the URL)
+    record("sine", live="spawn")      # pop Rerun's native viewer window (asked for, so it may take focus)
+    record("sine", live="foxglove")   # a Foxglove WebSocket server on 127.0.0.1:8765 — open it in Foxglove
+    record("sine", live=("rerun", "foxglove"))   # several at once
+    record("sine", live=None)         # file only
+
+`ROBOT_RUNS_LIVE` (comma list, or "off") replaces the default for every script without touching code.
+
+WHY sources-and-sinks (Zach, 2026-11-30): "while the robot is running, even if a script, a rerun viewer would come up and
+show the logs live". Rerun's and Foxglove's SDKs both fan one log call out to several sinks (Rerun: `set_sinks(GrpcSink,
+FileSink)`; Foxglove: a context with a WebSocket server and an MCAP writer). Here the MCAP file is the record and always
+on; a live sink is a view of it and best-effort: if it fails it is dropped with one warning, and the run keeps recording.
+
+WHY "auto" streams into the service instead of opening a window: his standing rule is that nothing an agent or script
+starts takes focus. The data-recorder service already serves the live web viewer (127.0.0.1:9090) and a gRPC proxy on
+loopback; a run streamed there shows up as its own recording beside the live cell. "spawn" is the explicit opt-in to a window.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import socket
+import sys
+import threading
+import time
+import warnings
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+from data_recorder.schema import DEFAULT_GRPC_PORT, DEFAULT_WEB_PORT, LOOPBACK, TIMELINE_T, TIMELINE_WALL, device_field, viewer_url
+
+DISCOVERY = Path("~/.cache/data-recorder/rerun.json")
+SERVICE_FRESH_S = 30.0  # the service rewrites its discovery doc every few seconds while it runs
+FOXGLOVE_PORT = 8765
+MODES = ("auto", "rerun", "spawn", "foxglove")
+QUEUE_MESSAGES = 10_000  # per live sink; past this the oldest are dropped (the MCAP still has them)
+
+
+class LiveSink:
+    """One live destination. `log` must never raise into the run, and never block it for long."""
+
+    url: str | None = None
+
+    def log(self, topic: str, seconds: float, tree: Any, value: Any) -> None:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+# ---------------------------------------------------------------- choosing
+
+
+def requested(live: str | Iterable[str] | None | bool) -> list[str]:
+    """The live modes to open: the argument, else `$ROBOT_RUNS_LIVE`, else "auto"."""
+    if live is False:
+        return []
+    if live is None or live is True:
+        env = os.environ.get("ROBOT_RUNS_LIVE")
+        if env is None:
+            return ["auto"] if live is None else ["rerun"]
+        live = env
+    if isinstance(live, str):
+        live = [part.strip() for part in live.split(",")]
+    modes = [m for m in live if m and m not in ("off", "none", "0")]
+    unknown = [m for m in modes if m not in MODES]
+    if unknown:
+        raise ValueError(f"live must be among {MODES} (or None/off), got {unknown}")
+    return modes
+
+
+def service_proxy(discovery: Path | None = None) -> tuple[str, str] | None:
+    """(gRPC proxy, viewer URL) of the running data-recorder service, or None if it is not running."""
+    try:
+        doc = json.loads(Path(discovery or DISCOVERY).expanduser().read_text())
+    except (OSError, ValueError):
+        return None
+    if time.time() - float(doc.get("updated", 0)) > SERVICE_FRESH_S:
+        return None
+    view_cmd = str(doc.get("view_cmd", ""))
+    proxy = view_cmd.split("--url", 1)[1].strip().split()[0] if "--url" in view_cmd else \
+        f"rerun+http://{LOOPBACK}:{DEFAULT_GRPC_PORT}/proxy"
+    host = proxy.split("://", 1)[-1].split("/", 1)[0].split(":")[0]
+    port = int(proxy.rsplit(":", 1)[1].split("/")[0])
+    try:  # the doc is fresh but make sure the proxy really answers
+        with socket.create_connection((host, port), timeout=0.3):
+            pass
+    except OSError:
+        return None
+    return proxy, str(doc.get("viewer_url") or viewer_url(port, DEFAULT_WEB_PORT))
+
+
+def open_sinks(modes: list[str], *, run_id: str, name: str, announce: bool = True) -> list[LiveSink]:
+    sinks: list[LiveSink] = []
+    for mode in modes:
+        try:
+            sink = _open(mode, run_id=run_id, name=name)
+        except Exception as error:  # a live view is never worth failing the run
+            if mode != "auto":
+                warnings.warn(f"live {mode!r} not opened: {type(error).__name__}: {error}", stacklevel=3)
+            continue
+        if sink is None:
+            continue
+        sink = Background(sink)
+        sinks.append(sink)
+        if announce and sink.url:
+            print(f"[run] {name}: live in {sink.url}", file=sys.stderr)
+    return sinks
+
+
+def _open(mode: str, *, run_id: str, name: str) -> LiveSink | None:
+    if mode == "foxglove":
+        return FoxgloveLive(run_id=run_id, name=name)
+    if mode == "spawn":
+        return RerunLive(run_id=run_id, name=name, spawn=True)
+    service = service_proxy()
+    if service is not None:
+        return RerunLive(run_id=run_id, name=name, proxy=service[0], url=service[1])
+    if mode == "auto":
+        return None  # no service, nothing asked for explicitly: file only, silently
+    return RerunLive(run_id=run_id, name=name, own_server=True)
+
+
+class Background(LiveSink):
+    """Runs a live sink on its own thread behind a bounded queue that drops the OLDEST message when full.
+
+    WHY: Rerun's `log` blocks once its 100 MiB queue is full (a viewer that died mid-run), and a robot's control loop must
+    never wait on a viewer. `run.log()` only ever does a `put_nowait`. `dropped` counts what the view lost.
+    """
+
+    def __init__(self, inner: LiveSink, size: int | None = None) -> None:
+        self.inner = inner
+        self.url = inner.url
+        self.dropped = 0
+        self.failed: BaseException | None = None
+        self._queue: queue.Queue = queue.Queue(maxsize=size or QUEUE_MESSAGES)
+        self._thread = threading.Thread(target=self._drain, name=f"live-{type(inner).__name__}", daemon=True)
+        self._thread.start()
+
+    def log(self, topic: str, seconds: float, tree: Any, value: Any) -> None:
+        if self.failed is not None:
+            raise RuntimeError(f"{type(self.inner).__name__} failed: {self.failed}")
+        item = (topic, seconds, tree, value)
+        while True:
+            try:
+                self._queue.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                    self.dropped += 1
+                except queue.Empty:
+                    pass
+
+    def _drain(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            if self.failed is None:
+                try:
+                    self.inner.log(*item)
+                except BaseException as error:  # reported on the next log() and dropped there by the run
+                    self.failed = error
+
+    def close(self, timeout_s: float = 10.0) -> None:
+        try:
+            self._queue.put(None, timeout=timeout_s)
+        except queue.Full:  # the inner sink is stuck: give up on the view, never on the run
+            pass
+        self._thread.join(timeout_s)
+        if self.dropped:
+            warnings.warn(f"live {type(self.inner).__name__}: {self.dropped} messages dropped (the MCAP has them all)")
+        self.inner.close()
+
+
+# ---------------------------------------------------------------- Rerun
+
+
+def _leaves(tree: Any, prefix: str = "") -> Iterable[tuple[str, Any]]:
+    if isinstance(tree, Mapping):
+        for key, value in tree.items():
+            if key != "_type":
+                yield from _leaves(value, f"{prefix}/{key}" if prefix else str(key))
+    elif isinstance(tree, list) and tree and all(isinstance(v, (int, float, bool)) for v in tree):
+        for index, value in enumerate(tree):
+            yield f"{prefix}/{index}" if prefix else str(index), value
+    else:
+        yield prefix, tree
+
+
+class RerunLive(LiveSink):
+    """A Rerun recording named after the run (recording id = run id), streamed over gRPC.
+
+    Numbers become Scalars at `<topic>/<field>`, with the house display units (rad -> deg for position and velocity,
+    metres -> mm for linear_position: `schema.device_field`); strings become a TextLog; robot_msgs values go through
+    `robot_msgs.viz.rerun.log`, so a Pose draws as a frame exactly as everywhere else.
+    """
+
+    def __init__(self, *, run_id: str, name: str, proxy: str | None = None, url: str | None = None,
+                 spawn: bool = False, own_server: bool = False) -> None:
+        import rerun as rr
+
+        from data_recorder.schema import APPLICATION_ID
+
+        self._rr = rr
+        self._server = None
+        self.stream = rr.RecordingStream(APPLICATION_ID, recording_id=run_id)
+        self.stream.send_recording_name(name) if hasattr(self.stream, "send_recording_name") else None
+        if spawn:
+            from data_recorder.sinks import _rerun_cli
+
+            # WHY prepend the real binary's folder: Rerun 0.40's spawn() runs `rerun` from PATH and a Run button's shell has
+            # no venv on PATH (spawn has no executable_path parameter in 0.40)
+            binary = Path(_rerun_cli())
+            if binary.is_absolute():
+                os.environ["PATH"] = f"{binary.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+            self.stream.spawn(connect=True)
+            self.url = "Rerun viewer window"
+        else:
+            if own_server:
+                from data_recorder.sinks import _start_rerun_server
+
+                grpc_port, web_port = _free_port(), _free_port()
+                self._server = _start_rerun_server(grpc_port, web_port, "1GiB", 15.0)
+                proxy, url = f"rerun+http://{LOOPBACK}:{grpc_port}/proxy", viewer_url(grpc_port, web_port)
+            self.stream.connect_grpc(proxy)
+            self.url = url
+        try:
+            from robot_msgs.viz import rerun as robot_viz
+
+            self._robot_viz = robot_viz
+        except ImportError:  # pragma: no cover - robot_msgs[rerun] is a dependency
+            self._robot_viz = None
+
+    def log(self, topic: str, seconds: float, tree: Any, value: Any) -> None:
+        rr = self._rr
+        stream = self.stream
+        stream.set_time(TIMELINE_T, duration=seconds)
+        stream.set_time(TIMELINE_WALL, timestamp=time.time())
+        root = "/" + topic.strip("/")
+        if self._robot_viz is not None and type(value) in self._robot_viz.log.registry and type(value) is not object:
+            self._robot_viz.log(value, root.strip("/").replace("/", "_"), recording=stream)
+            return
+        for path, leaf in _leaves(tree):
+            field = path.rsplit("/", 1)[-1] if path else ""
+            name, scale, _unit = device_field(field)
+            target = root + ("/" + path.rsplit("/", 1)[0] + "/" + name if "/" in path else ("/" + name if name else ""))
+            if isinstance(leaf, bool):
+                stream.log(target, rr.Scalars(float(leaf)))
+            elif isinstance(leaf, (int, float)):
+                stream.log(target, rr.Scalars(float(leaf) * scale))
+            elif isinstance(leaf, str):
+                stream.log(target or root, rr.TextLog(leaf))
+
+    def close(self) -> None:
+        try:
+            self.stream.flush(blocking=True) if _accepts_blocking(self.stream.flush) else self.stream.flush()
+            self.stream.disconnect()
+        finally:
+            if self._server is not None:
+                from data_recorder.sinks import _stop
+
+                # WHY stop our own server at close: a script's viewer server must not outlive it (leaked servers took
+                # the desktop down, 2026-10-05). The always-on service's viewer keeps everything that went there.
+                _stop(self._server)
+
+
+def _accepts_blocking(method: Any) -> bool:
+    import inspect
+
+    try:
+        return "blocking" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind((LOOPBACK, 0))
+        return probe.getsockname()[1]
+
+
+# ---------------------------------------------------------------- Foxglove
+
+
+class FoxgloveLive(LiveSink):
+    """A Foxglove WebSocket server on loopback (port 8765, the next free one if taken), one JSON channel per topic.
+
+    Its own `foxglove.Context` so two runs in one process never share channels. Needs the `foxglove` extra.
+    """
+
+    def __init__(self, *, run_id: str, name: str, port: int = FOXGLOVE_PORT) -> None:
+        import foxglove
+
+        self._foxglove = foxglove
+        self._context = foxglove.Context()
+        self._channels: dict[str, Any] = {}
+        try:
+            self._server = foxglove.start_server(name=name, host=LOOPBACK, port=port, context=self._context, session_id=run_id)
+        except Exception:
+            self._server = foxglove.start_server(name=name, host=LOOPBACK, port=_free_port(), context=self._context,
+                                                 session_id=run_id)
+        self.port = self._server.port
+        self.url = f"ws://{LOOPBACK}:{self.port} (Foxglove: Open connection)"
+
+    def log(self, topic: str, seconds: float, tree: Any, value: Any) -> None:
+        if topic not in self._channels:
+            self._channels[topic] = self._foxglove.Channel(topic, message_encoding="json", context=self._context)
+        payload = tree if isinstance(tree, Mapping) else {"value": tree}
+        self._channels[topic].log(json.dumps(payload).encode(), log_time=int(round(seconds * 1e9)))
+
+    def close(self) -> None:
+        self._server.stop()

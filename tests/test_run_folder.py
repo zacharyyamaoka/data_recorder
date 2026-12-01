@@ -23,6 +23,7 @@ RUN_ID = re.compile(r"^\d{8}T\d{6}Z-[a-z0-9-]{1,40}-[0-9a-f]{4}$")
 def root(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("ROBOT_RUNS_ROOT", str(tmp_path / "runs"))
     monkeypatch.setenv("ROBOT_RUNS_ROOTS_FILE", str(tmp_path / "no-roots"))
+    monkeypatch.setenv("ROBOT_RUNS_LIVE", "off")  # never stream test runs into the live cell viewer
     return tmp_path / "runs"
 
 

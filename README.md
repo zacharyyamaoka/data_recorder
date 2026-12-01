@@ -66,6 +66,16 @@ calibration, sim) and `keep` decide retention and upload, never the folder. List
 
 `data-recorder runs --keep <run_id>` pins one; `--tag`, `--set-kind` and `--json` too. Foxglove opens `run.mcap` as is.
 
+**Live while it records.** The same `run.log()` also streams to a viewer (`data_recorder/live.py`): by default (`live="auto"`)
+into the running data-recorder's web viewer, as its own recording named after the run; nothing happens if the service is down.
+`live="rerun"` starts a loopback viewer if the service is down, `"spawn"` opens Rerun's window, `"foxglove"` serves
+`ws://127.0.0.1:8765` (extra `foxglove`). `ROBOT_RUNS_LIVE=off` (or a mode list) sets it for every script. A live view never
+blocks or fails the run: each sink runs on its own thread behind a bounded queue that drops the oldest, and the MCAP keeps everything.
+
+```bash
+/home/bam/data_recorder/.venv/bin/python /home/bam/data_recorder/scripts/live_run_demo.py --live spawn
+```
+
 ## A sim writes the same schema
 
 ```python
