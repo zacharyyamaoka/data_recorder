@@ -63,6 +63,7 @@ simpler, centralized all the data."* Proposals: `/home/bam/robot_dashboards/repo
 | `ended_utc` | `null` while recording. A run that is `null` and whose files have not changed for 10 min is **crashed**. Keep it, and show it as crashed. |
 | `keep` | `true` pins the run: nothing retires it. The dashboard's Keep button and `run.keep()` set it. |
 | `tags` | Free `string → string`. Filters and dashboards read them. |
+| `t0_epoch` / `clock` | run/1.2: the run's t=0 (epoch s) and whether the producer logged `relative`, `epoch` or `mixed` time. MCAP `log_time` is always absolute epoch ns; a producer `t` below `1e9` is stored as `t0_epoch + t` (PEP 0001 §6). |
 | `description` | run/1.1, optional: `{"ref": <robot_descriptions id or package path>, "version": <sha or semver>}`, the hardware tree the run used, so a per-level robot viewer can open it. Written by the recorder only. |
 | `files` / `bytes_total` | Written at close. While recording, readers sum the folder themselves. |
 

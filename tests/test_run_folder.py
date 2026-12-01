@@ -52,10 +52,12 @@ def test_mcap_opens_in_a_stock_reader_in_log_order(root: Path):
     with runs.record("mcap check", backend="sim", kind="sim") as run:
         for step in range(10):
             run.log("/q", {"position": float(step)}, t=1.0 + step)
-    with open(run.path / "run.0001.mcap", "rb") as handle:  # run/1.1: numbered from the first chunk
-        reader = make_reader(handle)
-        rows = [(channel.topic, message.log_time, json.loads(message.data))
-                for _, channel, message in reader.iter_messages(log_time_order=True)]
+    rows = []
+    for shard in sorted(run.path.glob("run.*.mcap")):  # run/1.2: 10 s of relative t may straddle a UTC minute
+        with open(shard, "rb") as handle:
+            reader = make_reader(handle)
+            rows += [(channel.topic, message.log_time, json.loads(message.data))
+                     for _, channel, message in reader.iter_messages(log_time_order=True)]
     assert [r[2]["position"] for r in rows] == [float(s) for s in range(10)]
     assert {r[0] for r in rows} == {"/q"}
     assert list(runs.read_messages(run.path))[3] == ("/q", 4.0, {"position": 3.0})

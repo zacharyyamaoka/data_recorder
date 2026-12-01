@@ -95,7 +95,9 @@ def test_sim_time_chunks_by_log_time_not_wall_time(root: Path):
     with runs.record("fast sim", kind="sim", backend="mujoco") as run:
         for step in range(5 * 60 * 10):  # 5 min of sim time at 10 Hz, written in well under a second of wall time
             run.log("/q", {"i": step}, t=step / 10.0)
-    assert len(runs.chunks(run.path)) == 5
+    # run/1.2: run-relative t is stored on the absolute clock, so 300 s cut on whole UTC minutes is 5 or 6 chunks
+    found = runs.chunks(run.path)
+    assert len(found) in (5, 6) and all(c.t_start // 60 == c.t_end // 60 for c in found)
 
 
 # ---------------------------------------------------------------- 2. first-class events
@@ -136,7 +138,8 @@ def test_span_events_and_reserved_names(root: Path):
         with pytest.raises(ValueError):
             run.event("pick", t=2.0, end=1.0)
     (pick,) = runs.events("pick", runs=[run.path])
-    assert (pick.start, pick.end) == (12.0, 14.5)
+    t0 = json.loads((run.path / "run.json").read_text())["t0_epoch"]  # run/1.2: events come back absolute
+    assert (round(pick.start - t0, 6), round(pick.end - t0, 6)) == (12.0, 14.5)
 
 
 # ---------------------------------------------------------------- 3. stitched reads across chunks and runs
