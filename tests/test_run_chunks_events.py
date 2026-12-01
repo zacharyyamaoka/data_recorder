@@ -40,10 +40,16 @@ def oracle(paths: list[Path], start: float = float("-inf"), end: float = float("
         for shard in sorted(path.glob("*.mcap")):
             with open(shard, "rb") as handle:
                 for _, channel, message in make_reader(handle).iter_messages():
-                    t = message.log_time / 1e9
-                    if start <= t <= end and (topics is None or channel.topic in topics):
+                    # WHY nanoseconds: an edge at t is the message the writer stamped round(t * 1e9); comparing in
+                    # seconds after / 1e9 drops it 1 ulp early at epoch scale (found by the track's ruler v1, I-017).
+                    inside = _ns(start) <= message.log_time <= _ns(end)
+                    if inside and (topics is None or channel.topic in topics):
                         rows.append((channel.topic, message.log_time, json.loads(message.data)))
     return sorted(rows, key=lambda r: (r[1], r[0], json.dumps(r[2], sort_keys=True)))
+
+
+def _ns(t: float) -> float:
+    return t if t in (float("inf"), float("-inf")) else int(round(t * 1e9))
 
 
 def as_rows(messages) -> list[tuple[str, int, dict]]:
@@ -346,3 +352,18 @@ def test_mcap_chunks_inside_a_file_stay_about_1_mib(root: Path):
     with open(only.path, "rb") as handle:
         indexes = make_reader(handle).get_summary().chunk_indexes
     assert len(indexes) >= 4 and max(i.uncompressed_size for i in indexes) < 2 * 1024 * 1024
+
+
+def test_a_message_exactly_on_a_padded_edge_is_in_the_clip(root: Path):
+    """Regression (Data Save/Load ruler v1, I-017): at epoch scale log_time / 1e9 can land 1 ulp outside an edge the
+    producer logged exactly, so clips lost their first or last message. Every quarter-second edge must hold."""
+    with runs.record("edges", kind="sim") as run:
+        for step in range(4 * 120):  # 4 Hz for two minutes, every stamp on a quarter second
+            t = T0 + step / 4
+            if step % 7 == 3 and 8 <= step <= 4 * 110:
+                run.event("tick", t=t)
+            run.log("/q", {"i": step}, t=t)
+    for pad in (0.25, 0.5, 1.75, 2.0):
+        for clip in runs.query("tick", pad_s=pad, runs=[run.path], topics=["/q"]):
+            assert len(clip.messages) == int(round(2 * pad * 4)) + 1, (pad, clip.event.start - T0)
+            assert as_rows(clip.messages) == oracle([run.path], clip.start, clip.end, {"/q"})

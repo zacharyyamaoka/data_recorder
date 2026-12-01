@@ -626,6 +626,13 @@ def chunks(path: str | os.PathLike[str], include_missing: bool = False) -> list[
     return found
 
 
+def _ns(seconds: float) -> float:
+    """A time edge in the writer's own nanoseconds. WHY: an edge at t means the message the writer stamped
+    round(t * 1e9); comparing in seconds after log_time / 1e9 drops it 1 ulp early at epoch scale (1.8e9 s), so a clip
+    lost the message sitting exactly on its padded edge (found by the Data Save/Load ruler v1, idea I-017)."""
+    return seconds if math.isinf(seconds) else int(round(seconds * 1e9))
+
+
 class _ChunkReader:
     """Reads one chunk's messages in a span; a closed chunk seeks with its MCAP chunk index, an open one is streamed."""
 
@@ -634,19 +641,17 @@ class _ChunkReader:
 
     def messages(self, start: float, end: float, topics: set[str] | None) -> Iterator[tuple[str, int, Any]]:
         if _is_closed(self.path):
-            # WHY ±1 µs on the index bounds, then the exact test in seconds: the index works in ns, the caller and
-            # every oracle compare t = log_time / 1e9 against the window, and the two must agree at the edges.
-            lo = None if math.isinf(start) else max(0, int(start * 1e9) - 1000)
-            hi = None if math.isinf(end) else int(end * 1e9) + 1000
+            lo = None if math.isinf(start) else max(0, _ns(start))
+            hi = None if math.isinf(end) else _ns(end)
             with open(self.path, "rb") as handle:
                 for _, channel, message in make_reader(handle).iter_messages(
                         topics=sorted(topics) if topics is not None else None, starting_at=lo, ending_at=hi,
                         log_time_order=True):
-                    if start <= message.log_time / 1e9 <= end:
+                    if _ns(start) <= message.log_time <= _ns(end):
                         yield channel.topic, message.log_time, json.loads(message.data)
             return
         rows = [(topic, log_time, data) for topic, log_time, data in _stream_records(self.path)
-                if (topics is None or topic in topics) and start <= log_time / 1e9 <= end]
+                if (topics is None or topic in topics) and _ns(start) <= log_time <= _ns(end)]
         rows.sort(key=lambda row: row[1])  # write order is not log order; one chunk is at most a minute, sort it
         for topic, log_time, data in rows:
             yield topic, log_time, json.loads(data)
@@ -745,8 +750,8 @@ def _merge_intervals(spans: list[tuple[float, float]]) -> list[tuple[float, floa
     return [(a, b) for a, b in merged]
 
 
-def _covered(t: float, spans: list[tuple[float, float]]) -> bool:
-    return any(a <= t <= b for a, b in spans)
+def _covered(log_time: int, spans: list[tuple[float, float]]) -> bool:
+    return any(_ns(a) <= log_time <= _ns(b) for a, b in spans)
 
 
 def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str = "best",
@@ -806,7 +811,7 @@ def _load(start: float, end: float, topics: Any, selected: list[Path], fidelity:
 
     def stream(chunk: Chunk) -> Iterator[Message]:
         for topic, log_time, value in _open_chunk(chunk.path).messages(start, end, wanted):
-            if chunk.tier == "low" and low_in_play and _covered(log_time / 1e9, coverage.get(topic, [])):
+            if chunk.tier == "low" and low_in_play and _covered(log_time, coverage.get(topic, [])):
                 continue  # a full-tier run has this stretch of this topic
             yield Message(chunk.run_id, topic, log_time, value, chunk.tier)
 
@@ -816,7 +821,7 @@ def _load(start: float, end: float, topics: Any, selected: list[Path], fidelity:
     heap: list[tuple[int, str, int, Message, Iterator[Message]]] = []
     order = 0
     while pending or heap:
-        while pending and (not heap or pending[0].t_start * 1e9 <= heap[0][0]):
+        while pending and (not heap or _ns(pending[0].t_start) <= heap[0][0]):
             iterator = stream(pending.pop(0))
             first = next(iterator, None)
             if first is not None:
