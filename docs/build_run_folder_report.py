@@ -83,6 +83,7 @@ Both have regression tests that hang or fail on the old code. A 10 s demo agains
 <h2>7 · Decided for you</h2><ul>
 <li><b>Root is <code>/archive/datasets/runs</code>, not <code>/archive/runs</code></b> — <code>/archive</code> is root-owned (needs sudo); same ZFS drive. Undo: <code>ROBOT_RUNS_ROOT=/archive/runs</code> after <code>sudo install -d -o bam -g bam /archive/runs</code>, or edit <code>DEFAULT_ROOT</code>.</li>
 <li><b>JSON-encoded MCAP</b> (jsonschema per type, robot_msgs <code>_type</code> kept) via Foxglove's stock <code>mcap</code> package — Foxglove opens it, no ROS typestore. CDR would be run/2.</li>
+<li><b>Crash-safe while recording:</b> the MCAP is flushed every second, so a killed process loses at most the last second. Before, an open run was a 42-byte header and a crash lost everything (found by the dashboard session). A crashed run, with no footer, reads back up to its last whole chunk. Covered by a SIGKILL test that fails with the flush off.</li>
 <li><b>Shards split on ~2 GiB of message payload</b> (pre-compression), since the writer buffers chunks.</li></ul>
 <h2>8 · Next</h2><ul><li>Wire producers through it (real-play, rack runs, sims) — each one is a few lines.</li><li>Uploader track (rclone to B2 behind <code>Replication</code>) when a second machine needs the data.</li>
 <li>Storage monitor retention by kind: running now as its own track.</li><li>Robot Dashboard (D1 shell, D4 home, D2 runs, D3 Ctrl+K, D5 Open in Rerun): being built in its own session.</li></ul>

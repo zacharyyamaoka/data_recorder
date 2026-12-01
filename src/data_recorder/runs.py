@@ -32,6 +32,8 @@ from typing import Any
 
 import numpy as np
 from mcap.reader import make_reader
+from mcap.records import Channel as McapChannel, Message as McapMessage
+from mcap.stream_reader import StreamReader
 from mcap.writer import CompressionType, Writer
 
 SCHEMA = "run/1"
@@ -43,6 +45,10 @@ EDITABLE = ("kind", "keep", "tags")
 CRASHED_AFTER_S = 10 * 60
 SPLIT_BYTES = 2 * 1024**3  # contract: split past ~2 GiB of message payload (before zstd, so shards land under it)
 PRODUCER = "data_recorder 0.1"
+# WHY flush every second: mcap buffers a 1 MiB chunk in memory, so an open run's file was a 42-byte header and a crash
+# lost everything (found by the robot-dashboard session, 2026-11-30). One second of data is the most a crash can lose.
+FLUSH_EVERY_S = 1.0
+MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 
 # ---------------------------------------------------------------- where
@@ -135,6 +141,7 @@ class Run:
         self._channels: dict[str, int] = {}
         self._sequence = 0
         self._shard_bytes = 0
+        self._last_flush = time.monotonic()
         self._closed = False
         self._flush_manifest()
         from data_recorder import live as live_sinks
@@ -186,6 +193,9 @@ class Run:
         self._writer.add_message(channel_id=self._channels[key], log_time=stamp_ns, publish_time=stamp_ns,
                                  data=data, sequence=self._sequence)
         self._shard_bytes += len(data)
+        if time.monotonic() - self._last_flush >= FLUSH_EVERY_S:
+            self._writer.flush()
+            self._last_flush = time.monotonic()
         for sink in list(self.live):
             try:
                 sink.log(topic, seconds, tree, value)
@@ -319,9 +329,28 @@ def read_messages(path: str | os.PathLike[str]) -> Iterator[tuple[str, float, An
     shards = [path / f["path"] for f in json.loads((path / "run.json").read_text()).get("files", [])
               if f.get("format") == "mcap"] or sorted(path.glob("run*.mcap"))
     for shard in shards:
-        with open(shard, "rb") as handle:
+        yield from _shard_messages(shard)
+
+
+def _shard_messages(shard: Path) -> Iterator[tuple[str, float, Any]]:
+    """A closed shard in log-time order; a crashed one (no footer) in write order, up to its last whole chunk."""
+    with open(shard, "rb") as handle:
+        handle.seek(max(0, shard.stat().st_size - len(MCAP_MAGIC)))
+        closed = handle.read() == MCAP_MAGIC and shard.stat().st_size > 2 * len(MCAP_MAGIC)
+        handle.seek(0)
+        if closed:
             for _, channel, message in make_reader(handle).iter_messages(log_time_order=True):
                 yield channel.topic, message.log_time / 1e9, json.loads(message.data)
+            return
+        channels: dict[int, str] = {}
+        try:
+            for record in StreamReader(handle, skip_magic=False).records:
+                if isinstance(record, McapChannel):
+                    channels[record.id] = record.topic
+                elif isinstance(record, McapMessage):
+                    yield channels[record.channel_id], record.log_time / 1e9, json.loads(record.data)
+        except Exception:  # the crash cut the file mid-record: what came before is all there is
+            return
 
 
 def update(path: str | os.PathLike[str], *, kind: str | None = None, keep: bool | None = None,

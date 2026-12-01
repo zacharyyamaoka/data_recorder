@@ -133,3 +133,34 @@ def test_attachments_are_copied_in(root: Path, tmp_path: Path):
     with runs.record("attach") as run:
         run.attach(urdf)
     assert (run.path / "attachments" / "arm.urdf").read_text() == "<robot/>"
+
+
+def test_a_killed_process_keeps_all_but_the_last_second(root: Path):
+    """Regression (dashboard session, 2026-11-30): an open run's MCAP was a 42-byte header, so a crash lost everything."""
+    import signal
+    import subprocess
+    import sys
+
+    child = f"""
+import os, time
+os.environ['ROBOT_RUNS_ROOT'] = {str(root)!r}; os.environ['ROBOT_RUNS_LIVE'] = 'off'
+from data_recorder.runs import record
+run = record('dies hard')
+print(run.path, flush=True)
+start = time.time()
+i = 0
+while True:
+    run.log('/x', {{'i': i}}, t=time.time() - start)
+    i += 1
+    time.sleep(0.005)
+"""
+    proc = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True)
+    path = Path(proc.stdout.readline().strip())
+    time.sleep(3.0)
+    proc.send_signal(signal.SIGKILL)
+    proc.wait(10)
+    entry = runs.Entry.load(path)
+    assert entry.manifest["ended_utc"] is None
+    got = [m[2]["i"] for m in runs.read_messages(path)]
+    assert len(got) > 200, len(got)          # ~2+ s of the ~3 s at ~190 Hz survived
+    assert got == list(range(len(got)))       # in order, nothing invented
