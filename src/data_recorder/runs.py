@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import bisect
+import functools
 import heapq
 import json
 import math
@@ -62,9 +63,11 @@ TIERS = ("full", "low")
 # "deleted" is the Storage Monitor draft's first spelling of "retired", "at_edge" the downloader's never-uploaded).
 CHUNK_STATE_AVAILABILITY = {"uploaded": "in_pool", "retired": "retired", "deleted": "retired", "at_edge": "at_edge"}
 CHUNK_STATES_FILE = "chunks.jsonl"  # draft run/1.2: storage-monitor / uploader append {"path", "state": local|uploaded|deleted}
-# WHY ~1 MiB MCAP chunks inside each 60 s file: they are the seek unit (a ±2 s read decompresses ~1 MiB, not the
-# minute); the mcap default, pinned so a library change can't silently make windows read whole files.
-MCAP_CHUNK_BYTES = 1024 * 1024
+# WHY 128 KiB MCAP chunks inside each 60 s file (measured 2026-12-01, superseding the 1 MiB mcap default): a window read
+# decodes every record of each MCAP chunk it touches in mcap's pure-Python parser, so smaller chunks waste less. Same
+# 3-run corpus, query("grasp", fail, pad 2 s): 1 MiB 150 ms, 256 KiB 120 ms, 128 KiB 83 ms, for +1.4 % on disk; and
+# shorter compression bursts on the writer thread.
+MCAP_CHUNK_BYTES = 128 * 1024
 # WHY /archive/datasets/runs, not /archive/runs: /archive itself is root-owned (a sudo step for every machine), datasets/ is
 # the user's, on the same ZFS bulk drive, next to the existing recorder output (bam_rig/recorder). Amended 2026-11-30.
 DEFAULT_ROOT = "/archive/datasets/runs"
@@ -903,6 +906,21 @@ def _is_closed(shard: Path) -> bool:
         return handle.read() == MCAP_MAGIC
 
 
+def _records(shard: Path) -> tuple[tuple[str, int, bytes], ...]:
+    """A footerless chunk's records, scanned once per (path, size, mtime): an unchanged file is never re-read.
+
+    WHY (G1 profile, 2026-12-01): one query called chunks() 26 times (gaps() per clip) and each streamed a crashed
+    run's footerless chunk end to end, 0.63 s of a 1.6 s query. A growing (recording) file changes size, so it is
+    re-scanned; a crashed one never changes. The cache holds 4 files at most."""
+    stat = Path(shard).stat()
+    return _records_cached(str(shard), stat.st_size, stat.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=4)
+def _records_cached(shard: str, size: int, mtime_ns: int) -> tuple[tuple[str, int, bytes], ...]:
+    return tuple(_stream_records(Path(shard)))
+
+
 def _stream_records(shard: Path) -> Iterator[tuple[str, int, bytes]]:
     """`(topic, log_time_ns, data)` of a footerless chunk in write order, up to the last whole record."""
     channels: dict[int, str] = {}
@@ -958,7 +976,7 @@ def chunks(path: str | os.PathLike[str], include_missing: bool = False) -> list[
                 continue
             found.append(make(shard, stats.message_start_time, stats.message_end_time, True))
         else:
-            times = [log_time for _, log_time, _ in _stream_records(shard)]
+            times = [log_time for _, log_time, _ in _records(shard)]
             if times:
                 found.append(make(shard, min(times), max(times), False))
     # time order, not file-number order: routing by each message's own t numbers files in creation order
@@ -1005,7 +1023,7 @@ class _ChunkReader:
                             (keep is None or keep(message.log_time + offset)):
                         yield channel.topic, message.log_time + offset, json.loads(message.data)
             return
-        rows = [(topic, log_time + offset, data) for topic, log_time, data in _stream_records(self.path)
+        rows = [(topic, log_time + offset, data) for topic, log_time, data in _records(self.path)
                 if (topics is None or topic in topics)
                 and _ns(start) - EDGE_SLACK_NS <= log_time + offset <= _ns(end) + EDGE_SLACK_NS
                 and (keep is None or keep(log_time + offset))]
@@ -1247,7 +1265,7 @@ def _run_topics(run_chunks: list[Chunk]) -> set[str]:
             if summary is not None:
                 found |= {channel.topic for channel in summary.channels.values()}
                 continue
-        found |= {topic for topic, _, _ in _stream_records(chunk.path)}
+        found |= {topic for topic, _, _ in _records(chunk.path)}
     return found
 
 

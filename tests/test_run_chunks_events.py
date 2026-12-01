@@ -347,15 +347,17 @@ def test_each_chunk_carries_a_summary_of_what_is_in_it(root: Path):
     assert first.topics["/joints/q"] == 3000 and first.events == {"grasp": 2}
 
 
-def test_mcap_chunks_inside_a_file_stay_about_1_mib(root: Path):
-    """Seek precision inside a 60 s file comes from MCAP's own ~1 MiB chunks (the research note's three levels)."""
+def test_mcap_chunks_inside_a_file_stay_about_128_kib(root: Path):
+    """Seek precision inside a 60 s file comes from MCAP's own chunks, 128 KiB since 2026-12-01 (1.8x faster window
+    queries than the 1 MiB default for ~1 % on disk; PEP 0001 s9)."""
     with runs.record("heavy") as run:
         for step in range(60):
             run.log("/blob", {"payload": os.urandom(50_000).hex()}, t=T0 + step)  # ~6 MB in one minute
     (only,) = runs.chunks(run.path)
     with open(only.path, "rb") as handle:
         indexes = make_reader(handle).get_summary().chunk_indexes
-    assert len(indexes) >= 4 and max(i.uncompressed_size for i in indexes) < 2 * 1024 * 1024
+    # 6 MB of 100 kB messages: one message past 128 KiB closes a chunk, so each holds ~2 (an index entry per ~230 kB)
+    assert len(indexes) >= 20 and max(i.uncompressed_size for i in indexes) < 512 * 1024
 
 
 def test_a_message_exactly_on_a_padded_edge_is_in_the_clip(root: Path):

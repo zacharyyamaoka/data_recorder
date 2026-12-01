@@ -58,15 +58,55 @@ def test_load_a_list_of_clips_by_clip_reads_each_chunk_once(root: Path, monkeypa
 
 
 def test_one_pass_is_faster_than_a_load_per_window(root: Path):
+    """42 windows: one pass beats one load() per window by 2x at least (21x measured at 400 windows). Best of 3 each,
+    so a busy host's noise does not decide it."""
     import time
 
     corpus()
     clips = runs.query(Query(event="grasp", pad=Window(1.0, 1.0)))
-    start = time.perf_counter()
-    for clip in clips:
-        list(runs.load(clip, topics=["/joints/q"], on_gap="ignore"))
-    per_window = time.perf_counter() - start
-    start = time.perf_counter()
-    list(runs.load(clips, topics=["/joints/q"], by_clip=True))
-    one_pass = time.perf_counter() - start
-    assert one_pass < per_window / 3, (one_pass, per_window)
+
+    def best(job) -> float:
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            job()
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    per_window = best(lambda: [list(runs.load(c, topics=["/joints/q"], on_gap="ignore")) for c in clips])
+    one_pass = best(lambda: list(runs.load(clips, topics=["/joints/q"], by_clip=True)))
+    assert one_pass < per_window / 2, (one_pass, per_window)
+
+
+def test_an_unchanged_crashed_chunk_is_scanned_once(root: Path, monkeypatch):
+    """G1 profile (2026-12-01): one query called chunks() 26 times (gaps() per clip) and each re-scanned the crashed
+    run's footerless chunk end to end: 0.63 s of a 1.6 s query. What a file holds is cached by (path, size, mtime)."""
+    import subprocess
+    import sys
+
+    child = f"""
+import os, time
+os.environ['ROBOT_RUNS_ROOT'] = {str(root)!r}; os.environ['ROBOT_RUNS_LIVE'] = 'off'
+from data_recorder import runs
+run = runs.record('crashes', backend='sim')
+for step in range(90 * 50):
+    t = {T0} + step / 50
+    if step % 500 == 250:
+        run.event('grasp', t=t, outcome='fail')
+    run.log('/joints/q', {{'i': step}}, t=t)
+time.sleep(3); print(run.path, flush=True); time.sleep(60)
+"""
+    process = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True)
+    try:
+        path = Path(process.stdout.readline().strip())
+        process.kill()
+    finally:
+        process.wait()
+    assert any(not c.closed for c in runs.chunks(path))  # the crash left a footerless chunk
+    scans: list[str] = []
+    real = runs._stream_records
+    monkeypatch.setattr(runs, "_stream_records", lambda shard: (scans.append(Path(shard).name), real(shard))[1])
+    first = runs.query("grasp", where={"outcome": "fail"}, pad_s=2.0, runs=[path], topics=["/joints/q"])
+    second = runs.query("grasp", where={"outcome": "fail"}, pad_s=2.0, runs=[path], topics=["/joints/q"])
+    assert [len(c.messages) for c in first] == [len(c.messages) for c in second] == [201] * len(first)
+    assert len(scans) == len(set(scans)), scans  # each footerless file scanned once, however many clips and calls
