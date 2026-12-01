@@ -161,3 +161,46 @@ def test_a_stuck_viewer_never_blocks_log(root: Path, monkeypatch):
         assert run.live[0].dropped > 4000
         gate.set()
     assert len(list(runs.read_messages(run.path))) == 5000
+
+
+def test_a_stalled_viewer_never_hangs_close(root: Path, tmp_path: Path, monkeypatch):
+    """Regression (2026-11-30): two demo runs hung forever at close. Rerun 0.40's flush() waits forever by default, and
+    a peer that accepts the connection but never reads (a stalled proxy or viewer) never lets it finish."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    port = server.getsockname()[1]
+    held = []
+    stop = __import__("threading").Event()
+
+    def accept_and_ignore():
+        server.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                held.append(server.accept()[0])
+            except OSError:
+                pass
+
+    __import__("threading").Thread(target=accept_and_ignore, daemon=True).start()
+    doc = tmp_path / "service.json"
+    doc.write_text(json.dumps({"updated": time.time(), "viewer_url": "http://viewer",
+                               "view_cmd": f"data-recorder view --url rerun+http://127.0.0.1:{port}/proxy"}))
+    monkeypatch.setattr(live, "DISCOVERY", doc)
+    monkeypatch.setattr(live, "CLOSE_TIMEOUT_S", 4.0)
+    monkeypatch.setattr(live, "FLUSH_TIMEOUT_S", 2.0)
+    try:
+        run = runs.record("viewer stalls")
+        assert run.live, "the stalled peer must look like a live service"
+        for step in range(3000):
+            run.log("/x", {"position": float(step), "pad": "y" * 500}, t=step * 0.01)
+        start = time.perf_counter()
+        run.close()
+        took = time.perf_counter() - start
+    finally:
+        stop.set()
+        for conn in held:
+            conn.close()
+        server.close()
+    assert took < 4.0 + 2.0 + 3.0, took
+    assert json.loads((run.path / "run.json").read_text())["ended_utc"] is not None
+    assert len(list(runs.read_messages(run.path))) == 3000

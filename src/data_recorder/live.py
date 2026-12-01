@@ -39,6 +39,8 @@ DISCOVERY = Path("~/.cache/data-recorder/rerun.json")
 SERVICE_FRESH_S = 30.0  # the service rewrites its discovery doc every few seconds while it runs
 FOXGLOVE_PORT = 8765
 MODES = ("auto", "rerun", "spawn", "foxglove")
+FLUSH_TIMEOUT_S = 5.0
+CLOSE_TIMEOUT_S = 15.0  # a live sink's whole close; past it the run closes anyway and the sink is abandoned
 QUEUE_MESSAGES = 10_000  # per live sink; past this the oldest are dropped (the MCAP still has them)
 
 
@@ -177,7 +179,17 @@ class Background(LiveSink):
         self._thread.join(timeout_s)
         if self.dropped:
             warnings.warn(f"live {type(self.inner).__name__}: {self.dropped} messages dropped (the MCAP has them all)")
-        self.inner.close()
+        closer = threading.Thread(target=self._close_inner, name="live-close", daemon=True)
+        closer.start()
+        closer.join(CLOSE_TIMEOUT_S)
+        if closer.is_alive():
+            warnings.warn(f"live {type(self.inner).__name__}: close timed out after {CLOSE_TIMEOUT_S:.0f} s; abandoned")
+
+    def _close_inner(self) -> None:
+        try:
+            self.inner.close()
+        except Exception as error:
+            warnings.warn(f"live {type(self.inner).__name__}: close failed: {type(error).__name__}: {error}")
 
 
 # ---------------------------------------------------------------- Rerun
@@ -261,7 +273,12 @@ class RerunLive(LiveSink):
 
     def close(self) -> None:
         try:
-            self.stream.flush(blocking=True) if _accepts_blocking(self.stream.flush) else self.stream.flush()
+            # WHY a timeout: Rerun 0.40's flush() waits forever by default (timeout_sec=1e38); a viewer that went away
+            # hung two demo runs at close (2026-11-30). Five seconds, then the view gives up — the MCAP already has it all.
+            try:
+                self.stream.flush(timeout_sec=FLUSH_TIMEOUT_S)
+            except Exception:
+                pass
             self.stream.disconnect()
         finally:
             if self._server is not None:
@@ -270,15 +287,6 @@ class RerunLive(LiveSink):
                 # WHY stop our own server at close: a script's viewer server must not outlive it (leaked servers took
                 # the desktop down, 2026-10-05). The always-on service's viewer keeps everything that went there.
                 _stop(self._server)
-
-
-def _accepts_blocking(method: Any) -> bool:
-    import inspect
-
-    try:
-        return "blocking" in inspect.signature(method).parameters
-    except (TypeError, ValueError):
-        return False
 
 
 def _free_port() -> int:
