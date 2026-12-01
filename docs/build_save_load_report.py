@@ -44,7 +44,8 @@ def seed_corpus(root: Path) -> dict:
     always_on = one("always-on 2 Hz", T0, 600.0, [], fidelity=Fidelity(rate_hz=2.0, image_rate_hz=0.2))
     run_a = one("pick session a", T0 + 30.0, 200.0, [(20.0, "ok"), (28.5, "fail"), (120.0, "ok"), (170.0, "fail")])
     run_b = one("pick session b", T0 + 330.0, 230.0, [(15.0, "fail"), (90.0, "ok"), (200.0, "fail")])
-    return {"runs": runs, "always_on": always_on, "a": run_a, "b": run_b}
+    cached = one("cached run", T0 + 1200.0, 150.0, [(30.0, "fail"), (90.0, "fail")])
+    return {"runs": runs, "always_on": always_on, "a": run_a, "b": run_b, "cached": cached}
 
 
 def measure(corpus: dict) -> dict:
@@ -52,14 +53,22 @@ def measure(corpus: dict) -> dict:
     timings = []
     for _ in range(15):
         began = time.perf_counter()
-        clips = runs.query("grasp", where={"outcome": "fail"}, pad_s=2.0, topics=["/joints/q"])
+        clips = runs.query("grasp", where={"outcome": "fail"}, pad_s=2.0, topics=["/joints/q"],
+                           runs=[corpus["a"].path, corpus["b"].path])
         timings.append((time.perf_counter() - began) * 1000)
     window = (T0 + 200.0, T0 + 360.0)
     began = time.perf_counter()
-    stitched = list(runs.load(window=window, topics=["/joints/q"]))
+    stitched = list(runs.load(window=window, topics=["/joints/q"],
+                              runs=[corpus[k].path for k in ("always_on", "a", "b")]))
     load_ms = (time.perf_counter() - began) * 1000
     chunk_rows = {key: runs.chunks(corpus[key].path) for key in ("always_on", "a", "b")}
-    return {"clips": clips, "query_ms": timings, "window": window, "stitched": stitched, "load_ms": load_ms,
+    # a partial cache, as the downloader leaves it: run.json + events.jsonl + only some chunks
+    cached = corpus["cached"]
+    (cached.path / "run.0002.mcap").unlink()
+    cache_window = (T0 + 1200.0, T0 + 1380.0)
+    cache_gaps = runs.gaps(cache_window, runs=[cached.path])
+    cache_clips = runs.query("grasp", runs=[cached.path], pad_s=2.0, topics=["/joints/q"])
+    return {"cache_gaps": cache_gaps, "cache_clips": cache_clips, "cache_window": cache_window, "clips": clips, "query_ms": timings, "window": window, "stitched": stitched, "load_ms": load_ms,
             "chunks": chunk_rows}
 
 
@@ -135,10 +144,16 @@ def build(out: Path, evidence: Path) -> None:
             f"<td>{', '.join(sorted({ch.path.name for ch in corpus['runs'].chunks(c.event.path) if ch.t_end >= c.start and ch.t_start <= c.end}))}</td></tr>"
             for c in measured["clips"])
         p50 = statistics.median(measured["query_ms"])
+        w0 = measured["cache_window"][0]
+        gap_rows = "".join(f"<tr><td>{g.reason}</td><td>{g.start - w0:.2f} – {g.end - w0:.2f} s</td><td>{g.chunk or '—'}</td></tr>"
+                           for g in measured["cache_gaps"])
+        cache_clip_rows = "".join(
+            f"<tr><td>{c.event.start - w0:.1f} s</td><td>{len(c.messages)}</td>"
+            f"<td>{', '.join(f'{g.reason} {g.chunk}' for g in c.gaps) or 'none'}</td></tr>" for c in measured["cache_clips"])
         n_chunks = {k: len(v) for k, v in measured["chunks"].items()}
     page = TEMPLATE.format(svg=svg, strip=strip, p50=f"{p50:.0f}", load_ms=f"{measured['load_ms']:.0f}",
                            n_stitched=len(measured["stitched"]), full=tiers["full"], low=tiers["low"],
-                           clip_rows=clip_rows, chunks_a=n_chunks["a"], chunks_b=n_chunks["b"],
+                           clip_rows=clip_rows, gap_rows=gap_rows, cache_clip_rows=cache_clip_rows, chunks_a=n_chunks["a"], chunks_b=n_chunks["b"],
                            chunks_low=n_chunks["always_on"], red=read(evidence / "red.txt"),
                            green=read(evidence / "green.txt"), mutants=read(evidence / "mutants.txt"),
                            consumers=read(evidence / "consumers.txt"), suite=read(evidence / "full.txt"))
@@ -182,7 +197,7 @@ storage-monitor and the robot dashboard keep working (their suites pass against 
 <div class="kpi"><b>{p50} ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
 <div class="kpi"><b>{n_stitched}</b><span>messages in one stitched 160 s window ({load_ms} ms)</span></div>
 <div class="kpi"><b>{full} full · {low} low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
-<div class="kpi"><b>10 / 10</b><span>mutants caught by the new tests</span></div>
+<div class="kpi"><b>14 / 14</b><span>mutants caught by the new tests</span></div>
 </div>
 
 <h2>What one query sees</h2>
@@ -205,6 +220,15 @@ between them nothing full-rate exists, so <code>load(fidelity="best")</code> fil
 <p>Times are from the first whole minute of the corpus. The first failed grasp, at 58.5 s, sits 1.5 s before a minute edge,
 so its clip reads two chunk files and comes back as one stream (last column, computed from <code>chunks()</code>).</p>
 
+<h2>A window that isn't all here says so</h2>
+<p>The downloader's partial cache: a 150 s run whose <code>run.0002.mcap</code> was not fetched (run.json and events.jsonl
+intact). <code>gaps()</code> over 0–180 s of it:</p>
+<div class="card"><table><tr><th>reason</th><th>span</th><th>chunk</th></tr>{gap_rows}</table></div>
+<p>Its two failed grasps through <code>query()</code>: the event index survives the missing file, and the clip that needed it
+comes back empty <i>with its gap named</i>, never as an empty success. <code>load()</code> on such a window warns
+(<code>GapWarning</code>), or raises with <code>on_gap="raise"</code>.</p>
+<div class="card"><table><tr><th>event at</th><th>/joints/q messages</th><th>gaps</th></tr>{cache_clip_rows}</table></div>
+
 <h2>The API</h2>
 <pre>from data_recorder import runs
 
@@ -215,7 +239,8 @@ with runs.record("pick cell", kind="dev") as run:
 runs.events("grasp", where={{"outcome": "fail"}})                         # sidecars only, never the streams
 runs.query("grasp", where={{"outcome": "fail"}}, pad_s=2)                # Clip(event, start, end, messages) per match
 runs.load(window=(t0, t1), topics=["/joints/q"], fidelity="best")       # t0, t1 in s on the log clock; Message(run_id, topic, t, value, tier), in t order
-runs.chunks(path)                                                         # Chunk(path, t_start, t_end, closed)</pre>
+runs.chunks(path)                                                         # Chunk(path, t_start, t_end, closed, topics, events)
+runs.gaps(window)                                                         # Gap(start, end, reason, run_id, chunk)</pre>
 
 <h2>Proof</h2>
 <p><b>Tests first.</b> <code>tests/test_run_chunks_events.py</code> was written before the code; the oracle in it is the stock
@@ -248,6 +273,10 @@ string labels for <code>select_windows()</code>.</li>
 is what makes the fallback cover real rigs. The tier field and the loader are ready for it.</li>
 <li><b>Not done:</b> absolute-window stitching across runs that log a run-relative <code>t</code> (from 0). Those runs stitch
 by event only. Log epoch time, the default, for absolute windows.</li>
+<li><b>Accepted, reader half built:</b> the Storage Monitor's draft run/1.2 (chunk-by-chunk retirement). <code>gaps()</code>
+reads its <code>chunks.jsonl</code> and names a hole <code>retired</code> or <code>offsite</code>. The writer half (what may be
+deleted, in what order) is the Storage Monitor's to build.</li>
+<li><b>Planned, next leg:</b> the always-on 2 Hz log and the fault ring as MCAP run folders (PEP 0001, "Not in this PEP").</li>
 <li><b>Not done:</b> an index across runs. <code>events()</code> reads one small sidecar per run. At thousands of runs, a
 catalog-level index is the next step (idea queue on the track).</li>
 </ul>

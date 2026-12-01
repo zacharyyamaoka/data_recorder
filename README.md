@@ -85,6 +85,8 @@ runs.load(window=(time.time() - 60, time.time()), topics=["/joints/q"])  # Messa
 
 `record(fidelity=Fidelity(rate_hz=2.0, image_rate_hz=0.2))` makes a low-tier run (each topic thinned to 2 Hz, events
 kept); `load(fidelity="best")` reads full-tier runs and fills from low-tier ones only where no full-tier run covers.
+A window that is not all here is never an empty success: `runs.gaps(window)` names each hole (`missing`, `retired`,
+`offsite`, `unrecorded`), `load()` warns with a `GapWarning` (or `on_gap="raise"`), and every `Clip` carries its `gaps`.
 
 **Live while it records.** The same `run.log()` also streams to a viewer (`data_recorder/live.py`): by default (`live="auto"`)
 into the running data-recorder's web viewer, as its own recording named after the run; nothing happens if the service is down.

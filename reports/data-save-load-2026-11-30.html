@@ -30,10 +30,10 @@ Landed on data_recorder <code>main</code>; the contract went first and alone (<c
 storage-monitor and the robot dashboard keep working (their suites pass against it).</p>
 
 <div class="kpis">
-<div class="kpi"><b>117 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
-<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (130 ms)</span></div>
+<div class="kpi"><b>73 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
+<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (91 ms)</span></div>
 <div class="kpi"><b>6001 full · 200 low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
-<div class="kpi"><b>10 / 10</b><span>mutants caught by the new tests</span></div>
+<div class="kpi"><b>14 / 14</b><span>mutants caught by the new tests</span></div>
 </div>
 
 <h2>What one query sees</h2>
@@ -466,6 +466,15 @@ between them nothing full-rate exists, so <code>load(fidelity="best")</code> fil
 <p>Times are from the first whole minute of the corpus. The first failed grasp, at 58.5 s, sits 1.5 s before a minute edge,
 so its clip reads two chunk files and comes back as one stream (last column, computed from <code>chunks()</code>).</p>
 
+<h2>A window that isn't all here says so</h2>
+<p>The downloader's partial cache: a 150 s run whose <code>run.0002.mcap</code> was not fetched (run.json and events.jsonl
+intact). <code>gaps()</code> over 0–180 s of it:</p>
+<div class="card"><table><tr><th>reason</th><th>span</th><th>chunk</th></tr><tr><td>missing</td><td>60.00 – 120.00 s</td><td>run.0002.mcap</td></tr><tr><td>unrecorded</td><td>149.99 – 180.00 s</td><td>—</td></tr></table></div>
+<p>Its two failed grasps through <code>query()</code>: the event index survives the missing file, and the clip that needed it
+comes back empty <i>with its gap named</i>, never as an empty success. <code>load()</code> on such a window warns
+(<code>GapWarning</code>), or raises with <code>on_gap="raise"</code>.</p>
+<div class="card"><table><tr><th>event at</th><th>/joints/q messages</th><th>gaps</th></tr><tr><td>30.0 s</td><td>401</td><td>none</td></tr><tr><td>90.0 s</td><td>0</td><td>missing run.0002.mcap</td></tr></table></div>
+
 <h2>The API</h2>
 <pre>from data_recorder import runs
 
@@ -476,7 +485,8 @@ with runs.record("pick cell", kind="dev") as run:
 runs.events("grasp", where={"outcome": "fail"})                         # sidecars only, never the streams
 runs.query("grasp", where={"outcome": "fail"}, pad_s=2)                # Clip(event, start, end, messages) per match
 runs.load(window=(t0, t1), topics=["/joints/q"], fidelity="best")       # t0, t1 in s on the log clock; Message(run_id, topic, t, value, tier), in t order
-runs.chunks(path)                                                         # Chunk(path, t_start, t_end, closed)</pre>
+runs.chunks(path)                                                         # Chunk(path, t_start, t_end, closed, topics, events)
+runs.gaps(window)                                                         # Gap(start, end, reason, run_id, chunk)</pre>
 
 <h2>Proof</h2>
 <p><b>Tests first.</b> <code>tests/test_run_chunks_events.py</code> was written before the code; the oracle in it is the stock
@@ -498,19 +508,25 @@ FAILED tests/test_run_chunks_events.py::test_low_fidelity_thins_each_topic_but_n
 FAILED tests/test_run_chunks_events.py::test_load_falls_back_to_low_rate_where_full_rate_is_gone
 13 failed in 2.80s
 </pre>
-<p>Green after:</p><pre>15 passed in 9.92s
+<p>Green after:</p><pre>19 passed, 4 warnings in 6.84s
 </pre>
 <p><b>The tests bite.</b> Each mutation of <code>runs.py</code> below must turn the suite red. The first run left
-"no global order" alive, so a test for two robots recording at once was added:</p><pre>CAUGHT  no time chunks: 1 failed in 2.31s
-CAUGHT  no fallback filtering: 1 failed, 13 passed in 8.57s
-CAUGHT  exclusive window end: 1 failed, 6 passed in 3.63s
-CAUGHT  open every chunk: 1 failed, 8 passed in 3.62s
-CAUGHT  no thinning: 1 failed, 12 passed in 8.10s
-CAUGHT  sidecar ignored: 1 failed, 3 passed in 1.93s
-CAUGHT  no global order (chain): 1 failed, 7 passed in 2.86s
-CAUGHT  retired chunk crashes chunks(): 1 failed, 14 passed in 6.12s
-CAUGHT  retired chunk crashes read_messages(): 1 failed, 14 passed in 7.22s
-CAUGHT  crashed chunk dropped: 1 failed, 10 passed in 11.04s
+"no global order" alive, so a test for two robots recording at once was added:</p><pre>CAUGHT  no time chunks: 1 failed in 2.15s
+CAUGHT  no fallback filtering: 1 failed, 13 passed, 2 warnings in 9.99s
+CAUGHT  exclusive window end: 1 failed, 6 passed, 1 warning in 4.56s
+CAUGHT  open every chunk: 1 failed, 8 passed, 2 warnings in 5.14s
+CAUGHT  no thinning: 1 failed, 12 passed, 2 warnings in 9.13s
+CAUGHT  sidecar ignored: 1 failed, 3 passed in 2.38s
+CAUGHT  no global order (chain): 1 failed, 7 passed, 2 warnings in 3.82s
+CAUGHT  retired chunk crashes chunks(): 1 failed, 14 passed, 3 warnings in 10.36s
+CAUGHT  retired chunk crashes read_messages(): 1 failed, 14 passed, 4 warnings in 8.95s
+CAUGHT  gaps never warn: 1 failed, 15 passed in 8.59s
+CAUGHT  chunk edges counted as gaps: 1 failed, 14 passed, 8 warnings in 8.30s
+CAUGHT  chunks.jsonl ignored: 1 failed, 14 passed, 4 warnings in 10.24s
+CAUGHT  no chunk summary: 1 failed, 17 passed, 4 warnings in 8.98s
+CAUGHT  crashed chunk dropped: 1 failed, 10 passed, 2 warnings in 6.67s
+cted
+exit=0
 </pre>
 <p><b>Nothing downstream broke.</b> The consumers' own suites, run against this checkout:</p><pre>storage-monitor  tests/test_robot_runs.py   31 passed in 109.85s   (its stdlib run.json reader, cross-checked against data_recorder.runs.catalog())
 robot_dashboards tests/test_dashboard.py    10 passed in 18.30s    (imports data_recorder from this checkout: /home/bam/bam_ws/src/core/data_recorder/src)
@@ -558,6 +574,10 @@ string labels for <code>select_windows()</code>.</li>
 is what makes the fallback cover real rigs. The tier field and the loader are ready for it.</li>
 <li><b>Not done:</b> absolute-window stitching across runs that log a run-relative <code>t</code> (from 0). Those runs stitch
 by event only. Log epoch time, the default, for absolute windows.</li>
+<li><b>Accepted, reader half built:</b> the Storage Monitor's draft run/1.2 (chunk-by-chunk retirement). <code>gaps()</code>
+reads its <code>chunks.jsonl</code> and names a hole <code>retired</code> or <code>offsite</code>. The writer half (what may be
+deleted, in what order) is the Storage Monitor's to build.</li>
+<li><b>Planned, next leg:</b> the always-on 2 Hz log and the fault ring as MCAP run folders (PEP 0001, "Not in this PEP").</li>
 <li><b>Not done:</b> an index across runs. <code>events()</code> reads one small sidecar per run. At thousands of runs, a
 catalog-level index is the next step (idea queue on the track).</li>
 </ul>

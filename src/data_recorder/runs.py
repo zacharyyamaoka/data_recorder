@@ -51,6 +51,10 @@ EVENTS_TOPIC = "/events"
 EVENT_TYPE = "data_recorder/Event"
 EVENTS_FILE = "events.jsonl"
 TIERS = ("full", "low")
+CHUNK_STATES_FILE = "chunks.jsonl"  # draft run/1.2: storage-monitor / uploader append {"path", "state": local|uploaded|deleted}
+# WHY ~1 MiB MCAP chunks inside each 60 s file: they are the seek unit (a ±2 s read decompresses ~1 MiB, not the
+# minute); the mcap default, pinned so a library change can't silently make windows read whole files.
+MCAP_CHUNK_BYTES = 1024 * 1024
 # WHY /archive/datasets/runs, not /archive/runs: /archive itself is root-owned (a sudo step for every machine), datasets/ is
 # the user's, on the same ZFS bulk drive, next to the existing recorder output (bam_rig/recorder). Amended 2026-11-30.
 DEFAULT_ROOT = "/archive/datasets/runs"
@@ -159,6 +163,8 @@ class Run:
         self._chunk_s = CHUNK_S
         self._chunk_index: int | None = None
         self._spans: dict[str, list[float]] = {}  # shard name -> [t_start, t_end] of what it holds
+        self._topic_counts: dict[str, dict[str, int]] = {}  # shard name -> topic -> messages (the chunk summary)
+        self._event_counts: dict[str, dict[str, int]] = {}  # shard name -> event name -> events
         self._shards: list[Path] = []
         self._handle = None
         self._writer: Writer | None = None
@@ -193,7 +199,7 @@ class Run:
     def _start_shard(self, shard: Path) -> None:
         self._shards.append(shard)
         self._handle = open(shard, "wb")
-        self._writer = Writer(self._handle, compression=CompressionType.ZSTD)
+        self._writer = Writer(self._handle, compression=CompressionType.ZSTD, chunk_size=MCAP_CHUNK_BYTES)
         self._writer.start(profile="", library=PRODUCER)
         self._schemas, self._channels = {}, {}
         self._shard_bytes = 0
@@ -236,6 +242,8 @@ class Run:
         record = {"_type": EVENT_TYPE, "name": str(name), "start": start, "end": stop, "fields": plain}
         self._write(EVENTS_TOPIC, record, start)
         chunk = self._shards[-1].name
+        counts = self._event_counts.setdefault(chunk, {})
+        counts[str(name)] = counts.get(str(name), 0) + 1
         line = {"name": str(name), "start": start, "end": stop, "fields": plain, "chunk": chunk}
         # WHY append + flush per event: the sidecar is the query index and must survive the same crash the MCAP does.
         with open(self.path / EVENTS_FILE, "a") as handle:
@@ -252,6 +260,8 @@ class Run:
             self._chunk_index = chunk
         span = self._spans.setdefault(self._shards[-1].name, [seconds, seconds])
         span[0], span[1] = min(span[0], seconds), max(span[1], seconds)
+        topic_counts = self._topic_counts.setdefault(self._shards[-1].name, {})
+        topic_counts[topic] = topic_counts.get(topic, 0) + 1
         tree = _plain(value)
         type_name = _type_name(tree) if isinstance(tree, Mapping) else _type_name(value)
         key = f"{topic}\0{type_name}"
@@ -312,6 +322,9 @@ class Run:
             entry: dict[str, Any] = {"path": p.name, "bytes": p.stat().st_size, "format": "mcap"}
             if p.name in self._spans:  # run/1.1: the chunk's log-time span, so readers never open it to find out
                 entry["t_start"], entry["t_end"] = self._spans[p.name]
+                # the chunk summary: what an uploader or pool catalog asks instead of reading messages
+                entry["topics"] = dict(self._topic_counts.get(p.name, {}))
+                entry["events"] = dict(self._event_counts.get(p.name, {}))
             files.append(entry)
         for extra in sorted(self.path.rglob("*")):
             if extra.is_file() and extra.suffix != ".mcap" and extra.name not in ("run.json", "run.json.tmp"):
@@ -484,6 +497,29 @@ class Chunk:
     closed: bool
     run_id: str = ""
     tier: str = "full"
+    present: bool = True  # False: listed in run.json but not on disk (retired, offsite, or not in this cache)
+    topics: Mapping[str, int] | None = None  # messages per topic, from run.json (run/1.1, closed runs)
+    events: Mapping[str, int] | None = None  # events per name, likewise
+
+
+@dataclasses.dataclass(frozen=True)
+class Gap:
+    """Part of an asked-for window with no data here. `reason`: "unrecorded" (no run covers it), "missing" (a listed
+    chunk is not on disk: not in this cache), "retired" (storage-monitor deleted it), "offsite" (uploaded, not local)."""
+
+    start: float
+    end: float
+    reason: str
+    run_id: str | None = None
+    chunk: str | None = None
+
+
+class GapWarning(UserWarning):
+    """`load()` read a window that is not all here; the message lists every `Gap`."""
+
+
+class GapError(LookupError):
+    """`load(on_gap="raise")` met a window that is not all here."""
 
 
 class Message(tuple):
@@ -513,6 +549,7 @@ class Clip:
     start: float
     end: float
     messages: list[Message]
+    gaps: list[Gap] = dataclasses.field(default_factory=list)
 
 
 def _manifest(path: Path) -> dict[str, Any]:
@@ -550,9 +587,12 @@ def _stream_records(shard: Path) -> Iterator[tuple[str, int, bytes]]:
             return
 
 
-def chunks(path: str | os.PathLike[str]) -> list[Chunk]:
+def chunks(path: str | os.PathLike[str], include_missing: bool = False) -> list[Chunk]:
     """The run's MCAP files in order, each with the log-time span it holds. Spans come from run.json (run/1.1, closed),
-    else the file's footer statistics, else (the crashed last chunk) a scan of it. Empty files are left out."""
+    else the file's footer statistics, else (the crashed last chunk) a scan of it. Empty files are left out.
+
+    A chunk run.json lists but the disk lacks (retired, offsite, a partial cache) is left out too, unless
+    `include_missing`: then it is listed with `present=False` when run.json gives its span."""
     path = Path(path)
     manifest = _manifest(path)
     listed = {f["path"]: f for f in manifest.get("files", []) if f.get("format") == "mcap"}
@@ -561,10 +601,15 @@ def chunks(path: str | os.PathLike[str]) -> list[Chunk]:
     found = []
     for shard in _shard_paths(path, manifest):
         entry = listed.get(shard.name, {})
-        if not shard.exists():  # retired after close (draft run/1.2) or never written: a gap, not an error
+        spanned = "t_start" in entry and "t_end" in entry
+        summary = {"topics": entry.get("topics"), "events": entry.get("events")}
+        if not shard.exists():  # retired after close (draft run/1.2), offsite, or not in this cache: a gap
+            if include_missing and spanned:
+                found.append(Chunk(shard, float(entry["t_start"]), float(entry["t_end"]), True, run_id, tier,
+                                   present=False, **summary))
             continue
-        if "t_start" in entry and "t_end" in entry:
-            found.append(Chunk(shard, float(entry["t_start"]), float(entry["t_end"]), True, run_id, tier))
+        if spanned:
+            found.append(Chunk(shard, float(entry["t_start"]), float(entry["t_end"]), True, run_id, tier, **summary))
             continue
         if _is_closed(shard):
             with open(shard, "rb") as handle:
@@ -703,22 +748,44 @@ def _covered(t: float, spans: list[tuple[float, float]]) -> bool:
     return any(a <= t <= b for a, b in spans)
 
 
-def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str = "best") -> Iterator[Message]:
+def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str = "best",
+         on_gap: str = "warn") -> Iterator[Message]:
     """Every message in `window` (`(start, end)` s inclusive, a RecordingRef, or None for all) on `topics` (None = all)
     across `runs` (None = the catalog), as one stream in `t` order: stitched across chunks and runs, crashed runs
     included, opening only the chunks the window touches.
 
     `fidelity`: "full" or "low" reads that tier only; "best" reads full-tier runs and fills in from low-tier runs only
     where no full-tier run covers that topic at that time (a full run covers its first-to-last message span).
+
+    `on_gap`: a window that is not all here (`gaps()`) is never an empty success. "warn" (default) emits one
+    GapWarning listing the gaps and yields what is here; "raise" raises GapError before yielding; "ignore" is silent.
+    Nothing is ever invented for a gap.
     """
     if fidelity not in ("best", *TIERS):
         raise ValueError(f"fidelity must be 'best', 'full' or 'low', got {fidelity!r}")
+    if on_gap not in ("warn", "raise", "ignore"):
+        raise ValueError(f"on_gap must be 'warn', 'raise' or 'ignore', got {on_gap!r}")
     start, end = _span(window)
+    selected = _select(runs)
+    if on_gap != "ignore":
+        holes = gaps(window, runs=selected, fidelity=fidelity)
+        if holes:
+            text = "; ".join(f"{g.reason} {g.start:.3f}-{g.end:.3f}" + (f" ({g.run_id} {g.chunk})" if g.chunk else "")
+                             for g in holes)
+            if on_gap == "raise":
+                raise GapError(f"window not all here: {text}")
+            import warnings
+
+            warnings.warn(f"window not all here: {text}", GapWarning, stacklevel=2)
+    yield from _load(start, end, topics, selected, fidelity)
+
+
+def _load(start: float, end: float, topics: Any, selected: list[Path], fidelity: str) -> Iterator[Message]:
     wanted = None if topics is None else ({topics} if isinstance(topics, str) else set(topics))
     picked: list[Chunk] = []
     coverage: dict[str, list[tuple[float, float]]] = {}  # full-tier run spans per topic, for "best"
     full_runs: list[list[Chunk]] = []
-    for path in _select(runs):
+    for path in selected:
         run_chunks = chunks(path)
         if not run_chunks:
             continue
@@ -789,5 +856,71 @@ def query(name: str, where: Mapping[str, Any] | None = None, pad_s: Any = 0.0, t
     clips = []
     for event in events(name, where, runs):
         start, end = event.start - before, event.end + after
-        clips.append(Clip(event, start, end, list(load((start, end), topics, [event.path], fidelity))))
+        clips.append(Clip(event, start, end, list(load((start, end), topics, [event.path], fidelity, on_gap="ignore")),
+                          gaps((start, end), runs=[event.path], fidelity=fidelity)))
     return clips
+
+
+def _chunk_states(path: Path) -> dict[str, str]:
+    """The last state per chunk in `chunks.jsonl` (draft run/1.2; written by storage-monitor and the uploader)."""
+    states: dict[str, str] = {}
+    sidecar = path / CHUNK_STATES_FILE
+    if sidecar.is_file():
+        for line in sidecar.read_text().splitlines():
+            try:
+                row = json.loads(line)
+                states[str(row["path"])] = str(row["state"])
+            except (ValueError, KeyError, TypeError):
+                continue
+    return states
+
+
+def gaps(window: Any, runs: Any = None, fidelity: str = "best") -> list[Gap]:
+    """The parts of `window` with no data here, in time order: chunks run.json lists but the disk lacks (reason
+    "missing", or "retired"/"offsite" from chunks.jsonl) and stretches no run covers ("unrecorded", only for a bounded
+    window). Inside one run, chunk edges are not gaps: each chunk is taken to run until the next one starts.
+    A missing chunk that another present run (or the low tier, for "best") covers is not a gap."""
+    start, end = _span(window)
+    present: list[tuple[float, float]] = []
+    missing: list[Gap] = []
+    for path in _select(runs):
+        run_chunks = chunks(path, include_missing=True)
+        if not run_chunks or (fidelity != "best" and run_chunks[0].tier != fidelity):
+            continue
+        states = _chunk_states(path)
+        for index, chunk in enumerate(run_chunks):
+            # WHY tile a run: a 50 Hz stream ends one chunk at 59.98 s and starts the next at 60.00 s; that is no gap.
+            stop = run_chunks[index + 1].t_start if index + 1 < len(run_chunks) else chunk.t_end
+            stop = max(stop, chunk.t_end)
+            if chunk.present:
+                present.append((chunk.t_start, stop))
+            else:
+                state = states.get(chunk.path.name)
+                reason = {"deleted": "retired", "uploaded": "offsite"}.get(state or "", "missing")
+                missing.append(Gap(chunk.t_start, stop, reason, chunk.run_id, chunk.path.name))
+    covered = _merge_intervals(present)
+    found: list[Gap] = []
+    for gap in missing:
+        for a, b in _subtract([(max(gap.start, start), min(gap.end, end))], covered):
+            found.append(dataclasses.replace(gap, start=a, end=b))
+    if not (math.isinf(start) or math.isinf(end)):
+        known = _merge_intervals(present + [(g.start, g.end) for g in missing])
+        found += [Gap(a, b, "unrecorded") for a, b in _subtract([(start, end)], known)]
+    return sorted(found, key=lambda g: (g.start, g.run_id or ""))
+
+
+def _subtract(spans: list[tuple[float, float]], holes: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """`spans` minus `holes` (both closed intervals); zero-length leftovers are dropped."""
+    result = [(a, b) for a, b in spans if b > a]
+    for h0, h1 in holes:
+        next_result = []
+        for a, b in result:
+            if h1 <= a or h0 >= b:
+                next_result.append((a, b))
+                continue
+            if a < h0:
+                next_result.append((a, h0))
+            if h1 < b:
+                next_result.append((h1, b))
+        result = next_result
+    return result

@@ -271,3 +271,75 @@ def test_a_retired_chunk_is_a_gap_not_an_error(root: Path):
     assert [c.path.name for c in runs.chunks(run.path)] == ["run.0001.mcap", "run.0003.mcap"]
     assert [e.chunk for e in runs.events(runs=[run.path])] == ["run.0002.mcap"]
     assert {int(t - T0) // 60 for topic, t, _ in runs.read_messages(run.path)} == {0, 2}
+    window = (T0 + 50.0, T0 + 130.0)
+    assert [g.reason for g in runs.gaps(window, runs=[run.path])] == ["missing"]
+    with open(run.path / "chunks.jsonl", "a") as states:  # draft run/1.2: storage-monitor says why it is gone
+        states.write(json.dumps({"path": "run.0002.mcap", "state": "uploaded"}) + "\n")
+    assert [g.reason for g in runs.gaps(window, runs=[run.path])] == ["offsite"]
+    with open(run.path / "chunks.jsonl", "a") as states:
+        states.write(json.dumps({"path": "run.0002.mcap", "state": "deleted"}) + "\n")
+    assert [(g.reason, g.chunk) for g in runs.gaps(window, runs=[run.path])] == [("retired", "run.0002.mcap")]
+
+
+# ---------------------------------------------------------------- 5. partial caches and gaps say so (the downloader's case)
+
+
+def partial_cache(run: runs.Run, keep: set[str]) -> None:
+    """What the downloader leaves: run.json and events.jsonl intact, only the chunks a query needed."""
+    for shard in run.path.glob("run.*.mcap"):
+        if shard.name not in keep:
+            shard.unlink()
+
+
+def test_a_partial_cache_reports_its_missing_chunks(root: Path):
+    run = seed("cached", T0, 180.0, [(30.0, "fail"), (90.0, "fail"), (150.0, "ok")])
+    partial_cache(run, {"run.0001.mcap", "run.0003.mcap"})
+    clips = runs.query("grasp", where={"outcome": "fail"}, pad_s=2.0, topics=["/joints/q"])
+    assert [c.event.start for c in clips] == [T0 + 30.0, T0 + 90.0]  # the event index survives the missing chunk
+    assert clips[0].gaps == [] and len(clips[0].messages) == 201
+    assert clips[1].messages == []
+    (gap,) = clips[1].gaps
+    assert (gap.reason, gap.chunk, gap.run_id) == ("missing", "run.0002.mcap", run.run_id)
+    assert (gap.start, gap.end) == (T0 + 88.0, T0 + 92.0)  # clipped to the window asked for
+    with pytest.warns(runs.GapWarning, match="run.0002.mcap"):
+        got = list(runs.load(window=(T0 + 50.0, T0 + 130.0), runs=[run.path], topics=["/joints/q"]))
+    assert as_rows(got) == oracle([run.path], T0 + 50.0, T0 + 130.0, {"/joints/q"})  # nothing invented
+    with pytest.raises(runs.GapError):
+        list(runs.load(window=(T0 + 50.0, T0 + 130.0), runs=[run.path], on_gap="raise"))
+    missing = [c for c in runs.chunks(run.path, include_missing=True) if not c.present]
+    assert [c.path.name for c in missing] == ["run.0002.mcap"]
+
+
+def test_a_window_with_no_data_says_so_instead_of_returning_empty(root: Path):
+    seed("early", T0, 70.0, [])
+    window = (T0 + 1000.0, T0 + 1010.0)
+    assert [(g.reason, g.start, g.end) for g in runs.gaps(window)] == [("unrecorded", *window)]
+    with pytest.warns(runs.GapWarning, match="unrecorded"):
+        assert list(runs.load(window=window)) == []
+    # a window that is fully covered reports nothing; chunk edges inside one run are not gaps
+    assert runs.gaps((T0 + 10.0, T0 + 65.0)) == []
+
+
+def test_each_chunk_carries_a_summary_of_what_is_in_it(root: Path):
+    run = seed("summary", T0, 130.0, [(10.0, "ok"), (20.0, "fail"), (70.0, "fail")])
+    manifest = json.loads((run.path / "run.json").read_text())
+    for entry in [f for f in manifest["files"] if f["format"] == "mcap"]:
+        counts: dict[str, int] = {}
+        with open(run.path / entry["path"], "rb") as handle:
+            for _, channel, message in make_reader(handle).iter_messages():
+                counts[channel.topic] = counts.get(channel.topic, 0) + 1
+        assert entry["topics"] == counts
+    assert [f.get("events") for f in manifest["files"] if f["format"] == "mcap"] == [{"grasp": 2}, {"grasp": 1}, {}]
+    first = runs.chunks(run.path)[0]
+    assert first.topics["/joints/q"] == 3000 and first.events == {"grasp": 2}
+
+
+def test_mcap_chunks_inside_a_file_stay_about_1_mib(root: Path):
+    """Seek precision inside a 60 s file comes from MCAP's own ~1 MiB chunks (the research note's three levels)."""
+    with runs.record("heavy") as run:
+        for step in range(60):
+            run.log("/blob", {"payload": os.urandom(50_000).hex()}, t=T0 + step)  # ~6 MB in one minute
+    (only,) = runs.chunks(run.path)
+    with open(only.path, "rb") as handle:
+        indexes = make_reader(handle).get_summary().chunk_indexes
+    assert len(indexes) >= 4 and max(i.uncompressed_size for i in indexes) < 2 * 1024 * 1024
