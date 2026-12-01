@@ -157,7 +157,8 @@ def ledger_table() -> str:
 
 
 def read(path: Path) -> str:
-    return html.escape(path.read_text()) if path.is_file() else "(not captured)"
+    # WHY ~ for the home directory: the page is also copied into the track's box, whose pages may be public
+    return html.escape(path.read_text().replace(str(Path.home()), "~")) if path.is_file() else "(not captured)"
 
 
 def build(out: Path, evidence: Path) -> None:
@@ -222,7 +223,11 @@ table.gates th{{font-size:11px;writing-mode:vertical-rl;transform:rotate(180deg)
 <p class="verdict"><b>Runs are now cut into 60 s chunks, events are logged in the data with a sidecar index, and
 <code>load()</code> / <code>query()</code> stitch any window across chunks, runs and fidelity tiers — crashed runs included.</b>
 Landed on data_recorder <code>main</code>; the contract went first and alone (<code>f0ba577</code>). Schema string unchanged, so
-storage-monitor and the robot dashboard keep working (their suites pass against it).</p>
+storage-monitor and the robot dashboard keep working (their suites pass against it).<br>
+<b>Day 2 (2026-12-01):</b> main @ <code>501d57b</code> is <b>admissible on the track's ruler v2</b>, all 11 gates:
+<code>log()</code> p99.9 80 µs, worst call 2.5 ms, a crash loses 0.0 s, and the "failed grasps ± 2 s" query takes 841 ms
+(2,417 ms the day before; the goal is 250 ms). The stall gate's max check is noisy on this host: S009 failed it in one
+scoring and passed in the next.</p>
 
 <div class="kpis">
 <div class="kpi"><b>{p50} ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>

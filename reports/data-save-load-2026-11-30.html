@@ -29,11 +29,15 @@ table.gates th{font-size:11px;writing-mode:vertical-rl;transform:rotate(180deg);
 <p class="verdict"><b>Runs are now cut into 60 s chunks, events are logged in the data with a sidecar index, and
 <code>load()</code> / <code>query()</code> stitch any window across chunks, runs and fidelity tiers — crashed runs included.</b>
 Landed on data_recorder <code>main</code>; the contract went first and alone (<code>f0ba577</code>). Schema string unchanged, so
-storage-monitor and the robot dashboard keep working (their suites pass against it).</p>
+storage-monitor and the robot dashboard keep working (their suites pass against it).<br>
+<b>Day 2 (2026-12-01):</b> main @ <code>501d57b</code> is <b>admissible on the track's ruler v2</b>, all 11 gates:
+<code>log()</code> p99.9 80 µs, worst call 2.5 ms, a crash loses 0.0 s, and the "failed grasps ± 2 s" query takes 841 ms
+(2,417 ms the day before; the goal is 250 ms). The stall gate's max check is noisy on this host: S009 failed it in one
+scoring and passed in the next.</p>
 
 <div class="kpis">
-<div class="kpi"><b>35 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
-<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (85 ms)</span></div>
+<div class="kpi"><b>41 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
+<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (114 ms)</span></div>
 <div class="kpi"><b>6001 full · 200 low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
 <div class="kpi"><b>15 / 15</b><span>mutants caught by the new tests</span></div>
 </div>
@@ -556,7 +560,7 @@ Re-scored as S004, it is the <b>first admissible solution: 9/9 gates, query p50 
 (15 clips, 4 topics plus a camera stream), against 10,153 ms for the naive full-scan reference. The target is 250 ms
 (goal G1, due Dec 2).</p>
 <p><b>Nothing downstream broke.</b> The consumers' own suites, run against this checkout:</p><pre>storage-monitor  tests/test_robot_runs.py   31 passed in 109.85s   (its stdlib run.json reader, cross-checked against data_recorder.runs.catalog())
-robot_dashboards tests/test_dashboard.py    10 passed in 18.30s    (imports data_recorder from this checkout: /home/bam/bam_ws/src/core/data_recorder/src)
+robot_dashboards tests/test_dashboard.py    10 passed in 18.30s    (imports data_recorder from this checkout: ~/bam_ws/src/core/data_recorder/src)
 </pre>
 <p><b>The whole data_recorder suite</b>, file by file:</p><pre>tests/test_acceptance.py: 15 passed in 5.27s
 tests/test_live.py: 9 passed, 2 warnings in 19.46s
