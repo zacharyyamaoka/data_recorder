@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 
 from data_recorder import live, runs
-from rrd_oracle import _rerun_cli, rrd_rows
+from data_recorder.sinks import _rerun_cli  # WHY the real binary: the venv launcher orphans it on terminate (leaked 14 receivers)
+from rrd_oracle import rrd_rows
 
 
 @pytest.fixture
