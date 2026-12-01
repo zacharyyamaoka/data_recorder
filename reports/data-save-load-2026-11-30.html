@@ -1,0 +1,564 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Data Save/Load — chunks, events, any window</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1d1d1b;--muted:#6b6a64;--line:#dedbd2;--card:#fff;--chunk:#5b7fb8;--low:#b9b3a3;--fail:#c0392b;--ok:#2e8b57;--win:#f3c86b;--clip:#c0392b}
+@media (prefers-color-scheme:dark){:root{--bg:#17171a;--fg:#ececea;--muted:#a3a29b;--line:#34343a;--card:#1f1f23;--chunk:#7d9fd6;--low:#6c675c;--win:#8a6d2a}}
+body{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;max-width:1040px;margin:0 auto;padding:24px 16px}
+h1{font-size:24px;margin:0 0 4px} h2{font-size:18px;margin-top:32px;border-bottom:1px solid var(--line);padding-bottom:4px}
+.verdict{font-size:17px;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:14px 0}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px} .kpi b{font-size:22px;display:block}
+.kpi span{color:var(--muted);font-size:13px}
+table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid var(--line);padding:4px 8px;text-align:left;font-size:14px}
+pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;overflow-x:auto;font-size:12.5px}
+code{font-size:13px} .muted{color:var(--muted)}
+svg.timeline{width:100%;height:auto} .grid{stroke:var(--line)} .tick{fill:var(--muted);font-size:11px;text-anchor:middle}
+.lane{fill:var(--fg);font-size:13px} .label{fill:var(--muted);font-size:12px}
+.chunk{fill:var(--chunk);opacity:.85;stroke:var(--bg);stroke-width:1} .chunk.low{fill:var(--low)}
+.window{fill:var(--win);opacity:.25} .clip{fill:none;stroke:var(--clip);stroke-width:2}
+.ev{stroke-width:2} .ev.fail{stroke:var(--fail)} .ev.ok{stroke:var(--ok)} .ev.full{stroke:var(--chunk);stroke-width:1} .ev.lowtick{stroke:var(--muted)}
+.legend span{display:inline-block;margin-right:14px;font-size:13px} .sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:4px}
+</style></head><body>
+<h1>Data Save/Load — log everything, read any window</h1>
+<p class="muted">data_recorder run/1.1 (PEP 0001) · 2026-11-30 · Claude Opus 5.5 · every number below was measured by this page's builder
+(<code>docs/build_save_load_report.py</code>) on a corpus seeded through the real <code>record()</code> in a temp root.</p>
+
+<p class="verdict"><b>Runs are now cut into 60 s chunks, events are logged in the data with a sidecar index, and
+<code>load()</code> / <code>query()</code> stitch any window across chunks, runs and fidelity tiers — crashed runs included.</b>
+Landed on data_recorder <code>main</code>; the contract went first and alone (<code>f0ba577</code>). Schema string unchanged, so
+storage-monitor and the robot dashboard keep working (their suites pass against it).</p>
+
+<div class="kpis">
+<div class="kpi"><b>117 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
+<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (130 ms)</span></div>
+<div class="kpi"><b>6001 full · 200 low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
+<div class="kpi"><b>10 / 10</b><span>mutants caught by the new tests</span></div>
+</div>
+
+<h2>What one query sees</h2>
+<div class="card"><svg viewBox="0 0 1000 190" class="timeline" role="img" aria-label="Run timeline: chunks, events, query windows">
+<line x1="150.0" y1="18" x2="150.0" y2="168" class="grid"/>
+<text x="150.0" y="12" class="tick">0:00</text>
+<line x1="233.0" y1="18" x2="233.0" y2="168" class="grid"/>
+<text x="233.0" y="12" class="tick">1:00</text>
+<line x1="316.0" y1="18" x2="316.0" y2="168" class="grid"/>
+<text x="316.0" y="12" class="tick">2:00</text>
+<line x1="399.0" y1="18" x2="399.0" y2="168" class="grid"/>
+<text x="399.0" y="12" class="tick">3:00</text>
+<line x1="482.0" y1="18" x2="482.0" y2="168" class="grid"/>
+<text x="482.0" y="12" class="tick">4:00</text>
+<line x1="565.0" y1="18" x2="565.0" y2="168" class="grid"/>
+<text x="565.0" y="12" class="tick">5:00</text>
+<line x1="648.0" y1="18" x2="648.0" y2="168" class="grid"/>
+<text x="648.0" y="12" class="tick">6:00</text>
+<line x1="731.0" y1="18" x2="731.0" y2="168" class="grid"/>
+<text x="731.0" y="12" class="tick">7:00</text>
+<line x1="814.0" y1="18" x2="814.0" y2="168" class="grid"/>
+<text x="814.0" y="12" class="tick">8:00</text>
+<line x1="897.0" y1="18" x2="897.0" y2="168" class="grid"/>
+<text x="897.0" y="12" class="tick">9:00</text>
+<line x1="980.0" y1="18" x2="980.0" y2="168" class="grid"/>
+<text x="980.0" y="12" class="tick">10:00</text>
+<rect x="426.7" y="20" width="221.3" height="146" class="window"/>
+<text x="430.7" y="182" class="label">load(window=3:20–6:00): 6201 messages, stitched</text>
+<text x="8" y="46" class="lane">always-on (low, 2 Hz)</text>
+<rect x="150.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0001.mcap: 0.00–59.50 s</title></rect>
+<rect x="233.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0002.mcap: 60.00–119.50 s</title></rect>
+<rect x="316.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0003.mcap: 120.00–179.50 s</title></rect>
+<rect x="399.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0004.mcap: 180.00–239.50 s</title></rect>
+<rect x="482.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0005.mcap: 240.00–299.50 s</title></rect>
+<rect x="565.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0006.mcap: 300.00–359.50 s</title></rect>
+<rect x="648.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0007.mcap: 360.00–419.50 s</title></rect>
+<rect x="731.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0008.mcap: 420.00–479.50 s</title></rect>
+<rect x="814.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0009.mcap: 480.00–539.50 s</title></rect>
+<rect x="897.0" y="30" width="82.3" height="24" rx="3" class="chunk low"><title>run.0010.mcap: 540.00–599.50 s</title></rect>
+<text x="8" y="92" class="lane">pick session a</text>
+<rect x="191.5" y="76" width="41.5" height="24" rx="3" class="chunk"><title>run.0001.mcap: 30.00–59.99 s</title></rect>
+<rect x="233.0" y="76" width="83.0" height="24" rx="3" class="chunk"><title>run.0002.mcap: 60.00–119.99 s</title></rect>
+<rect x="316.0" y="76" width="83.0" height="24" rx="3" class="chunk"><title>run.0003.mcap: 120.00–179.99 s</title></rect>
+<rect x="399.0" y="76" width="69.2" height="24" rx="3" class="chunk"><title>run.0004.mcap: 180.00–229.99 s</title></rect>
+<line x1="219.2" y1="72" x2="219.2" y2="104" class="ev ok"/>
+<line x1="230.9" y1="72" x2="230.9" y2="104" class="ev fail"/>
+<line x1="357.5" y1="72" x2="357.5" y2="104" class="ev ok"/>
+<line x1="426.7" y1="72" x2="426.7" y2="104" class="ev fail"/>
+<text x="8" y="138" class="lane">pick session b</text>
+<rect x="606.5" y="122" width="41.5" height="24" rx="3" class="chunk"><title>run.0001.mcap: 330.00–359.99 s</title></rect>
+<rect x="648.0" y="122" width="83.0" height="24" rx="3" class="chunk"><title>run.0002.mcap: 360.00–419.99 s</title></rect>
+<rect x="731.0" y="122" width="83.0" height="24" rx="3" class="chunk"><title>run.0003.mcap: 420.00–479.99 s</title></rect>
+<rect x="814.0" y="122" width="83.0" height="24" rx="3" class="chunk"><title>run.0004.mcap: 480.00–539.99 s</title></rect>
+<rect x="897.0" y="122" width="27.7" height="24" rx="3" class="chunk"><title>run.0005.mcap: 540.00–559.99 s</title></rect>
+<line x1="627.2" y1="118" x2="627.2" y2="150" class="ev fail"/>
+<line x1="731.0" y1="118" x2="731.0" y2="150" class="ev ok"/>
+<line x1="883.2" y1="118" x2="883.2" y2="150" class="ev fail"/>
+<rect x="228.2" y="70" width="5.5" height="36" class="clip"><title>failed grasp ± 2 s: 401 messages</title></rect>
+<rect x="423.9" y="70" width="5.5" height="36" class="clip"><title>failed grasp ± 2 s: 401 messages</title></rect>
+<rect x="624.5" y="116" width="5.5" height="36" class="clip"><title>failed grasp ± 2 s: 401 messages</title></rect>
+<rect x="880.4" y="116" width="5.5" height="36" class="clip"><title>failed grasp ± 2 s: 401 messages</title></rect>
+</svg>
+<p class="legend"><span><i class="sw" style="background:var(--chunk)"></i>60 s chunk (full tier)</span>
+<span><i class="sw" style="background:var(--low)"></i>chunk (low tier, 2 Hz)</span>
+<span><i class="sw" style="background:var(--fail)"></i>failed grasp (red box = its ± 2 s clip)</span>
+<span><i class="sw" style="background:var(--ok)"></i>ok grasp</span>
+<span><i class="sw" style="background:var(--win)"></i>the stitched window</span></p></div>
+<p>Session a has 4 chunks, session b 5, the always-on log 10. Chunk edges sit on whole minutes of
+the log clock, so the three lanes line up. Hover a box for its file and span.</p>
+
+<h2>Fidelity fallback in that window</h2>
+<div class="card"><svg viewBox="0 0 1000 70" class="timeline" role="img" aria-label="Tier per message in the window">
+<text x="8" y="26" class="lane">full (100 Hz)</text><text x="8" y="56" class="lane">low (2 Hz)</text>
+<line x1="150.0" y1="12" x2="150.0" y2="34" class="ev full"/>
+<line x1="152.1" y1="12" x2="152.1" y2="34" class="ev full"/>
+<line x1="154.2" y1="12" x2="154.2" y2="34" class="ev full"/>
+<line x1="156.3" y1="12" x2="156.3" y2="34" class="ev full"/>
+<line x1="158.4" y1="12" x2="158.4" y2="34" class="ev full"/>
+<line x1="160.5" y1="12" x2="160.5" y2="34" class="ev full"/>
+<line x1="162.6" y1="12" x2="162.6" y2="34" class="ev full"/>
+<line x1="164.7" y1="12" x2="164.7" y2="34" class="ev full"/>
+<line x1="166.8" y1="12" x2="166.8" y2="34" class="ev full"/>
+<line x1="168.8" y1="12" x2="168.8" y2="34" class="ev full"/>
+<line x1="171.0" y1="12" x2="171.0" y2="34" class="ev full"/>
+<line x1="173.0" y1="12" x2="173.0" y2="34" class="ev full"/>
+<line x1="175.2" y1="12" x2="175.2" y2="34" class="ev full"/>
+<line x1="177.3" y1="12" x2="177.3" y2="34" class="ev full"/>
+<line x1="179.4" y1="12" x2="179.4" y2="34" class="ev full"/>
+<line x1="181.5" y1="12" x2="181.5" y2="34" class="ev full"/>
+<line x1="183.6" y1="12" x2="183.6" y2="34" class="ev full"/>
+<line x1="185.7" y1="12" x2="185.7" y2="34" class="ev full"/>
+<line x1="187.8" y1="12" x2="187.8" y2="34" class="ev full"/>
+<line x1="189.9" y1="12" x2="189.9" y2="34" class="ev full"/>
+<line x1="192.0" y1="12" x2="192.0" y2="34" class="ev full"/>
+<line x1="194.1" y1="12" x2="194.1" y2="34" class="ev full"/>
+<line x1="196.2" y1="12" x2="196.2" y2="34" class="ev full"/>
+<line x1="198.3" y1="12" x2="198.3" y2="34" class="ev full"/>
+<line x1="200.4" y1="12" x2="200.4" y2="34" class="ev full"/>
+<line x1="202.5" y1="12" x2="202.5" y2="34" class="ev full"/>
+<line x1="204.6" y1="12" x2="204.6" y2="34" class="ev full"/>
+<line x1="206.6" y1="12" x2="206.6" y2="34" class="ev full"/>
+<line x1="208.8" y1="12" x2="208.8" y2="34" class="ev full"/>
+<line x1="210.8" y1="12" x2="210.8" y2="34" class="ev full"/>
+<line x1="212.9" y1="12" x2="212.9" y2="34" class="ev full"/>
+<line x1="215.1" y1="12" x2="215.1" y2="34" class="ev full"/>
+<line x1="217.1" y1="12" x2="217.1" y2="34" class="ev full"/>
+<line x1="219.3" y1="12" x2="219.3" y2="34" class="ev full"/>
+<line x1="221.3" y1="12" x2="221.3" y2="34" class="ev full"/>
+<line x1="223.5" y1="12" x2="223.5" y2="34" class="ev full"/>
+<line x1="225.6" y1="12" x2="225.6" y2="34" class="ev full"/>
+<line x1="227.7" y1="12" x2="227.7" y2="34" class="ev full"/>
+<line x1="229.8" y1="12" x2="229.8" y2="34" class="ev full"/>
+<line x1="231.9" y1="12" x2="231.9" y2="34" class="ev full"/>
+<line x1="234.0" y1="12" x2="234.0" y2="34" class="ev full"/>
+<line x1="236.1" y1="12" x2="236.1" y2="34" class="ev full"/>
+<line x1="238.2" y1="12" x2="238.2" y2="34" class="ev full"/>
+<line x1="240.3" y1="12" x2="240.3" y2="34" class="ev full"/>
+<line x1="242.4" y1="12" x2="242.4" y2="34" class="ev full"/>
+<line x1="244.5" y1="12" x2="244.5" y2="34" class="ev full"/>
+<line x1="246.6" y1="12" x2="246.6" y2="34" class="ev full"/>
+<line x1="248.7" y1="12" x2="248.7" y2="34" class="ev full"/>
+<line x1="250.7" y1="12" x2="250.7" y2="34" class="ev full"/>
+<line x1="252.9" y1="12" x2="252.9" y2="34" class="ev full"/>
+<line x1="254.9" y1="12" x2="254.9" y2="34" class="ev full"/>
+<line x1="257.0" y1="12" x2="257.0" y2="34" class="ev full"/>
+<line x1="259.1" y1="12" x2="259.1" y2="34" class="ev full"/>
+<line x1="261.2" y1="12" x2="261.2" y2="34" class="ev full"/>
+<line x1="263.3" y1="12" x2="263.3" y2="34" class="ev full"/>
+<line x1="265.5" y1="12" x2="265.5" y2="34" class="ev full"/>
+<line x1="267.5" y1="12" x2="267.5" y2="34" class="ev full"/>
+<line x1="269.7" y1="12" x2="269.7" y2="34" class="ev full"/>
+<line x1="271.8" y1="12" x2="271.8" y2="34" class="ev full"/>
+<line x1="273.9" y1="12" x2="273.9" y2="34" class="ev full"/>
+<line x1="276.0" y1="12" x2="276.0" y2="34" class="ev full"/>
+<line x1="278.1" y1="12" x2="278.1" y2="34" class="ev full"/>
+<line x1="280.2" y1="12" x2="280.2" y2="34" class="ev full"/>
+<line x1="282.3" y1="12" x2="282.3" y2="34" class="ev full"/>
+<line x1="284.4" y1="12" x2="284.4" y2="34" class="ev full"/>
+<line x1="286.5" y1="12" x2="286.5" y2="34" class="ev full"/>
+<line x1="288.6" y1="12" x2="288.6" y2="34" class="ev full"/>
+<line x1="290.7" y1="12" x2="290.7" y2="34" class="ev full"/>
+<line x1="292.8" y1="12" x2="292.8" y2="34" class="ev full"/>
+<line x1="294.8" y1="12" x2="294.8" y2="34" class="ev full"/>
+<line x1="297.0" y1="12" x2="297.0" y2="34" class="ev full"/>
+<line x1="299.0" y1="12" x2="299.0" y2="34" class="ev full"/>
+<line x1="301.1" y1="12" x2="301.1" y2="34" class="ev full"/>
+<line x1="303.2" y1="12" x2="303.2" y2="34" class="ev full"/>
+<line x1="305.3" y1="12" x2="305.3" y2="34" class="ev full"/>
+<line x1="305.6" y1="42" x2="305.6" y2="64" class="ev lowtick"/>
+<line x1="308.2" y1="42" x2="308.2" y2="64" class="ev lowtick"/>
+<line x1="310.8" y1="42" x2="310.8" y2="64" class="ev lowtick"/>
+<line x1="313.4" y1="42" x2="313.4" y2="64" class="ev lowtick"/>
+<line x1="316.0" y1="42" x2="316.0" y2="64" class="ev lowtick"/>
+<line x1="318.6" y1="42" x2="318.6" y2="64" class="ev lowtick"/>
+<line x1="321.2" y1="42" x2="321.2" y2="64" class="ev lowtick"/>
+<line x1="323.8" y1="42" x2="323.8" y2="64" class="ev lowtick"/>
+<line x1="326.4" y1="42" x2="326.4" y2="64" class="ev lowtick"/>
+<line x1="329.0" y1="42" x2="329.0" y2="64" class="ev lowtick"/>
+<line x1="331.6" y1="42" x2="331.6" y2="64" class="ev lowtick"/>
+<line x1="334.2" y1="42" x2="334.2" y2="64" class="ev lowtick"/>
+<line x1="336.8" y1="42" x2="336.8" y2="64" class="ev lowtick"/>
+<line x1="339.3" y1="42" x2="339.3" y2="64" class="ev lowtick"/>
+<line x1="341.9" y1="42" x2="341.9" y2="64" class="ev lowtick"/>
+<line x1="344.5" y1="42" x2="344.5" y2="64" class="ev lowtick"/>
+<line x1="347.1" y1="42" x2="347.1" y2="64" class="ev lowtick"/>
+<line x1="349.7" y1="42" x2="349.7" y2="64" class="ev lowtick"/>
+<line x1="352.3" y1="42" x2="352.3" y2="64" class="ev lowtick"/>
+<line x1="354.9" y1="42" x2="354.9" y2="64" class="ev lowtick"/>
+<line x1="357.5" y1="42" x2="357.5" y2="64" class="ev lowtick"/>
+<line x1="360.1" y1="42" x2="360.1" y2="64" class="ev lowtick"/>
+<line x1="362.7" y1="42" x2="362.7" y2="64" class="ev lowtick"/>
+<line x1="365.3" y1="42" x2="365.3" y2="64" class="ev lowtick"/>
+<line x1="367.9" y1="42" x2="367.9" y2="64" class="ev lowtick"/>
+<line x1="370.5" y1="42" x2="370.5" y2="64" class="ev lowtick"/>
+<line x1="373.1" y1="42" x2="373.1" y2="64" class="ev lowtick"/>
+<line x1="375.7" y1="42" x2="375.7" y2="64" class="ev lowtick"/>
+<line x1="378.2" y1="42" x2="378.2" y2="64" class="ev lowtick"/>
+<line x1="380.8" y1="42" x2="380.8" y2="64" class="ev lowtick"/>
+<line x1="383.4" y1="42" x2="383.4" y2="64" class="ev lowtick"/>
+<line x1="386.0" y1="42" x2="386.0" y2="64" class="ev lowtick"/>
+<line x1="388.6" y1="42" x2="388.6" y2="64" class="ev lowtick"/>
+<line x1="391.2" y1="42" x2="391.2" y2="64" class="ev lowtick"/>
+<line x1="393.8" y1="42" x2="393.8" y2="64" class="ev lowtick"/>
+<line x1="396.4" y1="42" x2="396.4" y2="64" class="ev lowtick"/>
+<line x1="399.0" y1="42" x2="399.0" y2="64" class="ev lowtick"/>
+<line x1="401.6" y1="42" x2="401.6" y2="64" class="ev lowtick"/>
+<line x1="404.2" y1="42" x2="404.2" y2="64" class="ev lowtick"/>
+<line x1="406.8" y1="42" x2="406.8" y2="64" class="ev lowtick"/>
+<line x1="409.4" y1="42" x2="409.4" y2="64" class="ev lowtick"/>
+<line x1="412.0" y1="42" x2="412.0" y2="64" class="ev lowtick"/>
+<line x1="414.6" y1="42" x2="414.6" y2="64" class="ev lowtick"/>
+<line x1="417.2" y1="42" x2="417.2" y2="64" class="ev lowtick"/>
+<line x1="419.8" y1="42" x2="419.8" y2="64" class="ev lowtick"/>
+<line x1="422.3" y1="42" x2="422.3" y2="64" class="ev lowtick"/>
+<line x1="424.9" y1="42" x2="424.9" y2="64" class="ev lowtick"/>
+<line x1="427.5" y1="42" x2="427.5" y2="64" class="ev lowtick"/>
+<line x1="430.1" y1="42" x2="430.1" y2="64" class="ev lowtick"/>
+<line x1="432.7" y1="42" x2="432.7" y2="64" class="ev lowtick"/>
+<line x1="435.3" y1="42" x2="435.3" y2="64" class="ev lowtick"/>
+<line x1="437.9" y1="42" x2="437.9" y2="64" class="ev lowtick"/>
+<line x1="440.5" y1="42" x2="440.5" y2="64" class="ev lowtick"/>
+<line x1="443.1" y1="42" x2="443.1" y2="64" class="ev lowtick"/>
+<line x1="445.7" y1="42" x2="445.7" y2="64" class="ev lowtick"/>
+<line x1="448.3" y1="42" x2="448.3" y2="64" class="ev lowtick"/>
+<line x1="450.9" y1="42" x2="450.9" y2="64" class="ev lowtick"/>
+<line x1="453.5" y1="42" x2="453.5" y2="64" class="ev lowtick"/>
+<line x1="456.1" y1="42" x2="456.1" y2="64" class="ev lowtick"/>
+<line x1="458.7" y1="42" x2="458.7" y2="64" class="ev lowtick"/>
+<line x1="461.2" y1="42" x2="461.2" y2="64" class="ev lowtick"/>
+<line x1="463.8" y1="42" x2="463.8" y2="64" class="ev lowtick"/>
+<line x1="466.4" y1="42" x2="466.4" y2="64" class="ev lowtick"/>
+<line x1="469.0" y1="42" x2="469.0" y2="64" class="ev lowtick"/>
+<line x1="471.6" y1="42" x2="471.6" y2="64" class="ev lowtick"/>
+<line x1="474.2" y1="42" x2="474.2" y2="64" class="ev lowtick"/>
+<line x1="476.8" y1="42" x2="476.8" y2="64" class="ev lowtick"/>
+<line x1="479.4" y1="42" x2="479.4" y2="64" class="ev lowtick"/>
+<line x1="482.0" y1="42" x2="482.0" y2="64" class="ev lowtick"/>
+<line x1="484.6" y1="42" x2="484.6" y2="64" class="ev lowtick"/>
+<line x1="487.2" y1="42" x2="487.2" y2="64" class="ev lowtick"/>
+<line x1="489.8" y1="42" x2="489.8" y2="64" class="ev lowtick"/>
+<line x1="492.4" y1="42" x2="492.4" y2="64" class="ev lowtick"/>
+<line x1="495.0" y1="42" x2="495.0" y2="64" class="ev lowtick"/>
+<line x1="497.6" y1="42" x2="497.6" y2="64" class="ev lowtick"/>
+<line x1="500.2" y1="42" x2="500.2" y2="64" class="ev lowtick"/>
+<line x1="502.8" y1="42" x2="502.8" y2="64" class="ev lowtick"/>
+<line x1="505.3" y1="42" x2="505.3" y2="64" class="ev lowtick"/>
+<line x1="507.9" y1="42" x2="507.9" y2="64" class="ev lowtick"/>
+<line x1="510.5" y1="42" x2="510.5" y2="64" class="ev lowtick"/>
+<line x1="513.1" y1="42" x2="513.1" y2="64" class="ev lowtick"/>
+<line x1="515.7" y1="42" x2="515.7" y2="64" class="ev lowtick"/>
+<line x1="518.3" y1="42" x2="518.3" y2="64" class="ev lowtick"/>
+<line x1="520.9" y1="42" x2="520.9" y2="64" class="ev lowtick"/>
+<line x1="523.5" y1="42" x2="523.5" y2="64" class="ev lowtick"/>
+<line x1="526.1" y1="42" x2="526.1" y2="64" class="ev lowtick"/>
+<line x1="528.7" y1="42" x2="528.7" y2="64" class="ev lowtick"/>
+<line x1="531.3" y1="42" x2="531.3" y2="64" class="ev lowtick"/>
+<line x1="533.9" y1="42" x2="533.9" y2="64" class="ev lowtick"/>
+<line x1="536.5" y1="42" x2="536.5" y2="64" class="ev lowtick"/>
+<line x1="539.1" y1="42" x2="539.1" y2="64" class="ev lowtick"/>
+<line x1="541.7" y1="42" x2="541.7" y2="64" class="ev lowtick"/>
+<line x1="544.2" y1="42" x2="544.2" y2="64" class="ev lowtick"/>
+<line x1="546.8" y1="42" x2="546.8" y2="64" class="ev lowtick"/>
+<line x1="549.4" y1="42" x2="549.4" y2="64" class="ev lowtick"/>
+<line x1="552.0" y1="42" x2="552.0" y2="64" class="ev lowtick"/>
+<line x1="554.6" y1="42" x2="554.6" y2="64" class="ev lowtick"/>
+<line x1="557.2" y1="42" x2="557.2" y2="64" class="ev lowtick"/>
+<line x1="559.8" y1="42" x2="559.8" y2="64" class="ev lowtick"/>
+<line x1="562.4" y1="42" x2="562.4" y2="64" class="ev lowtick"/>
+<line x1="565.0" y1="42" x2="565.0" y2="64" class="ev lowtick"/>
+<line x1="567.6" y1="42" x2="567.6" y2="64" class="ev lowtick"/>
+<line x1="570.2" y1="42" x2="570.2" y2="64" class="ev lowtick"/>
+<line x1="572.8" y1="42" x2="572.8" y2="64" class="ev lowtick"/>
+<line x1="575.4" y1="42" x2="575.4" y2="64" class="ev lowtick"/>
+<line x1="578.0" y1="42" x2="578.0" y2="64" class="ev lowtick"/>
+<line x1="580.6" y1="42" x2="580.6" y2="64" class="ev lowtick"/>
+<line x1="583.2" y1="42" x2="583.2" y2="64" class="ev lowtick"/>
+<line x1="585.8" y1="42" x2="585.8" y2="64" class="ev lowtick"/>
+<line x1="588.3" y1="42" x2="588.3" y2="64" class="ev lowtick"/>
+<line x1="590.9" y1="42" x2="590.9" y2="64" class="ev lowtick"/>
+<line x1="593.5" y1="42" x2="593.5" y2="64" class="ev lowtick"/>
+<line x1="596.1" y1="42" x2="596.1" y2="64" class="ev lowtick"/>
+<line x1="598.7" y1="42" x2="598.7" y2="64" class="ev lowtick"/>
+<line x1="601.3" y1="42" x2="601.3" y2="64" class="ev lowtick"/>
+<line x1="603.9" y1="42" x2="603.9" y2="64" class="ev lowtick"/>
+<line x1="606.5" y1="42" x2="606.5" y2="64" class="ev lowtick"/>
+<line x1="609.1" y1="42" x2="609.1" y2="64" class="ev lowtick"/>
+<line x1="611.7" y1="42" x2="611.7" y2="64" class="ev lowtick"/>
+<line x1="614.3" y1="42" x2="614.3" y2="64" class="ev lowtick"/>
+<line x1="616.9" y1="42" x2="616.9" y2="64" class="ev lowtick"/>
+<line x1="619.5" y1="42" x2="619.5" y2="64" class="ev lowtick"/>
+<line x1="622.1" y1="42" x2="622.1" y2="64" class="ev lowtick"/>
+<line x1="624.7" y1="42" x2="624.7" y2="64" class="ev lowtick"/>
+<line x1="627.2" y1="42" x2="627.2" y2="64" class="ev lowtick"/>
+<line x1="629.8" y1="42" x2="629.8" y2="64" class="ev lowtick"/>
+<line x1="632.4" y1="42" x2="632.4" y2="64" class="ev lowtick"/>
+<line x1="635.0" y1="42" x2="635.0" y2="64" class="ev lowtick"/>
+<line x1="637.6" y1="42" x2="637.6" y2="64" class="ev lowtick"/>
+<line x1="640.2" y1="42" x2="640.2" y2="64" class="ev lowtick"/>
+<line x1="642.8" y1="42" x2="642.8" y2="64" class="ev lowtick"/>
+<line x1="645.4" y1="42" x2="645.4" y2="64" class="ev lowtick"/>
+<line x1="648.0" y1="42" x2="648.0" y2="64" class="ev lowtick"/>
+<line x1="650.6" y1="42" x2="650.6" y2="64" class="ev lowtick"/>
+<line x1="653.2" y1="42" x2="653.2" y2="64" class="ev lowtick"/>
+<line x1="655.8" y1="42" x2="655.8" y2="64" class="ev lowtick"/>
+<line x1="658.4" y1="42" x2="658.4" y2="64" class="ev lowtick"/>
+<line x1="661.0" y1="42" x2="661.0" y2="64" class="ev lowtick"/>
+<line x1="663.6" y1="42" x2="663.6" y2="64" class="ev lowtick"/>
+<line x1="666.2" y1="42" x2="666.2" y2="64" class="ev lowtick"/>
+<line x1="668.8" y1="42" x2="668.8" y2="64" class="ev lowtick"/>
+<line x1="671.3" y1="42" x2="671.3" y2="64" class="ev lowtick"/>
+<line x1="673.9" y1="42" x2="673.9" y2="64" class="ev lowtick"/>
+<line x1="676.5" y1="42" x2="676.5" y2="64" class="ev lowtick"/>
+<line x1="679.1" y1="42" x2="679.1" y2="64" class="ev lowtick"/>
+<line x1="681.7" y1="42" x2="681.7" y2="64" class="ev lowtick"/>
+<line x1="684.3" y1="42" x2="684.3" y2="64" class="ev lowtick"/>
+<line x1="686.9" y1="42" x2="686.9" y2="64" class="ev lowtick"/>
+<line x1="689.5" y1="42" x2="689.5" y2="64" class="ev lowtick"/>
+<line x1="692.1" y1="42" x2="692.1" y2="64" class="ev lowtick"/>
+<line x1="694.7" y1="42" x2="694.7" y2="64" class="ev lowtick"/>
+<line x1="697.3" y1="42" x2="697.3" y2="64" class="ev lowtick"/>
+<line x1="699.9" y1="42" x2="699.9" y2="64" class="ev lowtick"/>
+<line x1="702.5" y1="42" x2="702.5" y2="64" class="ev lowtick"/>
+<line x1="705.1" y1="42" x2="705.1" y2="64" class="ev lowtick"/>
+<line x1="707.7" y1="42" x2="707.7" y2="64" class="ev lowtick"/>
+<line x1="710.2" y1="42" x2="710.2" y2="64" class="ev lowtick"/>
+<line x1="712.8" y1="42" x2="712.8" y2="64" class="ev lowtick"/>
+<line x1="715.4" y1="42" x2="715.4" y2="64" class="ev lowtick"/>
+<line x1="718.0" y1="42" x2="718.0" y2="64" class="ev lowtick"/>
+<line x1="720.6" y1="42" x2="720.6" y2="64" class="ev lowtick"/>
+<line x1="723.2" y1="42" x2="723.2" y2="64" class="ev lowtick"/>
+<line x1="725.8" y1="42" x2="725.8" y2="64" class="ev lowtick"/>
+<line x1="728.4" y1="42" x2="728.4" y2="64" class="ev lowtick"/>
+<line x1="731.0" y1="42" x2="731.0" y2="64" class="ev lowtick"/>
+<line x1="733.6" y1="42" x2="733.6" y2="64" class="ev lowtick"/>
+<line x1="736.2" y1="42" x2="736.2" y2="64" class="ev lowtick"/>
+<line x1="738.8" y1="42" x2="738.8" y2="64" class="ev lowtick"/>
+<line x1="741.4" y1="42" x2="741.4" y2="64" class="ev lowtick"/>
+<line x1="744.0" y1="42" x2="744.0" y2="64" class="ev lowtick"/>
+<line x1="746.6" y1="42" x2="746.6" y2="64" class="ev lowtick"/>
+<line x1="749.2" y1="42" x2="749.2" y2="64" class="ev lowtick"/>
+<line x1="751.8" y1="42" x2="751.8" y2="64" class="ev lowtick"/>
+<line x1="754.3" y1="42" x2="754.3" y2="64" class="ev lowtick"/>
+<line x1="756.9" y1="42" x2="756.9" y2="64" class="ev lowtick"/>
+<line x1="759.5" y1="42" x2="759.5" y2="64" class="ev lowtick"/>
+<line x1="762.1" y1="42" x2="762.1" y2="64" class="ev lowtick"/>
+<line x1="764.7" y1="42" x2="764.7" y2="64" class="ev lowtick"/>
+<line x1="767.3" y1="42" x2="767.3" y2="64" class="ev lowtick"/>
+<line x1="769.9" y1="42" x2="769.9" y2="64" class="ev lowtick"/>
+<line x1="772.5" y1="42" x2="772.5" y2="64" class="ev lowtick"/>
+<line x1="775.1" y1="42" x2="775.1" y2="64" class="ev lowtick"/>
+<line x1="777.7" y1="42" x2="777.7" y2="64" class="ev lowtick"/>
+<line x1="780.3" y1="42" x2="780.3" y2="64" class="ev lowtick"/>
+<line x1="782.9" y1="42" x2="782.9" y2="64" class="ev lowtick"/>
+<line x1="785.5" y1="42" x2="785.5" y2="64" class="ev lowtick"/>
+<line x1="788.1" y1="42" x2="788.1" y2="64" class="ev lowtick"/>
+<line x1="790.7" y1="42" x2="790.7" y2="64" class="ev lowtick"/>
+<line x1="793.2" y1="42" x2="793.2" y2="64" class="ev lowtick"/>
+<line x1="795.8" y1="42" x2="795.8" y2="64" class="ev lowtick"/>
+<line x1="798.4" y1="42" x2="798.4" y2="64" class="ev lowtick"/>
+<line x1="801.0" y1="42" x2="801.0" y2="64" class="ev lowtick"/>
+<line x1="803.6" y1="42" x2="803.6" y2="64" class="ev lowtick"/>
+<line x1="806.2" y1="42" x2="806.2" y2="64" class="ev lowtick"/>
+<line x1="808.8" y1="42" x2="808.8" y2="64" class="ev lowtick"/>
+<line x1="811.4" y1="42" x2="811.4" y2="64" class="ev lowtick"/>
+<line x1="814.0" y1="42" x2="814.0" y2="64" class="ev lowtick"/>
+<line x1="816.6" y1="42" x2="816.6" y2="64" class="ev lowtick"/>
+<line x1="819.2" y1="42" x2="819.2" y2="64" class="ev lowtick"/>
+<line x1="821.8" y1="42" x2="821.8" y2="64" class="ev lowtick"/>
+<line x1="824.4" y1="12" x2="824.4" y2="34" class="ev full"/>
+<line x1="826.5" y1="12" x2="826.5" y2="34" class="ev full"/>
+<line x1="828.6" y1="12" x2="828.6" y2="34" class="ev full"/>
+<line x1="830.7" y1="12" x2="830.7" y2="34" class="ev full"/>
+<line x1="832.8" y1="12" x2="832.8" y2="34" class="ev full"/>
+<line x1="834.9" y1="12" x2="834.9" y2="34" class="ev full"/>
+<line x1="836.9" y1="12" x2="836.9" y2="34" class="ev full"/>
+<line x1="839.1" y1="12" x2="839.1" y2="34" class="ev full"/>
+<line x1="841.1" y1="12" x2="841.1" y2="34" class="ev full"/>
+<line x1="843.2" y1="12" x2="843.2" y2="34" class="ev full"/>
+<line x1="845.3" y1="12" x2="845.3" y2="34" class="ev full"/>
+<line x1="847.4" y1="12" x2="847.4" y2="34" class="ev full"/>
+<line x1="849.5" y1="12" x2="849.5" y2="34" class="ev full"/>
+<line x1="851.7" y1="12" x2="851.7" y2="34" class="ev full"/>
+<line x1="853.7" y1="12" x2="853.7" y2="34" class="ev full"/>
+<line x1="855.9" y1="12" x2="855.9" y2="34" class="ev full"/>
+<line x1="857.9" y1="12" x2="857.9" y2="34" class="ev full"/>
+<line x1="860.1" y1="12" x2="860.1" y2="34" class="ev full"/>
+<line x1="862.2" y1="12" x2="862.2" y2="34" class="ev full"/>
+<line x1="864.3" y1="12" x2="864.3" y2="34" class="ev full"/>
+<line x1="866.4" y1="12" x2="866.4" y2="34" class="ev full"/>
+<line x1="868.5" y1="12" x2="868.5" y2="34" class="ev full"/>
+<line x1="870.5" y1="12" x2="870.5" y2="34" class="ev full"/>
+<line x1="872.7" y1="12" x2="872.7" y2="34" class="ev full"/>
+<line x1="874.7" y1="12" x2="874.7" y2="34" class="ev full"/>
+<line x1="876.9" y1="12" x2="876.9" y2="34" class="ev full"/>
+<line x1="878.9" y1="12" x2="878.9" y2="34" class="ev full"/>
+<line x1="881.0" y1="12" x2="881.0" y2="34" class="ev full"/>
+<line x1="883.1" y1="12" x2="883.1" y2="34" class="ev full"/>
+<line x1="885.2" y1="12" x2="885.2" y2="34" class="ev full"/>
+<line x1="887.3" y1="12" x2="887.3" y2="34" class="ev full"/>
+<line x1="889.4" y1="12" x2="889.4" y2="34" class="ev full"/>
+<line x1="891.5" y1="12" x2="891.5" y2="34" class="ev full"/>
+<line x1="893.6" y1="12" x2="893.6" y2="34" class="ev full"/>
+<line x1="895.7" y1="12" x2="895.7" y2="34" class="ev full"/>
+<line x1="897.8" y1="12" x2="897.8" y2="34" class="ev full"/>
+<line x1="900.0" y1="12" x2="900.0" y2="34" class="ev full"/>
+<line x1="902.0" y1="12" x2="902.0" y2="34" class="ev full"/>
+<line x1="904.2" y1="12" x2="904.2" y2="34" class="ev full"/>
+<line x1="906.3" y1="12" x2="906.3" y2="34" class="ev full"/>
+<line x1="908.4" y1="12" x2="908.4" y2="34" class="ev full"/>
+<line x1="910.5" y1="12" x2="910.5" y2="34" class="ev full"/>
+<line x1="912.6" y1="12" x2="912.6" y2="34" class="ev full"/>
+<line x1="914.6" y1="12" x2="914.6" y2="34" class="ev full"/>
+<line x1="916.8" y1="12" x2="916.8" y2="34" class="ev full"/>
+<line x1="918.8" y1="12" x2="918.8" y2="34" class="ev full"/>
+<line x1="921.0" y1="12" x2="921.0" y2="34" class="ev full"/>
+<line x1="923.0" y1="12" x2="923.0" y2="34" class="ev full"/>
+<line x1="925.1" y1="12" x2="925.1" y2="34" class="ev full"/>
+<line x1="927.2" y1="12" x2="927.2" y2="34" class="ev full"/>
+<line x1="929.3" y1="12" x2="929.3" y2="34" class="ev full"/>
+<line x1="931.4" y1="12" x2="931.4" y2="34" class="ev full"/>
+<line x1="933.5" y1="12" x2="933.5" y2="34" class="ev full"/>
+<line x1="935.6" y1="12" x2="935.6" y2="34" class="ev full"/>
+<line x1="937.7" y1="12" x2="937.7" y2="34" class="ev full"/>
+<line x1="939.8" y1="12" x2="939.8" y2="34" class="ev full"/>
+<line x1="941.9" y1="12" x2="941.9" y2="34" class="ev full"/>
+<line x1="944.1" y1="12" x2="944.1" y2="34" class="ev full"/>
+<line x1="946.1" y1="12" x2="946.1" y2="34" class="ev full"/>
+<line x1="948.3" y1="12" x2="948.3" y2="34" class="ev full"/>
+<line x1="950.4" y1="12" x2="950.4" y2="34" class="ev full"/>
+<line x1="952.5" y1="12" x2="952.5" y2="34" class="ev full"/>
+<line x1="954.6" y1="12" x2="954.6" y2="34" class="ev full"/>
+<line x1="956.7" y1="12" x2="956.7" y2="34" class="ev full"/>
+<line x1="958.7" y1="12" x2="958.7" y2="34" class="ev full"/>
+<line x1="960.9" y1="12" x2="960.9" y2="34" class="ev full"/>
+<line x1="962.9" y1="12" x2="962.9" y2="34" class="ev full"/>
+<line x1="965.1" y1="12" x2="965.1" y2="34" class="ev full"/>
+<line x1="967.1" y1="12" x2="967.1" y2="34" class="ev full"/>
+<line x1="969.2" y1="12" x2="969.2" y2="34" class="ev full"/>
+<line x1="971.3" y1="12" x2="971.3" y2="34" class="ev full"/>
+<line x1="973.4" y1="12" x2="973.4" y2="34" class="ev full"/>
+<line x1="975.5" y1="12" x2="975.5" y2="34" class="ev full"/>
+<line x1="977.6" y1="12" x2="977.6" y2="34" class="ev full"/>
+<line x1="979.7" y1="12" x2="979.7" y2="34" class="ev full"/>
+</svg></div>
+<p>From 3:20 to 3:50 session a is running, so the window comes from its 100 Hz chunks. Session b starts at 5:30. In the gap
+between them nothing full-rate exists, so <code>load(fidelity="best")</code> fills it from the 2 Hz always-on log, and only there.</p>
+
+<h2>The failed-grasp clips</h2>
+<div class="card"><table><tr><th>run</th><th>event at</th><th>clip</th><th>/joints/q messages</th><th>event in (events.jsonl)</th><th>chunks the clip read</th></tr><tr><td>a</td><td>58.5 s</td><td>56.5 – 60.5 s</td><td>401</td><td>run.0001.mcap</td><td>run.0001.mcap, run.0002.mcap</td></tr><tr><td>a</td><td>200.0 s</td><td>198.0 – 202.0 s</td><td>401</td><td>run.0004.mcap</td><td>run.0004.mcap</td></tr><tr><td>b</td><td>345.0 s</td><td>343.0 – 347.0 s</td><td>401</td><td>run.0001.mcap</td><td>run.0001.mcap</td></tr><tr><td>b</td><td>530.0 s</td><td>528.0 – 532.0 s</td><td>401</td><td>run.0004.mcap</td><td>run.0004.mcap</td></tr></table></div>
+<p>Times are from the first whole minute of the corpus. The first failed grasp, at 58.5 s, sits 1.5 s before a minute edge,
+so its clip reads two chunk files and comes back as one stream (last column, computed from <code>chunks()</code>).</p>
+
+<h2>The API</h2>
+<pre>from data_recorder import runs
+
+with runs.record("pick cell", kind="dev") as run:
+    run.log("/joints/q", {"position": [0.1, 0.2]})
+    run.event("grasp", outcome="fail", object="bottle", force_n=3.2)   # /events in the MCAP + a line in events.jsonl
+
+runs.events("grasp", where={"outcome": "fail"})                         # sidecars only, never the streams
+runs.query("grasp", where={"outcome": "fail"}, pad_s=2)                # Clip(event, start, end, messages) per match
+runs.load(window=(t0, t1), topics=["/joints/q"], fidelity="best")       # t0, t1 in s on the log clock; Message(run_id, topic, t, value, tier), in t order
+runs.chunks(path)                                                         # Chunk(path, t_start, t_end, closed)</pre>
+
+<h2>Proof</h2>
+<p><b>Tests first.</b> <code>tests/test_run_chunks_events.py</code> was written before the code; the oracle in it is the stock
+<code>mcap</code> reader over every shard, never data_recorder's own reader. Red before:</p>
+<pre>tests/test_run_chunks_events.py:56: TypeError
+=========================== short test summary info ============================
+FAILED tests/test_run_chunks_events.py::test_a_run_is_cut_into_aligned_60s_chunks
+FAILED tests/test_run_chunks_events.py::test_sim_time_chunks_by_log_time_not_wall_time
+FAILED tests/test_run_chunks_events.py::test_events_are_in_the_mcap_and_in_the_sidecar
+FAILED tests/test_run_chunks_events.py::test_events_query_never_reads_the_mcap
+FAILED tests/test_run_chunks_events.py::test_events_rebuilt_from_the_mcap_when_the_sidecar_is_gone
+FAILED tests/test_run_chunks_events.py::test_span_events_and_reserved_names
+FAILED tests/test_run_chunks_events.py::test_load_stitches_a_window_across_chunks_and_runs
+FAILED tests/test_run_chunks_events.py::test_load_opens_only_the_chunks_the_window_touches
+FAILED tests/test_run_chunks_events.py::test_query_failed_grasps_plus_minus_2s_across_runs
+FAILED tests/test_run_chunks_events.py::test_a_crashed_run_is_stitched_too - ...
+FAILED tests/test_run_chunks_events.py::test_run_1_folders_still_load - Attri...
+FAILED tests/test_run_chunks_events.py::test_low_fidelity_thins_each_topic_but_never_events
+FAILED tests/test_run_chunks_events.py::test_load_falls_back_to_low_rate_where_full_rate_is_gone
+13 failed in 2.80s
+</pre>
+<p>Green after:</p><pre>15 passed in 9.92s
+</pre>
+<p><b>The tests bite.</b> Each mutation of <code>runs.py</code> below must turn the suite red. The first run left
+"no global order" alive, so a test for two robots recording at once was added:</p><pre>CAUGHT  no time chunks: 1 failed in 2.31s
+CAUGHT  no fallback filtering: 1 failed, 13 passed in 8.57s
+CAUGHT  exclusive window end: 1 failed, 6 passed in 3.63s
+CAUGHT  open every chunk: 1 failed, 8 passed in 3.62s
+CAUGHT  no thinning: 1 failed, 12 passed in 8.10s
+CAUGHT  sidecar ignored: 1 failed, 3 passed in 1.93s
+CAUGHT  no global order (chain): 1 failed, 7 passed in 2.86s
+CAUGHT  retired chunk crashes chunks(): 1 failed, 14 passed in 6.12s
+CAUGHT  retired chunk crashes read_messages(): 1 failed, 14 passed in 7.22s
+CAUGHT  crashed chunk dropped: 1 failed, 10 passed in 11.04s
+</pre>
+<p><b>Nothing downstream broke.</b> The consumers' own suites, run against this checkout:</p><pre>storage-monitor  tests/test_robot_runs.py   31 passed in 109.85s   (its stdlib run.json reader, cross-checked against data_recorder.runs.catalog())
+robot_dashboards tests/test_dashboard.py    10 passed in 18.30s    (imports data_recorder from this checkout: /home/bam/bam_ws/src/core/data_recorder/src)
+</pre>
+<p><b>The whole data_recorder suite</b>, file by file:</p><pre>tests/test_acceptance.py: 15 passed in 8.61s
+tests/test_adapters_acceptance.py: 4 passed, then the machine OOM-killer took test_pick_loop_twin_lands_on_the_one_schema (twice; 52/61 GiB used by other sessions). That file never imports data_recorder.runs.
+tests/test_handeye_view.py: 1 skipped in 0.44s
+tests/test_live.py: 9 passed, 2 warnings in 12.76s
+tests/test_moteus_limits.py: 10 passed in 3.24s
+tests/test_overlay.py: 1 skipped in 0.05s
+tests/test_pick_worlds.py: 6 passed in 52.11s
+tests/test_pointcloud.py: 1 skipped in 0.15s
+tests/test_rack_run_frames.py: 6 passed in 12.40s
+tests/test_rack_run_units.py: 7 passed in 1.38s
+tests/test_recorder_extensions.py: 6 passed in 1.91s
+tests/test_replay_acceptance.py: 2 passed in 6.81s
+tests/test_replay_homing.py: 4 passed in 9.46s
+tests/test_replay_units.py: 3 passed in 4.30s
+tests/test_run_chunks_events.py: 15 passed in 5.94s
+tests/test_run_folder.py: 10 passed in 5.02s
+tests/test_runlink.py: 4 passed in 0.10s
+tests/test_service_limits.py: 2 passed in 3.23s
+tests/test_units.py: 16 passed in 1.97s
+tests/test_viewer.py: 9 passed, 1 skipped in 5.11s
+</pre>
+
+<h2>Decided for you</h2>
+<ul>
+<li><b>run/1.1, not run/2.</b> Storage-monitor equality-checks <code>"schema": "run/1"</code>; a new string would make it skip
+every new run and the disk would fill silently. Everything added is optional. Undo: <code>git revert</code> the PEP commit.</li>
+<li><b>60 s of log time, aligned to whole minutes.</b> rosbag2 splits by duration the same way; one event ± 2 s touches at most
+two files; sims chunk by sim time. One constant, <code>runs.CHUNK_S</code>.</li>
+<li><b>Chunk files are always numbered</b> (<code>run.0001.mcap</code> from the start). The old writer renamed
+<code>run.mcap</code> when a second shard appeared, which races a reader of an open run.</li>
+<li><b>Fallback is per topic, per full run's first-to-last span.</b> A full run that never logged a topic does not hide the
+low tier's copy of it.</li>
+<li><b>Event fields are JSON values, not strings.</b> <code>RunEvent.to_event()</code> turns them into robot_msgs'
+string labels for <code>select_windows()</code>.</li>
+</ul>
+
+<h2>Left, and deliberately not done</h2>
+<ul>
+<li><b>Next:</b> the always-on service still writes its 2 Hz log and its fault ring as <code>.rrd</code> files under
+<code>bam_rig/recorder</code>. Having it write run folders (2 Hz → a low-tier run, the ring → a full-tier <code>fault</code> run)
+is what makes the fallback cover real rigs. The tier field and the loader are ready for it.</li>
+<li><b>Not done:</b> absolute-window stitching across runs that log a run-relative <code>t</code> (from 0). Those runs stitch
+by event only. Log epoch time, the default, for absolute windows.</li>
+<li><b>Not done:</b> an index across runs. <code>events()</code> reads one small sidecar per run. At thousands of runs, a
+catalog-level index is the next step (idea queue on the track).</li>
+</ul>
+</body></html>
