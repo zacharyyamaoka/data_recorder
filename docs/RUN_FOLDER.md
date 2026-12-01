@@ -10,7 +10,8 @@ simpler, centralized all the data."* Proposals: `/home/bam/robot_dashboards/repo
 
 ## Where
 
-- **Root:** `$ROBOT_RUNS_ROOT`, default `/archive/runs` (the ZFS bulk drive; NVMe `/` is for active work only).
+- **Root:** `$ROBOT_RUNS_ROOT`, default `/archive/datasets/runs` (the ZFS bulk drive; NVMe `/` is for active work only).
+  Amended 2026-11-30, before any consumer bound to it: `/archive` itself is root-owned, `/archive/datasets` is the user's.
   More roots may be listed one per line in `~/.config/robot-runs/roots`. Readers scan every root. Writers use the first.
 - **Layout:** `<root>/<YYYY-MM-DD>/<run_id>/` (the UTC date the run started).
 - **`run_id`:** `<YYYYMMDDTHHMMSSZ>-<slug>-<4 hex>`, e.g. `20261130T194201Z-real-play-sine-07-a3f9`. The slug is the
@@ -57,6 +58,13 @@ simpler, centralized all the data."* Proposals: `/home/bam/robot_dashboards/repo
 | `keep` | `true` pins the run: nothing retires it. The dashboard's Keep button and `run.keep()` set it. |
 | `tags` | Free `string → string`. Filters and dashboards read them. |
 | `files` / `bytes_total` | Written at close. While recording, readers sum the folder themselves. |
+
+## The writer
+
+`data_recorder.runs.record()` is the one door (README: *Record a run*). `catalog()` rebuilds the list from disk;
+`update()` is the after-close edit; `read_messages()` reads every shard back. `data-recorder runs` lists and edits from the shell.
+Messages are JSON-encoded with a `jsonschema` schema per type (robot_msgs values via `to_dict()`, so `_type` rides along);
+log time is the `t` the producer passes, in seconds. A shard splits past ~2 GiB of message payload.
 
 ## Who may change what
 

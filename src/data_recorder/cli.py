@@ -1,4 +1,4 @@
-"""`data-recorder run | dump | status | view | import | overlay | handeye-view`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
+"""`data-recorder run | runs | dump | status | view | import | overlay | handeye-view`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
 
 from __future__ import annotations
 
@@ -66,9 +66,45 @@ def main(argv: list[str] | None = None) -> int:
     handeye.add_argument("--stride", type=int, default=3, help="cloud pixel stride in the recording (the numbers use every pixel)")
     handeye.add_argument("--fit-markers", default="20", help="comma-separated marker ids the pose's fit used (default: 20)")
     handeye.add_argument("--no-cloud-metrics", action="store_true", help="log the clouds but skip their (slow) error numbers")
+    runs = commands.add_parser("runs", help="run/1 folders under every root (docs/RUN_FOLDER.md): list, or keep/tag/kind one")
+    runs.add_argument("--kind", default=None, help="list only this kind")
+    runs.add_argument("--json", action="store_true", help="one JSON object per line")
+    runs.add_argument("--limit", type=int, default=30)
+    runs.add_argument("--keep", metavar="RUN_ID", default=None, help="pin this run so nothing retires it")
+    runs.add_argument("--set-kind", nargs=2, metavar=("RUN_ID", "KIND"), default=None, help="change a run's kind")
+    runs.add_argument("--tag", nargs=3, metavar=("RUN_ID", "KEY", "VALUE"), default=None, help="set one tag on a run")
     args = parser.parse_args(argv)
-    return {"run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
+    return {"runs": _runs, "run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
             "handeye-view": _handeye_view}[args.command](args)
+
+
+def _runs(args: argparse.Namespace) -> int:
+    from data_recorder import runs
+
+    entries = list(runs.catalog())
+    target = args.keep or (args.set_kind or args.tag or [None])[0]
+    if target:
+        match = [e for e in entries if e.run_id == target or e.run_id.startswith(target)]
+        if len(match) != 1:
+            print(f"{target}: {len(match)} runs match", file=sys.stderr)
+            return 2
+        manifest = runs.update(match[0].path, keep=True if args.keep else None,
+                               kind=args.set_kind[1] if args.set_kind else None,
+                               tags={args.tag[1]: args.tag[2]} if args.tag else None)
+        print(json.dumps({k: manifest[k] for k in ("run_id", "kind", "keep", "tags")}))
+        return 0
+    shown = [e for e in entries if args.kind in (None, e.kind)][: args.limit]
+    for e in shown:
+        m = e.manifest
+        if args.json:
+            print(json.dumps({**m, "path": str(e.path), "status": e.status, "bytes_on_disk": e.bytes_on_disk}))
+        else:
+            pin = "keep" if m.get("keep") else ""
+            print(f"{m['started_utc'][:19]}  {e.status:9} {m['kind']:11} {m['backend']:7} {e.bytes_on_disk / 1e6:9.1f} MB {pin:4}  "
+                  f"{e.run_id}  {e.path}")
+    if not args.json:
+        print(f"{len(shown)} of {len(entries)} runs under {', '.join(str(r) for r in runs.roots())}", file=sys.stderr)
+    return 0
 
 
 def _handeye_view(args: argparse.Namespace) -> int:

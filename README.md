@@ -44,6 +44,28 @@ sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", 47800))
 
 The other streams (`joints`, `stage`, `flag`, `event`, `fault`, `control`) are listed in the contract.
 
+## Record a run (run/1: one folder per run)
+
+Every run — real, sim, a script, a calibration — goes through one door. It picks the id, the folder, the shards, the git sha
+and the host, and writes `run.json` at open and close. Contract: [docs/RUN_FOLDER.md](docs/RUN_FOLDER.md).
+
+```python
+from data_recorder.runs import record
+
+with record("real-play sine_07", kind="dev", deployment="pendulum_can11", backend="real", tags={"target": "sine_07"}) as run:
+    run.log("/joints/revolute_5", {"position": 0.31}, t=0.01)   # dict, robot_msgs value or numpy array -> JSON in MCAP
+    run.attach("rigs/bam_arm.toml")
+```
+
+It lands in `/archive/datasets/runs/<date>/<run_id>/` (`$ROBOT_RUNS_ROOT` to change). `kind` (dev, fault, evidence,
+calibration, sim) and `keep` decide retention and upload, never the folder. List and pin from the shell:
+
+```bash
+/home/bam/data_recorder/.venv/bin/data-recorder runs
+```
+
+`data-recorder runs --keep <run_id>` pins one; `--tag`, `--set-kind` and `--json` too. Foxglove opens `run.mcap` as is.
+
 ## A sim writes the same schema
 
 ```python

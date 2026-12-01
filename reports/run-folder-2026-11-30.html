@@ -1,0 +1,68 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Run Folder Recorder</title><style>
+:root{--bg:#fbfbfa;--fg:#1d1d1b;--mute:#6b6b66;--card:#fff;--line:#e4e3df;--ok:#1f7a4d}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ecebe7;--mute:#9b9a94;--card:#1f1f1d;--line:#33332f;--ok:#5fc48f}}
+body{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;max-width:980px;margin:0 auto;padding:24px 16px}
+h1{font-size:22px;margin:0 0 4px} h2{font-size:16px;margin:28px 0 8px} .mute{color:var(--mute)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;font-size:12.5px}
+.verdict{border-left:4px solid var(--ok);padding:8px 12px;background:var(--card)} code{font-size:13px}
+</style></head><body>
+<h1>Run folder recorder — <code>record()</code> for run/1</h1>
+<p class="mute">data_recorder · 2026-11-30 · contract docs/RUN_FOLDER.md</p>
+<p class="verdict"><b>Every run now has one door.</b> <code>with record(name, kind=…) as run: run.log(topic, value, t=…)</code>
+makes <code>&lt;root&gt;/&lt;date&gt;/&lt;run_id&gt;/</code> with <code>run.json</code> + <code>run.mcap</code>; the catalog is rebuilt from disk.
+Tests: <b>9 passed (run/1) · 129 passed, 1 skipped overall · 2 pre-existing failures: stale camera-pose fixture (pointcloud.py:147)</b></p>
+<h2>1 · The catalog, from disk (<code>data-recorder runs</code>)</h2><pre>2026-12-01T02:08:41  done      dev         kin           0.0 MB       20261201T020841Z-demo-sine-revolute-5-de48  /archive/datasets/runs/2026-12-01/20261201T020841Z-demo-sine-revolute-5-de48
+1 of 1 runs under /archive/datasets/runs</pre>
+<h2>2 · The newest run's folder</h2><pre>attachments/bam_arm.toml  2,830 B
+run.json  740 B
+run.mcap  36,995 B</pre>
+<h2>3 · Its run.json (written at open with ended_utc null, rewritten at close)</h2><pre>{
+  &quot;schema&quot;: &quot;run/1&quot;,
+  &quot;run_id&quot;: &quot;20261201T020841Z-demo-sine-revolute-5-de48&quot;,
+  &quot;name&quot;: &quot;demo sine revolute_5&quot;,
+  &quot;kind&quot;: &quot;dev&quot;,
+  &quot;deployment&quot;: &quot;bench&quot;,
+  &quot;robot&quot;: &quot;bam_arm&quot;,
+  &quot;backend&quot;: &quot;kin&quot;,
+  &quot;started_utc&quot;: &quot;2026-12-01T02:08:41.624Z&quot;,
+  &quot;ended_utc&quot;: &quot;2026-12-01T02:08:41.661Z&quot;,
+  &quot;git&quot;: {
+    &quot;repo&quot;: &quot;data_recorder&quot;,
+    &quot;sha&quot;: &quot;7e359a37a&quot;,
+    &quot;dirty&quot;: true
+  },
+  &quot;host&quot;: &quot;bam-GPU&quot;,
+  &quot;producer&quot;: &quot;data_recorder 0.1&quot;,
+  &quot;files&quot;: [
+    {
+      &quot;path&quot;: &quot;run.mcap&quot;,
+      &quot;bytes&quot;: 36995,
+      &quot;format&quot;: &quot;mcap&quot;
+    },
+    {
+      &quot;path&quot;: &quot;attachments/bam_arm.toml&quot;,
+      &quot;bytes&quot;: 2830,
+      &quot;format&quot;: &quot;toml&quot;
+    }
+  ],
+  &quot;bytes_total&quot;: 39825,
+  &quot;keep&quot;: false,
+  &quot;tags&quot;: {
+    &quot;target&quot;: &quot;sine&quot;,
+    &quot;made_by&quot;: &quot;run/1 smoke&quot;
+  }
+}</pre>
+<h2>4 · Read back by the stock mcap reader</h2><p class="mute">1000 messages · channels: /joints/revolute_5 (json), /tcp (json)</p><pre>/joints/revolute_5     t=   0.000s  {&quot;position&quot;:0.0,&quot;velocity&quot;:1.0}
+/tcp                   t=   0.000s  {&quot;_type&quot;:&quot;geometry/Pose&quot;,&quot;position&quot;:{&quot;_type&quot;:&quot;geometry/Point&quot;,&quot;x&quot;:0.0,&quot;y&quot;:0.0,&quot;z&quot;:0.0},&quot;orientation&quot;:{&quot;_type&quot;:
+/joints/revolute_5     t=   0.010s  {&quot;position&quot;:0.009999833334166664,&quot;velocity&quot;:0.9999500004166653}
+/tcp                   t=   0.010s  {&quot;_type&quot;:&quot;geometry/Pose&quot;,&quot;position&quot;:{&quot;_type&quot;:&quot;geometry/Point&quot;,&quot;x&quot;:0.0,&quot;y&quot;:0.0,&quot;z&quot;:0.0},&quot;orientation&quot;:{&quot;_type&quot;:
+/joints/revolute_5     t=   0.020s  {&quot;position&quot;:0.01999866669333308,&quot;velocity&quot;:0.9998000066665778}
+/tcp                   t=   0.020s  {&quot;_type&quot;:&quot;geometry/Pose&quot;,&quot;position&quot;:{&quot;_type&quot;:&quot;geometry/Point&quot;,&quot;x&quot;:0.0,&quot;y&quot;:0.0,&quot;z&quot;:0.0},&quot;orientation&quot;:{&quot;_type&quot;:</pre>
+<h2>5 · Decided for you</h2><ul>
+<li><b>Root is <code>/archive/datasets/runs</code>, not <code>/archive/runs</code></b> — <code>/archive</code> is root-owned (needs sudo); same ZFS drive. Undo: <code>ROBOT_RUNS_ROOT=/archive/runs</code> after <code>sudo install -d -o bam -g bam /archive/runs</code>, or edit <code>DEFAULT_ROOT</code>.</li>
+<li><b>JSON-encoded MCAP</b> (jsonschema per type, robot_msgs <code>_type</code> kept) via Foxglove's stock <code>mcap</code> package — Foxglove opens it, no ROS typestore. CDR would be run/2.</li>
+<li><b>Shards split on ~2 GiB of message payload</b> (pre-compression), since the writer buffers chunks.</li></ul>
+<h2>6 · Next</h2><ul><li>Wire producers through it (real-play, rack runs, sims) — each one is a few lines.</li>
+<li>storage-monitor retention by kind (dev 14 d, fault 90 d, keep pins).</li><li>robot_dashboards reads <code>catalog()</code> for its Runs view.</li></ul>
+</body></html>

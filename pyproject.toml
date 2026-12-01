@@ -10,7 +10,11 @@ requires-python = ">=3.11"
 authors = [{ name = "Zach Yamaoka" }]
 # WHY robot-msgs[rerun]: one Rerun pin (rerun-sdk 0.40.0) shared with robot_msgs and bam-trackio, so every .rrd this writes
 # opens in the same viewer as robot_msgs' .show() and the trackio replays; and path_part() keeps entity names identical.
-dependencies = ["robot-msgs[rerun]", "numpy>=1.26"]
+dependencies = [
+    "robot-msgs[rerun]",
+    "numpy>=1.26",
+    "mcap>=1.2",
+]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
