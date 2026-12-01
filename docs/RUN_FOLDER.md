@@ -1,4 +1,8 @@
-# Run folder — contract `run/1` (frozen 2026-11-30)
+# Run folder — contract `run/1` (frozen 2026-11-30), minor `run/1.1` (2026-11-30)
+
+> **run/1.1** ([PEP 0001](peps/0001-run-1.1-time-chunks-and-events.md)) is additive: `"minor": 1` in `run.json`,
+> MCAP cut into 60 s chunks `run.0001.mcap …` (`files[]` gain `t_start`/`t_end`), events on `/events` plus the sidecar
+> `events.jsonl`, and an optional `fidelity` tier. The schema string stays `"run/1"`; run/1 readers read 1.1 folders.
 
 Every robot run (real, sim, script, calibration, fault dump) is **one folder** under **one root**. The recorder
 writes it. The storage monitor watches and retires it. The uploader copies it off the machine. The robot dashboard
@@ -23,6 +27,8 @@ simpler, centralized all the data."* Proposals: `/home/bam/robot_dashboards/repo
 <run_id>/
   run.json          # the manifest below; the folder is a run if and only if this file parses as run/1
   run.mcap          # the streams (robot_msgs types as MCAP schemas); split as run.0001.mcap, run.0002.mcap … past ~2 GiB
+                    #   run/1.1: always run.0001.mcap … , one per 60 s of log time (and past ~2 GiB)
+  events.jsonl      # run/1.1, optional: one line per run.event(), appended as it happens (the query index)
   media/            # optional: mp4 per camera, with a frame_index,t_wall CSV beside each
   attachments/      # optional: configs, URDF, calibration files the run used
 ```
