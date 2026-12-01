@@ -101,6 +101,7 @@ def test_log_only_enqueues(root: Path, monkeypatch):
 
 
 def test_a_full_queue_drops_and_counts_never_blocks(root: Path, monkeypatch):
+    monkeypatch.setattr(runs, "QUEUE_FULL", "drop")  # the opt-in policy: never wait, lose and count
     monkeypatch.setattr(runs, "QUEUE_MAX", 50)
     with runs.record("flooded") as run:
         gate = threading.Event()
@@ -160,3 +161,30 @@ def test_a_writer_failure_reaches_the_caller_and_the_manifest(root: Path, monkey
         run.log("/x", {"v": 2}, t=T0 + 1)
     run.close()
     assert "No space left" in json.loads((run.path / "run.json").read_text())["tags"]["writer_error"]
+
+
+def test_a_full_queue_waits_by_default_so_nothing_is_lost(root: Path, monkeypatch):
+    """Backpressure (ruler v2, S006, 2026-11-30): a sim logging faster than the writer built a ~146 s backlog and a
+    SIGKILL lost all of it. A full queue makes log() wait for room instead: a 1 kHz robot loop never fills it; a sim
+    is slowed to the writer's pace and a crash loses at most what the bounded queue holds."""
+    monkeypatch.setattr(runs, "QUEUE_MAX", 50)
+    with runs.record("backpressure") as run:
+        real = run._write_now
+        monkeypatch.setattr(run, "_write_now", lambda *a, **k: (time.sleep(0.001), real(*a, **k))[1])
+        for step in range(500):
+            run.log("/joints", {"i": step}, t=T0 + step / 100)
+            assert run._queue.qsize() <= 50 + 1
+    manifest = json.loads((run.path / "run.json").read_text())
+    assert manifest["dropped_messages"] == 0 and manifest["backpressure_s"] > 0
+    assert [v["i"] for _, _, v in runs.read_messages(run.path)] == list(range(500))
+
+
+def test_the_writer_keeps_up_with_a_fast_sim(root: Path):
+    """Throughput (S006: ~5k msg/s, a GIL yield per message): the writer must do at least 15k small messages / s."""
+    with runs.record("fast sim", kind="sim") as run:
+        start = time.perf_counter()
+        for step in range(30_000):
+            run.log("/joints", {"position": [0.001 * step] * 6}, t=T0 + step / 1000)
+        run.close()
+        took = time.perf_counter() - start
+    assert 30_000 / took > 15_000, f"{30_000 / took:.0f} msg/s"

@@ -75,7 +75,12 @@ PRODUCER = "data_recorder 0.1"
 # WHY flush every second: mcap buffers a 1 MiB chunk in memory, so an open run's file was a 42-byte header and a crash
 # lost everything (found by the robot-dashboard session, 2026-11-30). One second of data is the most a crash can lose.
 FLUSH_EVERY_S = 1.0
-QUEUE_MAX = 200_000  # messages waiting for the writer thread; past it log() drops and counts (run.json dropped_messages)
+# WHY a small queue that WAITS when full (ruler v2, S006, 2026-11-30): a sim logging faster than the writer built a
+# ~146 s backlog with a 200k queue, and a SIGKILL lost all of it. A 1 kHz robot loop never fills 10k; a faster producer
+# is slowed to the writer's pace (run.json backpressure_s) and a crash loses at most what the queue holds (< 1 s).
+QUEUE_MAX = 10_000  # messages waiting for the writer thread
+QUEUE_FULL = "block"  # "block": log() waits for room (nothing lost); "drop": log() never waits, drops and counts
+YIELD_EVERY_S = 0.0002  # the writer hands the GIL back after this much work (a 100 us caller budget, not per message)
 OPEN_CHUNKS = 2  # the newest chunks kept open for out-of-order messages
 OPEN_WALL_S = 2.0  # and any chunk written to in the last 2 s of wall time
 CLOSE_BUDGET_S = 2.0  # close(): what live views get, together, whatever a viewer does
@@ -256,7 +261,8 @@ class Run:
         self._last_kept: dict[str, float] = {}
         self._t0_ns = _ns_of(self.started)
         self._closed = False
-        self._dropped = 0  # caller side: enqueued past QUEUE_MAX
+        self._dropped = 0  # caller side: refused past QUEUE_MAX ("drop")
+        self._backpressure_ns = 0  # caller side: time log() waited for room ("block")
         # writer-thread state
         self._chunk_s = CHUNK_S
         self._open: dict[int | None, _Shard] = {}
@@ -283,8 +289,13 @@ class Run:
         if self._failed is not None:
             raise RuntimeError(f"run {self.run_id}: the writer failed: {type(self._failed).__name__}: {self._failed}")
         if self._queue.qsize() >= QUEUE_MAX:
-            self._dropped += 1
-            return
+            if QUEUE_FULL == "drop":
+                self._dropped += 1
+                return
+            began = time.perf_counter_ns()
+            while self._queue.qsize() >= QUEUE_MAX and self._failed is None and self._thread.is_alive():
+                time.sleep(0.0002)
+            self._backpressure_ns += time.perf_counter_ns() - began
         self._queue.put(item)
 
     def log(self, topic: str, value: Any, *, t: float | None = None) -> None:
@@ -341,11 +352,20 @@ class Run:
                 item = self._queue.get(timeout=wait)
             except queue.Empty:
                 item = None
-            if item is _STOP:
-                return
             try:
-                if item is not None:
+                # WHY batches: a GIL hand-back per message cost a syscall each and capped the writer near 5k msg/s
+                # (S006); now it writes for YIELD_EVERY_S, then yields, so the caller still waits at most that long.
+                deadline = time.perf_counter() + YIELD_EVERY_S
+                while item is not None:
+                    if item is _STOP:
+                        return
                     self._write_now(*item)
+                    if time.perf_counter() >= deadline:
+                        break
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        item = None
                 if time.monotonic() - self._last_flush >= FLUSH_EVERY_S:
                     for shard in list(self._open.values()):
                         shard.flush()
@@ -354,8 +374,8 @@ class Run:
             except BaseException as error:  # reported to the caller on its next log(); the run keeps what it wrote
                 self._failed = error
                 return
-            # WHY yield after every message: a Python writer thread holds the GIL up to the 5 ms switch interval,
-            # which alone would break the caller's 100 us budget; sleep(0) hands it back at once.
+            # WHY yield: a Python writer thread holds the GIL up to the 5 ms switch interval, which alone would break the
+            # caller's 100 us budget; sleep(0) hands it back at once.
             time.sleep(0)
 
     def _write_now(self, kind: str, *payload: Any) -> None:
@@ -487,6 +507,7 @@ class Run:
         self.manifest["bytes_total"] = sum(f["bytes"] for f in files)
         self.manifest["late_messages"] = self._late
         self.manifest["dropped_messages"] = self._dropped
+        self.manifest["backpressure_s"] = round(self._backpressure_ns / 1e9, 6)
         self.manifest["ended_utc"] = _utc_iso(time.time())
         self._flush_manifest()
 
