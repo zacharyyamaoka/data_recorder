@@ -57,25 +57,24 @@ def test_load_a_list_of_clips_by_clip_reads_each_chunk_once(root: Path, monkeypa
     assert first.end > second.start  # b's two clips overlap; the shared messages are in both
 
 
-def test_one_pass_is_faster_than_a_load_per_window(root: Path):
-    """42 windows: one pass beats one load() per window by 2x at least (21x measured at 400 windows). Best of 3 each,
-    so a busy host's noise does not decide it."""
-    import time
+def test_one_pass_decodes_each_mcap_chunk_once_where_a_load_per_window_repeats(root: Path, monkeypatch):
+    """The work, counted (a wall-clock ratio flaked 1 in 8 on a busy host at 1.85x vs a 2x bar): reading 42 windows
+    one by one decodes the same MCAP chunks again and again; one pass decodes each at most once. 21x faster measured
+    on 400 windows (PEP 0001 s8)."""
+    import mcap.reader
 
     corpus()
     clips = runs.query(Query(event="grasp", pad=Window(1.0, 1.0)))
-
-    def best(job) -> float:
-        times = []
-        for _ in range(3):
-            start = time.perf_counter()
-            job()
-            times.append(time.perf_counter() - start)
-        return min(times)
-
-    per_window = best(lambda: [list(runs.load(c, topics=["/joints/q"], on_gap="ignore")) for c in clips])
-    one_pass = best(lambda: list(runs.load(clips, topics=["/joints/q"], by_clip=True)))
-    assert one_pass < per_window / 2, (one_pass, per_window)
+    decoded: list[int] = []
+    real = mcap.reader.breakup_chunk
+    monkeypatch.setattr(mcap.reader, "breakup_chunk", lambda chunk, **k: (decoded.append(id(chunk)), real(chunk, **k))[1])
+    for clip in clips:
+        list(runs.load(clip, topics=["/joints/q"], on_gap="ignore"))
+    per_window = len(decoded)
+    decoded.clear()
+    list(runs.load(clips, topics=["/joints/q"], by_clip=True))
+    one_pass = len(decoded)
+    assert one_pass * 2 <= per_window, (one_pass, per_window)
 
 
 def test_an_unchanged_crashed_chunk_is_scanned_once(root: Path, monkeypatch):
@@ -110,3 +109,39 @@ time.sleep(3); print(run.path, flush=True); time.sleep(60)
     second = runs.query("grasp", where={"outcome": "fail"}, pad_s=2.0, runs=[path], topics=["/joints/q"])
     assert [len(c.messages) for c in first] == [len(c.messages) for c in second] == [201] * len(first)
     assert len(scans) == len(set(scans)), scans  # each footerless file scanned once, however many clips and calls
+
+
+def test_load_clips_reads_the_runs_it_was_given_not_the_catalog(root: Path, tmp_path: Path):
+    """Upload/Download bug (2026-12-01): load([Clip...], runs=[cache]) resolved run ids through the catalog under
+    roots(), so a cache outside $ROBOT_RUNS_ROOT raised KeyError, and a run id present in both silently read the
+    robot's own copy instead of the cache. `runs=` is now the only place clips are looked up."""
+    import shutil
+
+    a, _ = corpus()
+    cache = tmp_path / "cache" / a.path.parent.name / a.path.name
+    shutil.copytree(a.path, cache)
+    (a.path / "run.0002.mcap").unlink()  # the default root's copy is now partial; the cache's is whole
+    query = Query(event="grasp", pad=Window(1.0, 1.0), topics=("/joints/q",))
+    clips = runs.query(query, runs=[cache])
+    from_cache = sum(len(m) for _, m in runs.load(clips, topics=["/joints/q"], runs=[cache], by_clip=True))
+    expected = sum(len(oracle([cache], c.start, c.end, {"/joints/q"})) for c in clips)
+    assert from_cache == expected
+    assert len(list(runs.load(clips, topics=["/joints/q"], runs=[cache]))) > 0
+    assert sum(1 for _ in runs.load(query, runs=[cache])) == len(list(runs.load(clips, topics=["/joints/q"],
+                                                                                    runs=[cache])))
+    import pytest
+
+    one = clips[0]
+    with runs.record("overlapping robot") as overlap:  # another run with the same topic inside the clip's window
+        overlap.log("/joints/q", {"i": -1}, t=(one.start + one.end) / 2)
+    other = overlap.path
+    got = list(runs.load(one, topics=["/joints/q"], runs=[cache, other]))  # a single Clip: its own run only
+    assert {m.run_id for m in got} == {one.run_id} and len(got) == len(oracle([cache], one.start, one.end, {"/joints/q"}))
+    with pytest.raises(KeyError):  # a clip whose run is not among runs= is an error, not a silent catalog lookup
+        list(runs.load(clips, runs=[_another_run()]))
+
+
+def _another_run() -> Path:
+    with runs.record("unrelated") as run:
+        run.log("/x", {"v": 1}, t=T0)
+    return run.path

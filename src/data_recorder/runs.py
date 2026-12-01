@@ -1172,16 +1172,15 @@ def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str
         if by_clip:
             clips = _query_clips(window, runs)
             yield from _load_clips(clips, topics if topics is not None else (list(window.topics) or None),
-                                   window.fidelity, on_gap, by_clip=True)
+                                   window.fidelity, on_gap, by_clip=True, runs=runs)
             return
         yield from _load_query(window, runs, on_gap, topics)
         return
     if isinstance(window, (list, tuple)) and window and all(_is_clip(c) for c in window):
-        yield from _load_clips(list(window), topics, fidelity, on_gap, by_clip=by_clip)
+        yield from _load_clips(list(window), topics, fidelity, on_gap, by_clip=by_clip, runs=runs)
         return
-    if _is_clip(window):
-        clip_runs = runs if runs is not None else [window.run_id]
-        yield from load((window.start, window.end), topics, clip_runs, fidelity, on_gap)
+    if _is_clip(window):  # its own run only, found within runs= when given
+        yield from _load_clips([window], topics, fidelity, on_gap, by_clip=False, runs=runs)
         return
     if fidelity not in ("best", *TIERS):
         raise ValueError(f"fidelity must be 'best', 'full' or 'low', got {fidelity!r}")
@@ -1455,7 +1454,7 @@ def _load_query(q: Any, runs: Any, on_gap: str, topics: Any = None) -> Iterator[
         window = (q.time.start, q.time.end) if q.time is not None else None
         yield from load(window, topics, selected, q.fidelity, on_gap)
         return
-    yield from _load_clips(_query_clips(q, runs), topics, q.fidelity, on_gap, by_clip=False)
+    yield from _load_clips(_query_clips(q, runs), topics, q.fidelity, on_gap, by_clip=False, runs=runs)
 
 
 def _query_gaps(q: Any, runs: Any) -> list[Gap]:
@@ -1553,7 +1552,8 @@ def _read_windows(windows: list[tuple[Path, float, float]], topics: Any, fidelit
     return found
 
 
-def _load_clips(clips: list, topics: Any, fidelity: str, on_gap: str, *, by_clip: bool) -> Iterator[Any]:
+def _load_clips(clips: list, topics: Any, fidelity: str, on_gap: str, *, by_clip: bool,
+                runs: Any = None) -> Iterator[Any]:
     """robot_msgs Clips -> their messages, each run in one pass; one stream, or (clip, messages) pairs."""
     if on_gap not in ("warn", "raise", "ignore"):
         raise ValueError(f"on_gap must be 'warn', 'raise' or 'ignore', got {on_gap!r}")
@@ -1563,8 +1563,17 @@ def _load_clips(clips: list, topics: Any, fidelity: str, on_gap: str, *, by_clip
         if on_gap == "raise":
             raise GapError(f"window not all here: {text}")
         warnings.warn(f"window not all here: {text}", GapWarning, stacklevel=3)
-    paths = {run_id: path for run_id, path in zip(sorted({c.run_id for c in clips}),
-                                                  _select(sorted({c.run_id for c in clips})))}
+    # WHY resolve within runs= when it is given (Upload/Download, 2026-12-01): through the catalog, a downloaded cache
+    # outside $ROBOT_RUNS_ROOT raised KeyError, and a run id in both silently read the robot's copy, not the cache's.
+    wanted = sorted({c.run_id for c in clips})
+    if runs is not None:
+        given = {_manifest(path).get("run_id", path.name): path for path in _select(runs)}
+        absent = [run_id for run_id in wanted if run_id not in given]
+        if absent:
+            raise KeyError(f"clip run(s) {absent} are not among runs= ({sorted(given)})")
+        paths = {run_id: given[run_id] for run_id in wanted}
+    else:
+        paths = dict(zip(wanted, _select(wanted)))
     if by_clip:
         grouped = _read_windows([(paths[c.run_id], c.start, c.end) for c in clips], topics, fidelity)
         yield from zip(clips, grouped)
