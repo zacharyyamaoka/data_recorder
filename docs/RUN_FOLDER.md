@@ -1,0 +1,67 @@
+# Run folder — contract `run/1` (frozen 2026-11-30)
+
+Every robot run (real, sim, script, calibration, fault dump) is **one folder** under **one root**. The recorder
+writes it. The storage monitor watches and retires it. The uploader copies it off the machine. The robot dashboard
+reads it. Each of those binds to this folder and to nothing else. Change it only as `run/2`, through a PEP.
+
+WHY (Zach, 2026-11-30, Daily Note): *"lets go with R2, mcap in the folder"*. Also: *"feels like maybe we should be tagging
+the saved data with this meta information so that it can be handled correctly... then yes having 1 folder is a bit
+simpler, centralized all the data."* Proposals: `/home/bam/robot_dashboards/reports/robot-dashboard-proposals-2026-11-30.html`.
+
+## Where
+
+- **Root:** `$ROBOT_RUNS_ROOT`, default `/archive/runs` (the ZFS bulk drive; NVMe `/` is for active work only).
+  More roots may be listed one per line in `~/.config/robot-runs/roots`. Readers scan every root. Writers use the first.
+- **Layout:** `<root>/<YYYY-MM-DD>/<run_id>/` (the UTC date the run started).
+- **`run_id`:** `<YYYYMMDDTHHMMSSZ>-<slug>-<4 hex>`, e.g. `20261130T194201Z-real-play-sine-07-a3f9`. The slug is the
+  run name lowercased, with `[^a-z0-9]+` → `-`, at most 40 chars. The id is unique across roots.
+
+## What is in it
+
+```
+<run_id>/
+  run.json          # the manifest below; the folder is a run if and only if this file parses as run/1
+  run.mcap          # the streams (robot_msgs types as MCAP schemas); split as run.0001.mcap, run.0002.mcap … past ~2 GiB
+  media/            # optional: mp4 per camera, with a frame_index,t_wall CSV beside each
+  attachments/      # optional: configs, URDF, calibration files the run used
+```
+
+## `run.json`
+
+```json
+{
+  "schema": "run/1",
+  "run_id": "20261130T194201Z-real-play-sine-07-a3f9",
+  "name": "real-play sine_07",
+  "kind": "dev",
+  "deployment": "pendulum_can11",
+  "robot": "bam_pendulum_1",
+  "backend": "real",
+  "started_utc": "2026-11-30T19:42:01.204Z",
+  "ended_utc": "2026-11-30T19:42:31.950Z",
+  "git": {"repo": "bam_ws", "sha": "ff088dad3", "dirty": false},
+  "host": "bam-desktop",
+  "producer": "data_recorder 0.x",
+  "files": [{"path": "run.mcap", "bytes": 39813120, "format": "mcap"}],
+  "bytes_total": 39813120,
+  "keep": false,
+  "tags": {"target": "sine_07", "suite": "heldout-v1"}
+}
+```
+
+| Field | Rule |
+|---|---|
+| `kind` | One of `dev`, `fault`, `evidence`, `calibration`, `sim`. Handling (retention, upload) is decided **by kind and `keep`**, never by folder. Unknown kinds are treated as `evidence` (kept). |
+| `backend` | `real`, `mujoco`, `kin`, `twin`, `sim`, or another short word: the data_recorder `domain`. |
+| `ended_utc` | `null` while recording. A run that is `null` and whose files have not changed for 10 min is **crashed**. Keep it, and show it as crashed. |
+| `keep` | `true` pins the run: nothing retires it. The dashboard's Keep button and `run.keep()` set it. |
+| `tags` | Free `string → string`. Filters and dashboards read them. |
+| `files` / `bytes_total` | Written at close. While recording, readers sum the folder themselves. |
+
+## Who may change what
+
+- The **recorder** creates the folder and writes `run.json` at open and at close.
+- **Anyone** may change only `kind`, `keep` and `tags`, by atomic rewrite (write `run.json.tmp`, then `rename`). Nothing else
+  is edited after close.
+- The **storage monitor** removes a run folder as a whole, or not at all. It never edits files inside one.
+- The **uploader** records what it copied in its own ledger, never in `run.json`.
