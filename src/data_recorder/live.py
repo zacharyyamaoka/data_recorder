@@ -40,7 +40,7 @@ SERVICE_FRESH_S = 30.0  # the service rewrites its discovery doc every few secon
 FOXGLOVE_PORT = 8765
 MODES = ("auto", "rerun", "spawn", "foxglove")
 FLUSH_TIMEOUT_S = 5.0
-CLOSE_TIMEOUT_S = 15.0  # a live sink's whole close; past it the run closes anyway and the sink is abandoned
+CLOSE_TIMEOUT_S = 8.0  # a live sink's whole close; past it the run closes anyway and the sink is abandoned
 QUEUE_MESSAGES = 10_000  # per live sink; past this the oldest are dropped (the MCAP still has them)
 
 
@@ -184,6 +184,12 @@ class Background(LiveSink):
         closer.join(CLOSE_TIMEOUT_S)
         if closer.is_alive():
             warnings.warn(f"live {type(self.inner).__name__}: close timed out after {CLOSE_TIMEOUT_S:.0f} s; abandoned")
+            if isinstance(self.inner, RerunLive):
+                # WHY: Rerun's atexit hook flushes every stream with no timeout, so an abandoned stream to a stalled viewer
+                # kept the script from ever exiting (measured 2026-11-30). Its data is in the MCAP; let the process go.
+                import rerun
+
+                rerun.unregister_shutdown()
 
     def _close_inner(self) -> None:
         try:

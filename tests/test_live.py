@@ -204,3 +204,36 @@ def test_a_stalled_viewer_never_hangs_close(root: Path, tmp_path: Path, monkeypa
     assert took < 4.0 + 2.0 + 3.0, took
     assert json.loads((run.path / "run.json").read_text())["ended_utc"] is not None
     assert len(list(runs.read_messages(run.path))) == 3000
+
+
+def test_a_script_exits_even_when_its_viewer_stalls(tmp_path: Path):
+    """Regression (2026-11-30): after an abandoned close, Rerun's atexit flush kept the process alive forever."""
+    import sys
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    port = server.getsockname()[1]
+    held = []
+    __import__("threading").Thread(target=lambda: [held.append(server.accept()[0]) for _ in range(20)], daemon=True).start()
+    doc = tmp_path / "svc.json"
+    doc.write_text(json.dumps({"updated": time.time(), "viewer_url": "http://viewer",
+                               "view_cmd": f"x --url rerun+http://127.0.0.1:{port}/proxy"}))
+    child = f"""
+import pathlib, data_recorder.live as live
+live.DISCOVERY = pathlib.Path({str(doc)!r}); live.CLOSE_TIMEOUT_S = 3.0; live.FLUSH_TIMEOUT_S = 1.0
+from data_recorder.runs import record
+with record('exit check', root={str(tmp_path / 'runs')!r}, live='auto') as run:
+    for i in range(3000):
+        run.log('/x', {{'position': float(i), 'pad': 'y' * 500}}, t=i * 0.01)
+"""
+    start = time.time()
+    try:
+        done = subprocess.run([sys.executable, "-c", child], timeout=40, capture_output=True, text=True,
+                              env={**__import__("os").environ, "ROBOT_RUNS_LIVE": "auto"})
+    finally:
+        for conn in held:
+            conn.close()
+        server.close()
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert time.time() - start < 30
