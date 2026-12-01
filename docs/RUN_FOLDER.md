@@ -68,7 +68,7 @@ simpler, centralized all the data."* Proposals: `/home/bam/robot_dashboards/repo
 ## The writer
 
 `data_recorder.runs.record()` is the one door (README: *Record a run*). `catalog()` rebuilds the list from disk;
-`update()` is the after-close edit; `read_messages()` reads every shard back. `data-recorder runs` lists and edits from the shell.
+`update()` is the after-close edit; `read_messages()` reads every shard back. run/1.1 adds `run.event()`, and `events()`, `load()`, `query()`, `chunks()` (PEP 0001 §4). `data-recorder runs` lists and edits from the shell.
 Messages are JSON-encoded with a `jsonschema` schema per type (robot_msgs values via `to_dict()`, so `_type` rides along);
 log time is the `t` the producer passes, in seconds. A shard splits past ~2 GiB of message payload.
 Live viewing is a sink beside the file, not part of the contract: `record(live=...)` (README, `data_recorder/live.py`).

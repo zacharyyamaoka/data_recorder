@@ -43,7 +43,7 @@ def test_one_folder_per_run_with_manifest_at_open_and_close(root: Path):
     manifest = json.loads((run.path / "run.json").read_text())
     assert manifest["ended_utc"] is not None and manifest["kind"] == "dev"
     assert manifest["deployment"] == "pendulum_can11" and manifest["tags"] == {"target": "sine_07"}
-    assert manifest["files"][0]["path"] == "run.mcap" and manifest["files"][0]["format"] == "mcap"
+    assert manifest["files"][0]["path"] == "run.0001.mcap" and manifest["files"][0]["format"] == "mcap"  # run/1.1 names
     assert manifest["bytes_total"] == sum(f["bytes"] for f in manifest["files"]) > 0
     assert set(manifest) >= {"run_id", "name", "robot", "backend", "started_utc", "git", "host", "producer", "keep"}
 
@@ -52,7 +52,7 @@ def test_mcap_opens_in_a_stock_reader_in_log_order(root: Path):
     with runs.record("mcap check", backend="sim", kind="sim") as run:
         for step in range(10):
             run.log("/q", {"position": float(step)}, t=1.0 + step)
-    with open(run.path / "run.mcap", "rb") as handle:
+    with open(run.path / "run.0001.mcap", "rb") as handle:  # run/1.1: numbered from the first chunk
         reader = make_reader(handle)
         rows = [(channel.topic, message.log_time, json.loads(message.data))
                 for _, channel, message in reader.iter_messages(log_time_order=True)]

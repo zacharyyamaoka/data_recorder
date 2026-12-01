@@ -1,0 +1,273 @@
+"""run/1.1 acceptance (docs/peps/0001-run-1.1-time-chunks-and-events.md): 60 s time chunks, first-class events with a
+sidecar index, and stitched reads across chunks and runs — each checked against a brute-force oracle built with the
+stock `mcap` reader over every shard, never against data_recorder's own reader."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from mcap.reader import make_reader
+
+from data_recorder import runs
+from robot_msgs.data import RecordingRef, Window
+
+T0 = 1_764_500_000.0  # an epoch instant on a whole minute (1764500000 % 60 == 20 → shifted below)
+T0 = T0 - T0 % 60
+RATE_HZ = 50.0
+
+
+@pytest.fixture
+def root(tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("ROBOT_RUNS_ROOT", str(tmp_path / "runs"))
+    monkeypatch.setenv("ROBOT_RUNS_ROOTS_FILE", str(tmp_path / "no-roots"))
+    monkeypatch.setenv("ROBOT_RUNS_LIVE", "off")  # never stream test runs into the live cell viewer
+    return tmp_path / "runs"
+
+
+# ---------------------------------------------------------------- the oracle: stock mcap, every shard, no shortcuts
+
+
+def oracle(paths: list[Path], start: float = float("-inf"), end: float = float("inf"),
+           topics: set[str] | None = None) -> list[tuple[str, int, dict]]:
+    rows = []
+    for path in paths:
+        for shard in sorted(path.glob("*.mcap")):
+            with open(shard, "rb") as handle:
+                for _, channel, message in make_reader(handle).iter_messages():
+                    t = message.log_time / 1e9
+                    if start <= t <= end and (topics is None or channel.topic in topics):
+                        rows.append((channel.topic, message.log_time, json.loads(message.data)))
+    return sorted(rows, key=lambda r: (r[1], r[0], json.dumps(r[2], sort_keys=True)))
+
+
+def as_rows(messages) -> list[tuple[str, int, dict]]:
+    return sorted(((m.topic, m.t_ns, m.value) for m in messages),
+                  key=lambda r: (r[1], r[0], json.dumps(r[2], sort_keys=True)))
+
+
+def seed(name: str, start: float, seconds: float, grasps: list[tuple[float, str]], **options) -> runs.Run:
+    """A run logging two topics at 50 Hz from `start` for `seconds`, with grasp events at (offset, outcome)."""
+    with runs.record(name, kind="dev", backend="sim", **options) as run:
+        steps = int(seconds * RATE_HZ)
+        pending = sorted(grasps)
+        for step in range(steps):
+            t = start + step / RATE_HZ
+            while pending and start + pending[0][0] <= t:
+                offset, outcome = pending.pop(0)
+                run.event("grasp", t=start + offset, outcome=outcome, force_n=3.5)
+            run.log("/joints/q", {"position": step * 0.001, "i": step}, t=t)
+            if step % 5 == 0:
+                run.log("/gripper", {"width_m": 0.04, "i": step}, t=t)
+    return run
+
+
+# ---------------------------------------------------------------- 1. standard time chunks
+
+
+def test_a_run_is_cut_into_aligned_60s_chunks(root: Path):
+    run = seed("chunks", T0 + 30.0, 150.0, [])  # 30 s into one minute → spans minutes 0,1,2 (+ the tail of 2)
+    manifest = json.loads((run.path / "run.json").read_text())
+    assert manifest["schema"] == "run/1" and manifest["minor"] == 1
+    mcaps = [f for f in manifest["files"] if f["format"] == "mcap"]
+    assert [f["path"] for f in mcaps] == ["run.0001.mcap", "run.0002.mcap", "run.0003.mcap"]
+    for f in mcaps:  # each chunk lies inside one aligned minute of log time, and says so in run.json
+        assert (f["t_start"] // 60) == (f["t_end"] // 60), f
+    assert mcaps[0]["t_start"] == pytest.approx(T0 + 30.0) and mcaps[-1]["t_end"] == pytest.approx(T0 + 180.0 - 1 / RATE_HZ)
+    chunks = runs.chunks(run.path)
+    assert [c.path.name for c in chunks] == [f["path"] for f in mcaps] and all(c.closed for c in chunks)
+    # every chunk is a complete MCAP a stock reader opens; together they hold every message, once
+    assert len(oracle([run.path], topics={"/joints/q"})) == int(150.0 * RATE_HZ)
+
+
+def test_sim_time_chunks_by_log_time_not_wall_time(root: Path):
+    with runs.record("fast sim", kind="sim", backend="mujoco") as run:
+        for step in range(5 * 60 * 10):  # 5 min of sim time at 10 Hz, written in well under a second of wall time
+            run.log("/q", {"i": step}, t=step / 10.0)
+    assert len(runs.chunks(run.path)) == 5
+
+
+# ---------------------------------------------------------------- 2. first-class events
+
+
+def test_events_are_in_the_mcap_and_in_the_sidecar(root: Path):
+    run = seed("events", T0, 130.0, [(10.0, "ok"), (70.5, "fail"), (125.0, "fail")])
+    in_mcap = [row for row in oracle([run.path], topics={"/events"})]
+    assert [(r[2]["name"], r[2]["fields"]["outcome"]) for r in in_mcap] == [("grasp", "ok"), ("grasp", "fail"), ("grasp", "fail")]
+    assert in_mcap[1][2]["_type"] == "data_recorder/Event" and in_mcap[1][1] == int(round((T0 + 70.5) * 1e9))
+    lines = [json.loads(line) for line in (run.path / "events.jsonl").read_text().splitlines()]
+    assert [line["chunk"] for line in lines] == ["run.0001.mcap", "run.0002.mcap", "run.0003.mcap"]
+    found = runs.events("grasp", where={"outcome": "fail"})
+    assert [(e.start, e.fields["force_n"], e.run_id) for e in found] == [(T0 + 70.5, 3.5, run.run_id), (T0 + 125.0, 3.5, run.run_id)]
+    assert runs.events("grasp", where={"force_n": lambda v: v > 3.0}, runs=[run.path])[0].start == T0 + 10.0
+    assert found[0].to_event().trigger_id == "grasp" and dict(found[0].to_event().labels)["outcome"] == "fail"
+
+
+def test_events_query_never_reads_the_mcap(root: Path, monkeypatch):
+    run = seed("sidecar only", T0, 70.0, [(5.0, "fail")])
+    monkeypatch.setattr(runs, "make_reader", None)  # any MCAP read now crashes
+    monkeypatch.setattr(runs, "StreamReader", None)
+    assert [e.start for e in runs.events("grasp", runs=[run.run_id])] == [T0 + 5.0]
+
+
+def test_events_rebuilt_from_the_mcap_when_the_sidecar_is_gone(root: Path):
+    run = seed("no sidecar", T0, 70.0, [(5.0, "fail"), (65.0, "ok")])
+    (run.path / "events.jsonl").unlink()
+    assert [(e.start, e.fields["outcome"], e.chunk) for e in runs.events(runs=[run.path])] == [
+        (T0 + 5.0, "fail", "run.0001.mcap"), (T0 + 65.0, "ok", "run.0002.mcap")]
+
+
+def test_span_events_and_reserved_names(root: Path):
+    with runs.record("span") as run:
+        run.event("pick", t=12.0, end=14.5, outcome="ok")
+        with pytest.raises(ValueError):
+            run.event("pick", t=1.0, chunk="mine")
+        with pytest.raises(ValueError):
+            run.event("pick", t=2.0, end=1.0)
+    (pick,) = runs.events("pick", runs=[run.path])
+    assert (pick.start, pick.end) == (12.0, 14.5)
+
+
+# ---------------------------------------------------------------- 3. stitched reads across chunks and runs
+
+
+def test_load_stitches_a_window_across_chunks_and_runs(root: Path):
+    first = seed("run a", T0, 200.0, [])            # minutes 0..3
+    second = seed("run b", T0 + 260.0, 200.0, [])   # minutes 4..7, after a 60 s gap
+    window = (T0 + 150.0, T0 + 330.0)               # crosses 2 chunks of run a, the gap, 2 chunks of run b
+    got = list(runs.load(window=window, topics=["/joints/q", "/gripper"]))
+    assert as_rows(got) == oracle([first.path, second.path], *window, {"/joints/q", "/gripper"})
+    assert [m.t for m in got] == sorted(m.t for m in got)  # one time-ordered stream
+    assert {m.run_id for m in got} == {first.run_id, second.run_id}
+    assert got[0].t == pytest.approx(window[0]) and got[-1].t == pytest.approx(window[1])  # inclusive ends
+    ref = RecordingRef(store="runs", key="x", start=window[0], end=window[1])
+    assert as_rows(runs.load(window=ref, topics=["/joints/q", "/gripper"])) == as_rows(got)
+
+
+def test_overlapping_runs_interleave_in_time_order(root: Path):
+    """Two robots recording the same minutes: one stream, ordered by t across both runs."""
+    left = seed("robot left", T0, 90.0, [])
+    right = seed("robot right", T0 + 0.01, 90.0, [])  # offset half a sample, so every message has its own t
+    got = list(runs.load(window=(T0 + 50.0, T0 + 70.0), topics=["/joints/q"], runs=[left.run_id, right.run_id]))
+    assert [m.t_ns for m in got] == sorted(m.t_ns for m in got)
+    assert [m.run_id for m in got[:4]] == [left.run_id, right.run_id, left.run_id, right.run_id]
+    assert as_rows(got) == oracle([left.path, right.path], T0 + 50.0, T0 + 70.0, {"/joints/q"})
+
+
+def test_load_opens_only_the_chunks_the_window_touches(root: Path, monkeypatch):
+    run = seed("lazy", T0, 300.0, [])  # 5 chunks
+    opened: list[str] = []
+    real_open = runs._open_chunk
+    monkeypatch.setattr(runs, "_open_chunk", lambda path: (opened.append(Path(path).name), real_open(path))[1])
+    list(runs.load(window=(T0 + 125.0, T0 + 130.0), runs=[run.run_id]))
+    assert opened == ["run.0003.mcap"]
+
+
+def test_query_failed_grasps_plus_minus_2s_across_runs(root: Path):
+    first = seed("picks a", T0, 190.0, [(30.0, "ok"), (59.0, "fail"), (150.0, "fail")])   # 59 s ± 2 crosses a chunk
+    second = seed("picks b", T0 + 400.0, 130.0, [(20.0, "fail"), (100.0, "ok")])
+    clips = runs.query("grasp", where={"outcome": "fail"}, pad_s=2.0, topics=["/joints/q"])
+    assert [(c.event.run_id, c.event.start) for c in clips] == [
+        (first.run_id, T0 + 59.0), (first.run_id, T0 + 150.0), (second.run_id, T0 + 420.0)]
+    for clip in clips:
+        assert (clip.start, clip.end) == (clip.event.start - 2.0, clip.event.end + 2.0)
+        assert as_rows(clip.messages) == oracle([clip.event.path], clip.start, clip.end, {"/joints/q"})
+        assert len(clip.messages) == int(4.0 * RATE_HZ) + 1
+    padded = runs.query("grasp", where={"outcome": "ok"}, pad_s=Window(before_s=1.0, after_s=3.0), topics=["/gripper"])
+    assert [(c.start, c.end) for c in padded] == [(T0 + 29.0, T0 + 33.0), (T0 + 499.0, T0 + 503.0)]
+
+
+def test_a_crashed_run_is_stitched_too(root: Path):
+    """A killed writer leaves closed chunks plus one footerless one; load() reads all of it up to the last flush."""
+    child = f"""
+import os, time
+os.environ['ROBOT_RUNS_ROOT'] = {str(root)!r}; os.environ['ROBOT_RUNS_LIVE'] = 'off'
+from data_recorder import runs
+runs.FLUSH_EVERY_S = 0.0
+run = runs.record('crashes')
+for step in range(150 * 50):
+    t = {T0} + step / 50
+    run.log('/joints/q', {{'i': step}}, t=t)
+    if step == 100 * 50:
+        run.event('grasp', t=t, outcome='fail')
+print(run.path, flush=True)
+time.sleep(60)
+"""
+    process = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True)
+    try:
+        path = Path(process.stdout.readline().strip())
+        process.kill()
+    finally:
+        process.wait()
+    chunks = runs.chunks(path)
+    assert [c.closed for c in chunks] == [True, True, False]
+    got = list(runs.load(window=(T0 + 50.0, T0 + 149.0), runs=[path], topics=["/joints/q"]))
+    assert [m.value["i"] for m in got] == list(range(50 * 50, 149 * 50 + 1))
+    (clip,) = runs.query("grasp", pad_s=2.0, runs=[path], topics=["/joints/q"])
+    assert len(clip.messages) == 201
+
+
+def test_run_1_folders_still_load(root: Path, monkeypatch):
+    """A run/1 folder (bare run.mcap, no minor, no t_start, no events.jsonl) reads through the new API."""
+    monkeypatch.setattr(runs, "CHUNK_S", None)  # the run/1 writer: one shard, no time cuts
+    with runs.record("old") as run:
+        for step in range(100):
+            run.log("/q", {"i": step}, t=T0 + step)
+    manifest = json.loads((run.path / "run.json").read_text())
+    shard = run.path / manifest["files"][0]["path"]
+    shard.rename(run.path / "run.mcap")
+    manifest.pop("minor", None)
+    manifest["files"] = [{"path": "run.mcap", "bytes": 1, "format": "mcap"}]
+    (run.path / "run.json").write_text(json.dumps(manifest))
+    (run.path / "events.jsonl").unlink(missing_ok=True)
+    assert [m.value["i"] for m in runs.load(window=(T0 + 10, T0 + 12), runs=[run.path])] == [10, 11, 12]
+    assert list(runs.events(runs=[run.path])) == []
+
+
+# ---------------------------------------------------------------- 4. fidelity tiers
+
+
+def test_low_fidelity_thins_each_topic_but_never_events(root: Path):
+    from robot_msgs.data import Fidelity
+
+    run = seed("low", T0, 20.0, [(5.0, "fail")], fidelity=Fidelity(rate_hz=2.0, image_rate_hz=0.2))
+    manifest = json.loads((run.path / "run.json").read_text())
+    assert manifest["fidelity"] == {"tier": "low", "rate_hz": 2.0}
+    counts = {}
+    for topic, _, _ in oracle([run.path]):
+        counts[topic] = counts.get(topic, 0) + 1
+    assert counts["/joints/q"] == 40 and counts["/gripper"] == 40 and counts["/events"] == 1
+
+
+def test_load_falls_back_to_low_rate_where_full_rate_is_gone(root: Path):
+    from robot_msgs.data import Fidelity
+
+    low = seed("always on", T0, 180.0, [], fidelity=Fidelity(rate_hz=2.0, image_rate_hz=0.2))
+    full = seed("full burst", T0 + 60.0, 30.0, [])
+    got = list(runs.load(window=(T0 + 50.0, T0 + 100.0), topics=["/joints/q"]))
+    tiers = [(m.t, m.tier) for m in got]
+    assert all(tier == "low" for t, tier in tiers if t < T0 + 60.0 or t > T0 + 90.0 - 1 / RATE_HZ)
+    assert all(tier == "full" for t, tier in tiers if T0 + 60.0 <= t <= T0 + 90.0 - 1 / RATE_HZ)
+    assert sum(tier == "full" for _, tier in tiers) == int(30 * RATE_HZ)
+    assert as_rows(m for m in got if m.tier == "low") == [
+        r for r in oracle([low.path], T0 + 50.0, T0 + 100.0, {"/joints/q"})
+        if not (T0 + 60.0 <= r[1] / 1e9 <= T0 + 90.0 - 1 / RATE_HZ)]
+    assert {m.run_id for m in runs.load(window=(T0 + 50.0, T0 + 100.0), topics=["/joints/q"], fidelity="full")} == {full.run_id}
+    assert {m.run_id for m in runs.load(window=(T0 + 50.0, T0 + 100.0), topics=["/joints/q"], fidelity="low")} == {low.run_id}
+
+
+def test_a_retired_chunk_is_a_gap_not_an_error(root: Path):
+    """A chunk file removed after close (the Storage Monitor's draft run/1.2 retires chunk by chunk) leaves a gap:
+    load() returns the rest, events() still lists the event that sat in it."""
+    run = seed("partly retired", T0, 180.0, [(90.0, "fail")])
+    (run.path / "run.0002.mcap").unlink()
+    got = list(runs.load(window=(T0 + 50.0, T0 + 130.0), runs=[run.path], topics=["/joints/q"]))
+    assert {int(m.t - T0) // 60 for m in got} == {0, 2}
+    assert [c.path.name for c in runs.chunks(run.path)] == ["run.0001.mcap", "run.0003.mcap"]
+    assert [e.chunk for e in runs.events(runs=[run.path])] == ["run.0002.mcap"]
+    assert {int(t - T0) // 60 for topic, t, _ in runs.read_messages(run.path)} == {0, 2}

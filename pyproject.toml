@@ -13,7 +13,7 @@ authors = [{ name = "Zach Yamaoka" }]
 dependencies = [
     "robot-msgs[rerun]",
     "numpy>=1.26",
-    "mcap>=1.2",
+    "mcap>=1.6",  # 1.6: iter_messages(starting_at=, ending_at=) inclusive bounds
 ]
 
 [project.optional-dependencies]

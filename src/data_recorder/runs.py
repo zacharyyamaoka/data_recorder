@@ -17,7 +17,9 @@ already round-trip through `to_dict()`. A CDR/ROS encoding can come later as `ru
 from __future__ import annotations
 
 import dataclasses
+import heapq
 import json
+import math
 import os
 import re
 import secrets
@@ -37,6 +39,18 @@ from mcap.stream_reader import StreamReader
 from mcap.writer import CompressionType, Writer
 
 SCHEMA = "run/1"
+# run/1.1 (docs/peps/0001-run-1.1-time-chunks-and-events.md): additive, so the schema string stays "run/1" and
+# storage-monitor's exact-match reader keeps retiring new runs; "minor": 1 marks the time chunks, events and tiers.
+MINOR = 1
+# WHY 60 s chunks of LOG time, aligned to floor(t / 60): rosbag2 splits by duration the same way; on the epoch clock
+# chunk edges are whole UTC minutes, so chunks of different runs and robots line up for stitched reads and upload; an
+# event ±2 s touches at most two files; a crash leaves only one footerless file. Log time, not wall time, so a sim that
+# runs 10 min of sim time in 5 s still gets ten chunks. None = the run/1 writer (one shard until SPLIT_BYTES).
+CHUNK_S: float | None = 60.0
+EVENTS_TOPIC = "/events"
+EVENT_TYPE = "data_recorder/Event"
+EVENTS_FILE = "events.jsonl"
+TIERS = ("full", "low")
 # WHY /archive/datasets/runs, not /archive/runs: /archive itself is root-owned (a sudo step for every machine), datasets/ is
 # the user's, on the same ZFS bulk drive, next to the existing recorder output (bam_rig/recorder). Amended 2026-11-30.
 DEFAULT_ROOT = "/archive/datasets/runs"
@@ -122,7 +136,8 @@ class Run:
     """An open run. `log()` from one thread; close it with the `with` block (or `close()`)."""
 
     def __init__(self, name: str, *, kind: str, deployment: str | None, robot: str | None, backend: str,
-                 tags: Mapping[str, str] | None, keep: bool, root: Path | None, live: Any = None) -> None:
+                 tags: Mapping[str, str] | None, keep: bool, root: Path | None, live: Any = None,
+                 fidelity: Any = None) -> None:
         self.started = time.time()
         stamp = datetime.fromtimestamp(self.started, timezone.utc)
         self.run_id = f"{stamp:%Y%m%dT%H%M%SZ}-{slug(name)}-{secrets.token_hex(2)}"
@@ -133,7 +148,17 @@ class Run:
             "robot": robot, "backend": backend, "started_utc": _utc_iso(self.started), "ended_utc": None,
             "git": _git(Path.cwd()), "host": socket.gethostname(), "producer": PRODUCER, "files": [],
             "bytes_total": 0, "keep": bool(keep), "tags": {str(k): str(v) for k, v in (tags or {}).items()},
+            "minor": MINOR,
+            # WHY a Fidelity means "low": the always-on log thins each topic to rate_hz; record() without one keeps all.
+            "fidelity": {"tier": "low", "rate_hz": float(fidelity.rate_hz)} if fidelity is not None
+            else {"tier": "full", "rate_hz": None},
         }
+        self._period = 1.0 / fidelity.rate_hz if fidelity is not None and fidelity.rate_hz > 0 else None
+        self._drop_all = fidelity is not None and fidelity.rate_hz == 0
+        self._last_kept: dict[str, float] = {}
+        self._chunk_s = CHUNK_S
+        self._chunk_index: int | None = None
+        self._spans: dict[str, list[float]] = {}  # shard name -> [t_start, t_end] of what it holds
         self._shards: list[Path] = []
         self._handle = None
         self._writer: Writer | None = None
@@ -150,6 +175,10 @@ class Run:
 
     # -- shards: run.mcap, renamed run.0001.mcap once a second shard is needed (contract wording)
     def _open_shard(self) -> None:
+        if self._chunk_s is not None:  # run/1.1: numbered from the first chunk on, never renamed
+            self._close_shard()
+            self._start_shard(self.path / f"run.{len(self._shards) + 1:04d}.mcap")
+            return
         if self._shards:
             self._close_shard()
             if len(self._shards) == 1 and self._shards[0].name == "run.mcap":
@@ -159,6 +188,9 @@ class Run:
             shard = self.path / f"run.{len(self._shards) + 1:04d}.mcap"
         else:
             shard = self.path / "run.mcap"
+        self._start_shard(shard)
+
+    def _start_shard(self, shard: Path) -> None:
         self._shards.append(shard)
         self._handle = open(shard, "wb")
         self._writer = Writer(self._handle, compression=CompressionType.ZSTD)
@@ -173,11 +205,53 @@ class Run:
             self._writer = self._handle = None
 
     def log(self, topic: str, value: Any, *, t: float | None = None) -> None:
-        """Write one message on `topic`. `t` is seconds (run-relative or epoch, the producer's clock); default wall time."""
+        """Write one message on `topic`. `t` is seconds (run-relative or epoch, the producer's clock); default wall time.
+
+        A low-fidelity run keeps at most `rate_hz` messages per second per topic and drops the rest here."""
         if self._closed:
             raise RuntimeError(f"run {self.run_id} is closed")
-        if self._writer is None or self._shard_bytes > SPLIT_BYTES:  # WHY payload bytes: the writer buffers chunks, tell() lags
+        seconds = time.time() if t is None else float(t)
+        if self._drop_all:
+            return
+        if self._period is not None:
+            last = self._last_kept.get(topic)
+            if last is not None and seconds - last < self._period - 1e-9:
+                return
+            self._last_kept[topic] = seconds
+        self._write(topic, value, seconds)
+
+    def event(self, name: str, *, t: float | None = None, end: float | None = None, **fields: Any) -> RunEvent:
+        """Mark that `name` happened at `t` (to `end`, default `t`), with `fields`: in the MCAP on /events and in
+        `events.jsonl`, so `events()` and `query()` find it without reading the streams. Never thinned by fidelity."""
+        if self._closed:
+            raise RuntimeError(f"run {self.run_id} is closed")
+        reserved = sorted(set(fields) & {"start", "chunk"})
+        if reserved:
+            raise ValueError(f"event field name(s) {reserved} are reserved (name, start, end, chunk)")
+        start = time.time() if t is None else float(t)
+        stop = start if end is None else float(end)
+        if stop < start:
+            raise ValueError(f"event {name!r}: end ({stop}) is before start ({start})")
+        plain = _plain(dict(fields))
+        record = {"_type": EVENT_TYPE, "name": str(name), "start": start, "end": stop, "fields": plain}
+        self._write(EVENTS_TOPIC, record, start)
+        chunk = self._shards[-1].name
+        line = {"name": str(name), "start": start, "end": stop, "fields": plain, "chunk": chunk}
+        # WHY append + flush per event: the sidecar is the query index and must survive the same crash the MCAP does.
+        with open(self.path / EVENTS_FILE, "a") as handle:
+            handle.write(json.dumps(line, separators=(",", ":")) + "\n")
+        return RunEvent(self.run_id, self.path, str(name), start, stop, plain, chunk)
+
+    def _write(self, topic: str, value: Any, seconds: float) -> None:
+        chunk = math.floor(seconds / self._chunk_s) if self._chunk_s is not None else None
+        # WHY payload bytes: the writer buffers chunks, tell() lags. A message older than the open chunk (out of order,
+        # a few ms) stays in it: chunks only move forward.
+        if (self._writer is None or self._shard_bytes > SPLIT_BYTES
+                or (chunk is not None and self._chunk_index is not None and chunk > self._chunk_index)):
             self._open_shard()
+            self._chunk_index = chunk
+        span = self._spans.setdefault(self._shards[-1].name, [seconds, seconds])
+        span[0], span[1] = min(span[0], seconds), max(span[1], seconds)
         tree = _plain(value)
         type_name = _type_name(tree) if isinstance(tree, Mapping) else _type_name(value)
         key = f"{topic}\0{type_name}"
@@ -187,7 +261,6 @@ class Run:
                 self._schemas[type_name] = self._writer.register_schema(name=type_name, encoding="jsonschema", data=schema.encode())
             self._channels[key] = self._writer.register_channel(topic=topic, message_encoding="json",
                                                                 schema_id=self._schemas[type_name])
-        seconds = time.time() if t is None else float(t)
         stamp_ns = int(round(seconds * 1e9))
         data = json.dumps(tree, separators=(",", ":")).encode()
         self._writer.add_message(channel_id=self._channels[key], log_time=stamp_ns, publish_time=stamp_ns,
@@ -234,7 +307,12 @@ class Run:
                 pass
         if error is not None:
             self.manifest["tags"]["error"] = f"{type(error).__name__}: {error}"
-        files = [{"path": p.name, "bytes": p.stat().st_size, "format": "mcap"} for p in self._shards]
+        files = []
+        for p in self._shards:
+            entry: dict[str, Any] = {"path": p.name, "bytes": p.stat().st_size, "format": "mcap"}
+            if p.name in self._spans:  # run/1.1: the chunk's log-time span, so readers never open it to find out
+                entry["t_start"], entry["t_end"] = self._spans[p.name]
+            files.append(entry)
         for extra in sorted(self.path.rglob("*")):
             if extra.is_file() and extra.suffix != ".mcap" and extra.name not in ("run.json", "run.json.tmp"):
                 files.append({"path": str(extra.relative_to(self.path)), "bytes": extra.stat().st_size,
@@ -253,15 +331,17 @@ class Run:
 
 def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot: str | None = None,
            backend: str = "real", tags: Mapping[str, str] | None = None, keep: bool = False,
-           root: str | os.PathLike[str] | None = None, live: Any = None) -> Run:
+           root: str | os.PathLike[str] | None = None, live: Any = None, fidelity: Any = None) -> Run:
     """Open a new run folder. `kind` decides retention and upload (dev, fault, evidence, calibration, sim).
 
     `live` streams the same log calls to a viewer while the run records (data_recorder.live): None = `$ROBOT_RUNS_LIVE`
     or "auto" (into the running data-recorder's Rerun viewer, silently nothing if it is down); "rerun", "spawn",
     "foxglove", a list of them, or False for file only.
+
+    `fidelity` (a robot_msgs.data.Fidelity) makes this a low-tier run: each topic thinned to `rate_hz`, events kept.
     """
     return Run(name, kind=kind, deployment=deployment, robot=robot, backend=backend, tags=tags, keep=keep,
-               root=Path(root) if root else None, live=live)
+               root=Path(root) if root else None, live=live, fidelity=fidelity)
 
 
 def _write_json(target: Path, payload: Mapping[str, Any]) -> None:
@@ -329,7 +409,8 @@ def read_messages(path: str | os.PathLike[str]) -> Iterator[tuple[str, float, An
     shards = [path / f["path"] for f in json.loads((path / "run.json").read_text()).get("files", [])
               if f.get("format") == "mcap"] or sorted(path.glob("run*.mcap"))
     for shard in shards:
-        yield from _shard_messages(shard)
+        if shard.exists():  # a chunk retired after close is a gap, not an error
+            yield from _shard_messages(shard)
 
 
 def _shard_messages(shard: Path) -> Iterator[tuple[str, float, Any]]:
@@ -366,3 +447,347 @@ def update(path: str | os.PathLike[str], *, kind: str | None = None, keep: bool 
         manifest["tags"].update({str(k): str(v) for k, v in tags.items()})
     _write_json(target, manifest)
     return manifest
+
+
+# ---------------------------------------------------------------- run/1.1: chunks, events, stitched reads (PEP 0001)
+
+
+@dataclasses.dataclass(frozen=True)
+class RunEvent:
+    """One `run.event()`: `name` from `start` to `end` (s, the run's log clock) with its `fields`, and the chunk file
+    that holds it."""
+
+    run_id: str
+    path: Path
+    name: str
+    start: float
+    end: float
+    fields: Mapping[str, Any]
+    chunk: str | None
+
+    def to_event(self):
+        """As a `robot_msgs.data.Event` (trigger_id = name, labels = fields as strings), e.g. for select_windows()."""
+        from robot_msgs.data import Event
+
+        return Event(trigger_id=self.name, start=self.start, end=self.end,
+                     labels=tuple((str(k), str(v)) for k, v in self.fields.items()))
+
+
+@dataclasses.dataclass(frozen=True)
+class Chunk:
+    """One MCAP file of a run and the log-time span it holds (s). `closed` = it has its footer (a crash leaves the
+    last chunk open)."""
+
+    path: Path
+    t_start: float
+    t_end: float
+    closed: bool
+    run_id: str = ""
+    tier: str = "full"
+
+
+class Message(tuple):
+    """`(run_id, topic, t, value, tier)` plus `t_ns`, the exact MCAP log time (ns)."""
+
+    __slots__ = ()
+
+    def __new__(cls, run_id: str, topic: str, t_ns: int, value: Any, tier: str) -> Message:
+        return tuple.__new__(cls, (run_id, topic, t_ns / 1e9, value, tier, t_ns))
+
+    run_id = property(lambda self: self[0])
+    topic = property(lambda self: self[1])
+    t = property(lambda self: self[2])
+    value = property(lambda self: self[3])
+    tier = property(lambda self: self[4])
+    t_ns = property(lambda self: self[5])
+
+    def __repr__(self) -> str:
+        return f"Message(run_id={self.run_id!r}, topic={self.topic!r}, t={self.t!r}, tier={self.tier!r}, value={self.value!r})"
+
+
+@dataclasses.dataclass(frozen=True)
+class Clip:
+    """What `query()` returns per event: the event, the padded span, and the messages in it."""
+
+    event: RunEvent
+    start: float
+    end: float
+    messages: list[Message]
+
+
+def _manifest(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads((path / "run.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _shard_paths(path: Path, manifest: Mapping[str, Any]) -> list[Path]:
+    listed = [path / f["path"] for f in manifest.get("files", []) if f.get("format") == "mcap"]
+    return listed or sorted(path.glob("run*.mcap"))
+
+
+def _is_closed(shard: Path) -> bool:
+    size = shard.stat().st_size
+    if size <= 2 * len(MCAP_MAGIC):
+        return False
+    with open(shard, "rb") as handle:
+        handle.seek(size - len(MCAP_MAGIC))
+        return handle.read() == MCAP_MAGIC
+
+
+def _stream_records(shard: Path) -> Iterator[tuple[str, int, bytes]]:
+    """`(topic, log_time_ns, data)` of a footerless chunk in write order, up to the last whole record."""
+    channels: dict[int, str] = {}
+    with open(shard, "rb") as handle:
+        try:
+            for record in StreamReader(handle, skip_magic=False).records:
+                if isinstance(record, McapChannel):
+                    channels[record.id] = record.topic
+                elif isinstance(record, McapMessage):
+                    yield channels[record.channel_id], record.log_time, record.data
+        except Exception:  # the crash cut the file mid-record: what came before is all there is
+            return
+
+
+def chunks(path: str | os.PathLike[str]) -> list[Chunk]:
+    """The run's MCAP files in order, each with the log-time span it holds. Spans come from run.json (run/1.1, closed),
+    else the file's footer statistics, else (the crashed last chunk) a scan of it. Empty files are left out."""
+    path = Path(path)
+    manifest = _manifest(path)
+    listed = {f["path"]: f for f in manifest.get("files", []) if f.get("format") == "mcap"}
+    run_id = manifest.get("run_id", path.name)
+    tier = (manifest.get("fidelity") or {}).get("tier", "full")
+    found = []
+    for shard in _shard_paths(path, manifest):
+        entry = listed.get(shard.name, {})
+        if not shard.exists():  # retired after close (draft run/1.2) or never written: a gap, not an error
+            continue
+        if "t_start" in entry and "t_end" in entry:
+            found.append(Chunk(shard, float(entry["t_start"]), float(entry["t_end"]), True, run_id, tier))
+            continue
+        if _is_closed(shard):
+            with open(shard, "rb") as handle:
+                summary = make_reader(handle).get_summary()
+            stats = summary.statistics if summary else None
+            if stats is None or not stats.message_count:
+                continue
+            found.append(Chunk(shard, stats.message_start_time / 1e9, stats.message_end_time / 1e9, True, run_id, tier))
+        else:
+            times = [log_time for _, log_time, _ in _stream_records(shard)]
+            if times:
+                found.append(Chunk(shard, min(times) / 1e9, max(times) / 1e9, False, run_id, tier))
+    return found
+
+
+class _ChunkReader:
+    """Reads one chunk's messages in a span; a closed chunk seeks with its MCAP chunk index, an open one is streamed."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def messages(self, start: float, end: float, topics: set[str] | None) -> Iterator[tuple[str, int, Any]]:
+        if _is_closed(self.path):
+            # WHY ±1 µs on the index bounds, then the exact test in seconds: the index works in ns, the caller and
+            # every oracle compare t = log_time / 1e9 against the window, and the two must agree at the edges.
+            lo = None if math.isinf(start) else max(0, int(start * 1e9) - 1000)
+            hi = None if math.isinf(end) else int(end * 1e9) + 1000
+            with open(self.path, "rb") as handle:
+                for _, channel, message in make_reader(handle).iter_messages(
+                        topics=sorted(topics) if topics is not None else None, starting_at=lo, ending_at=hi,
+                        log_time_order=True):
+                    if start <= message.log_time / 1e9 <= end:
+                        yield channel.topic, message.log_time, json.loads(message.data)
+            return
+        rows = [(topic, log_time, data) for topic, log_time, data in _stream_records(self.path)
+                if (topics is None or topic in topics) and start <= log_time / 1e9 <= end]
+        rows.sort(key=lambda row: row[1])  # write order is not log order; one chunk is at most a minute, sort it
+        for topic, log_time, data in rows:
+            yield topic, log_time, json.loads(data)
+
+
+def _open_chunk(path: str | os.PathLike[str]) -> _ChunkReader:
+    return _ChunkReader(Path(path))
+
+
+def _select(selection: Any) -> list[Path]:
+    """`runs=` as run folders: None = every run in the catalog; else run ids, folder paths or Entry values."""
+    if selection is None:
+        return [entry.path for entry in catalog()]
+    if isinstance(selection, (str, os.PathLike, Entry)):
+        selection = [selection]
+    by_id: dict[str, Path] | None = None
+    found: list[Path] = []
+    for item in selection:
+        if isinstance(item, Entry):
+            found.append(item.path)
+            continue
+        candidate = Path(item)
+        if (candidate / "run.json").is_file():
+            found.append(candidate)
+            continue
+        if by_id is None:
+            by_id = {entry.run_id: entry.path for entry in catalog()}
+        if str(item) not in by_id:
+            raise KeyError(f"no run {item!r} under {[str(r) for r in roots()]}")
+        found.append(by_id[str(item)])
+    return found
+
+
+def _matches(fields: Mapping[str, Any], where: Mapping[str, Any] | None) -> bool:
+    for key, wanted in (where or {}).items():
+        if key not in fields:
+            return False
+        value = fields[key]
+        if callable(wanted):
+            try:
+                if not wanted(value):
+                    return False
+            except Exception:
+                return False
+        elif value != wanted:
+            return False
+    return True
+
+
+def _run_events(path: Path) -> list[RunEvent]:
+    manifest = _manifest(path)
+    run_id = manifest.get("run_id", path.name)
+    sidecar = path / EVENTS_FILE
+    found = []
+    if sidecar.is_file():
+        for line in sidecar.read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:  # a crash mid-line: the lines before it stand
+                continue
+            found.append(RunEvent(run_id, path, row["name"], float(row["start"]), float(row["end"]),
+                                  row.get("fields", {}), row.get("chunk")))
+        return found
+    for chunk in chunks(path):  # no sidecar (copied or trimmed folder): rebuild from the /events topic
+        for _, _, value in _open_chunk(chunk.path).messages(float("-inf"), float("inf"), {EVENTS_TOPIC}):
+            if isinstance(value, Mapping) and value.get("_type") == EVENT_TYPE:
+                found.append(RunEvent(run_id, path, value["name"], float(value["start"]), float(value["end"]),
+                                      value.get("fields", {}), chunk.path.name))
+    return found
+
+
+def events(name: str | None = None, where: Mapping[str, Any] | None = None, runs: Any = None) -> list[RunEvent]:
+    """Every event named `name` (any if None) whose fields match `where` (equality, or a callable on the value), across
+    `runs` (None = the whole catalog), in time order. Reads only `events.jsonl` sidecars."""
+    found = [event for path in _select(runs) for event in _run_events(path)
+             if (name is None or event.name == name) and _matches(event.fields, where)]
+    return sorted(found, key=lambda e: (e.start, e.run_id))
+
+
+def _span(window: Any) -> tuple[float, float]:
+    if window is None:
+        return float("-inf"), float("inf")
+    if hasattr(window, "start") and hasattr(window, "end"):
+        return float(window.start), float(window.end)
+    start, end = window
+    return float(start), float(end)
+
+
+def _merge_intervals(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[list[float]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(a, b) for a, b in merged]
+
+
+def _covered(t: float, spans: list[tuple[float, float]]) -> bool:
+    return any(a <= t <= b for a, b in spans)
+
+
+def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str = "best") -> Iterator[Message]:
+    """Every message in `window` (`(start, end)` s inclusive, a RecordingRef, or None for all) on `topics` (None = all)
+    across `runs` (None = the catalog), as one stream in `t` order: stitched across chunks and runs, crashed runs
+    included, opening only the chunks the window touches.
+
+    `fidelity`: "full" or "low" reads that tier only; "best" reads full-tier runs and fills in from low-tier runs only
+    where no full-tier run covers that topic at that time (a full run covers its first-to-last message span).
+    """
+    if fidelity not in ("best", *TIERS):
+        raise ValueError(f"fidelity must be 'best', 'full' or 'low', got {fidelity!r}")
+    start, end = _span(window)
+    wanted = None if topics is None else ({topics} if isinstance(topics, str) else set(topics))
+    picked: list[Chunk] = []
+    coverage: dict[str, list[tuple[float, float]]] = {}  # full-tier run spans per topic, for "best"
+    full_runs: list[list[Chunk]] = []
+    for path in _select(runs):
+        run_chunks = chunks(path)
+        if not run_chunks:
+            continue
+        tier = run_chunks[0].tier
+        if fidelity != "best" and tier != fidelity:
+            continue
+        if fidelity == "best" and tier == "full":
+            full_runs.append(run_chunks)
+        picked += [c for c in run_chunks if c.t_end >= start and c.t_start <= end]
+    low_in_play = fidelity == "best" and any(c.tier == "low" for c in picked)
+    if low_in_play:
+        for run_chunks in full_runs:
+            span = (run_chunks[0].t_start, max(c.t_end for c in run_chunks))
+            for topic in _run_topics(run_chunks):
+                coverage.setdefault(topic, []).append(span)
+        coverage = {topic: _merge_intervals(spans) for topic, spans in coverage.items()}
+
+    def stream(chunk: Chunk) -> Iterator[Message]:
+        for topic, log_time, value in _open_chunk(chunk.path).messages(start, end, wanted):
+            if chunk.tier == "low" and low_in_play and _covered(log_time / 1e9, coverage.get(topic, [])):
+                continue  # a full-tier run has this stretch of this topic
+            yield Message(chunk.run_id, topic, log_time, value, chunk.tier)
+
+    # WHY a lazy k-way merge: open a chunk only once the merged stream reaches its t_start, so a long window over many
+    # runs never holds every file open, and overlapping runs (or out-of-order writes) still come out in t order.
+    pending = sorted(picked, key=lambda c: (c.t_start, c.run_id, c.path.name))
+    heap: list[tuple[int, str, int, Message, Iterator[Message]]] = []
+    order = 0
+    while pending or heap:
+        while pending and (not heap or pending[0].t_start * 1e9 <= heap[0][0]):
+            iterator = stream(pending.pop(0))
+            first = next(iterator, None)
+            if first is not None:
+                heapq.heappush(heap, (first.t_ns, first.run_id, order, first, iterator))
+                order += 1
+        if not heap:
+            continue
+        _, _, _, message, iterator = heapq.heappop(heap)
+        yield message
+        following = next(iterator, None)
+        if following is not None:
+            heapq.heappush(heap, (following.t_ns, following.run_id, order, following, iterator))
+            order += 1
+
+
+def _run_topics(run_chunks: list[Chunk]) -> set[str]:
+    found: set[str] = set()
+    for chunk in run_chunks:
+        if chunk.closed and _is_closed(chunk.path):
+            with open(chunk.path, "rb") as handle:
+                summary = make_reader(handle).get_summary()
+            if summary is not None:
+                found |= {channel.topic for channel in summary.channels.values()}
+                continue
+        found |= {topic for topic, _, _ in _stream_records(chunk.path)}
+    return found
+
+
+def query(name: str, where: Mapping[str, Any] | None = None, pad_s: Any = 0.0, topics: Any = None, runs: Any = None,
+          fidelity: str = "best") -> list[Clip]:
+    """One `Clip` per event named `name` whose fields match `where`: the event's span widened by `pad_s` (seconds on
+    both sides, or a robot_msgs.data.Window for before/after), with that run's messages in it, e.g.
+    `query("grasp", where={"outcome": "fail"}, pad_s=2)` = every failed grasp ± 2 s."""
+    if hasattr(pad_s, "before_s") and hasattr(pad_s, "after_s"):
+        before, after = float(pad_s.before_s), float(pad_s.after_s)
+    else:
+        before = after = float(pad_s)
+    clips = []
+    for event in events(name, where, runs):
+        start, end = event.start - before, event.end + after
+        clips.append(Clip(event, start, end, list(load((start, end), topics, [event.path], fidelity))))
+    return clips

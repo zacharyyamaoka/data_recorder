@@ -44,7 +44,7 @@ sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", 47800))
 
 The other streams (`joints`, `stage`, `flag`, `event`, `fault`, `control`) are listed in the contract.
 
-## Record a run (run/1: one folder per run)
+## Record a run (run/1.1: one folder per run)
 
 Every run — real, sim, a script, a calibration — goes through one door. It picks the id, the folder, the shards, the git sha
 and the host, and writes `run.json` at open and close. Contract: [docs/RUN_FOLDER.md](docs/RUN_FOLDER.md).
@@ -64,7 +64,27 @@ calibration, sim) and `keep` decide retention and upload, never the folder. List
 /home/bam/data_recorder/.venv/bin/data-recorder runs
 ```
 
-`data-recorder runs --keep <run_id>` pins one; `--tag`, `--set-kind` and `--json` too. Foxglove opens `run.mcap` as is.
+`data-recorder runs --keep <run_id>` pins one; `--tag`, `--set-kind` and `--json` too. Foxglove opens every `run.NNNN.mcap` as is.
+
+**Chunks, events, any window (run/1.1, [PEP 0001](docs/peps/0001-run-1.1-time-chunks-and-events.md)).** Log everything
+continuously; the MCAP is cut into 60 s chunks of log time (`run.0001.mcap …`, aligned to whole minutes on the epoch
+clock). Mark what happened with `run.event()`; read any window back stitched across chunks and runs, crashed runs included:
+
+```python
+import time
+from data_recorder import runs
+
+with runs.record("pick cell", kind="dev") as run:
+    run.log("/joints/q", {"position": [0.1, 0.2]})                    # t defaults to epoch wall time
+    run.event("grasp", outcome="fail", object="bottle", force_n=3.2)  # in the MCAP (/events) and in events.jsonl
+
+runs.events("grasp", where={"outcome": "fail"})                        # every failed grasp, from the sidecars only
+runs.query("grasp", where={"outcome": "fail"}, pad_s=2)               # one Clip per failed grasp, ± 2 s of messages
+runs.load(window=(time.time() - 60, time.time()), topics=["/joints/q"])  # Messages in t order, any window, any runs
+```
+
+`record(fidelity=Fidelity(rate_hz=2.0, image_rate_hz=0.2))` makes a low-tier run (each topic thinned to 2 Hz, events
+kept); `load(fidelity="best")` reads full-tier runs and fills from low-tier ones only where no full-tier run covers.
 
 **Live while it records.** The same `run.log()` also streams to a viewer (`data_recorder/live.py`): by default (`live="auto"`)
 into the running data-recorder's web viewer, as its own recording named after the run; nothing happens if the service is down.
