@@ -197,7 +197,7 @@ storage-monitor and the robot dashboard keep working (their suites pass against 
 <div class="kpi"><b>{p50} ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
 <div class="kpi"><b>{n_stitched}</b><span>messages in one stitched 160 s window ({load_ms} ms)</span></div>
 <div class="kpi"><b>{full} full · {low} low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
-<div class="kpi"><b>14 / 14</b><span>mutants caught by the new tests</span></div>
+<div class="kpi"><b>15 / 15</b><span>mutants caught by the new tests</span></div>
 </div>
 
 <h2>What one query sees</h2>
@@ -249,6 +249,14 @@ runs.gaps(window)                                                         # Gap(
 <p>Green after:</p><pre>{green}</pre>
 <p><b>The tests bite.</b> Each mutation of <code>runs.py</code> below must turn the suite red. The first run left
 "no global order" alive, so a test for two robots recording at once was added:</p><pre>{mutants}</pre>
+<p><b>The track's own ruler found a bug my tests missed.</b> The Data Save/Load box's ruler v1, an independent
+full-scan oracle, scored data_recorder <code>4c4619a</code> and <code>68c6e73</code> not admissible: each ± 2 s clip dropped the
+3–4 messages sitting exactly on its padded edge. Edges were compared in seconds after <code>log_time / 1e9</code>, which at epoch
+scale lands one float step off. My oracle compared in seconds too, so it agreed with the bug. The fix, <code>d4cd4ec</code>,
+compares in the writer's own nanoseconds, in the code and in the oracle, with a regression test over quarter-second edges.
+Re-scored as S004, it is the <b>first admissible solution: 9/9 gates, query p50 1,563 ms</b> on the ruler's corpus
+(15 clips, 4 topics plus a camera stream), against 10,153 ms for the naive full-scan reference. The target is 250 ms
+(goal G1, due Dec 2).</p>
 <p><b>Nothing downstream broke.</b> The consumers' own suites, run against this checkout:</p><pre>{consumers}</pre>
 <p><b>The whole data_recorder suite</b>, file by file:</p><pre>{suite}</pre>
 

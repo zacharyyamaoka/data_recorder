@@ -30,10 +30,10 @@ Landed on data_recorder <code>main</code>; the contract went first and alone (<c
 storage-monitor and the robot dashboard keep working (their suites pass against it).</p>
 
 <div class="kpis">
-<div class="kpi"><b>73 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
-<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (91 ms)</span></div>
+<div class="kpi"><b>106 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
+<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (140 ms)</span></div>
 <div class="kpi"><b>6001 full · 200 low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
-<div class="kpi"><b>14 / 14</b><span>mutants caught by the new tests</span></div>
+<div class="kpi"><b>15 / 15</b><span>mutants caught by the new tests</span></div>
 </div>
 
 <h2>What one query sees</h2>
@@ -508,26 +508,33 @@ FAILED tests/test_run_chunks_events.py::test_low_fidelity_thins_each_topic_but_n
 FAILED tests/test_run_chunks_events.py::test_load_falls_back_to_low_rate_where_full_rate_is_gone
 13 failed in 2.80s
 </pre>
-<p>Green after:</p><pre>19 passed, 4 warnings in 6.84s
+<p>Green after:</p><pre>20 passed, 4 warnings in 9.43s
 </pre>
 <p><b>The tests bite.</b> Each mutation of <code>runs.py</code> below must turn the suite red. The first run left
-"no global order" alive, so a test for two robots recording at once was added:</p><pre>CAUGHT  no time chunks: 1 failed in 2.15s
-CAUGHT  no fallback filtering: 1 failed, 13 passed, 2 warnings in 9.99s
-CAUGHT  exclusive window end: 1 failed, 6 passed, 1 warning in 4.56s
-CAUGHT  open every chunk: 1 failed, 8 passed, 2 warnings in 5.14s
-CAUGHT  no thinning: 1 failed, 12 passed, 2 warnings in 9.13s
-CAUGHT  sidecar ignored: 1 failed, 3 passed in 2.38s
-CAUGHT  no global order (chain): 1 failed, 7 passed, 2 warnings in 3.82s
-CAUGHT  retired chunk crashes chunks(): 1 failed, 14 passed, 3 warnings in 10.36s
-CAUGHT  retired chunk crashes read_messages(): 1 failed, 14 passed, 4 warnings in 8.95s
-CAUGHT  gaps never warn: 1 failed, 15 passed in 8.59s
-CAUGHT  chunk edges counted as gaps: 1 failed, 14 passed, 8 warnings in 8.30s
-CAUGHT  chunks.jsonl ignored: 1 failed, 14 passed, 4 warnings in 10.24s
-CAUGHT  no chunk summary: 1 failed, 17 passed, 4 warnings in 8.98s
-CAUGHT  crashed chunk dropped: 1 failed, 10 passed, 2 warnings in 6.67s
-cted
-exit=0
+"no global order" alive, so a test for two robots recording at once was added:</p><pre>CAUGHT  no time chunks: 1 failed in 2.30s
+CAUGHT  no fallback filtering: 1 failed, 13 passed, 2 warnings in 7.73s
+CAUGHT  exclusive window end: 1 failed, 6 passed, 1 warning in 3.38s
+CAUGHT  edges in seconds again: 1 failed, 19 passed, 4 warnings in 9.25s
+CAUGHT  open every chunk: 1 failed, 8 passed, 2 warnings in 5.89s
+CAUGHT  no thinning: 1 failed, 12 passed, 2 warnings in 8.29s
+CAUGHT  sidecar ignored: 1 failed, 3 passed in 2.46s
+CAUGHT  no global order (chain): 1 failed, 7 passed, 2 warnings in 4.47s
+CAUGHT  retired chunk crashes chunks(): 1 failed, 14 passed, 3 warnings in 8.36s
+CAUGHT  retired chunk crashes read_messages(): 1 failed, 14 passed, 4 warnings in 7.34s
+CAUGHT  gaps never warn: 1 failed, 15 passed in 8.13s
+CAUGHT  chunk edges counted as gaps: 1 failed, 14 passed, 8 warnings in 7.40s
+CAUGHT  chunks.jsonl ignored: 1 failed, 14 passed, 4 warnings in 7.94s
+CAUGHT  no chunk summary: 1 failed, 17 passed, 4 warnings in 7.81s
+CAUGHT  crashed chunk dropped: 1 failed, 10 passed, 2 warnings in 6.07s
 </pre>
+<p><b>The track's own ruler found a bug my tests missed.</b> The Data Save/Load box's ruler v1, an independent
+full-scan oracle, scored data_recorder <code>4c4619a</code> and <code>68c6e73</code> not admissible: each ± 2 s clip dropped the
+3–4 messages sitting exactly on its padded edge. Edges were compared in seconds after <code>log_time / 1e9</code>, which at epoch
+scale lands one float step off. My oracle compared in seconds too, so it agreed with the bug. The fix, <code>d4cd4ec</code>,
+compares in the writer's own nanoseconds, in the code and in the oracle, with a regression test over quarter-second edges.
+Re-scored as S004, it is the <b>first admissible solution: 9/9 gates, query p50 1,563 ms</b> on the ruler's corpus
+(15 clips, 4 topics plus a camera stream), against 10,153 ms for the naive full-scan reference. The target is 250 ms
+(goal G1, due Dec 2).</p>
 <p><b>Nothing downstream broke.</b> The consumers' own suites, run against this checkout:</p><pre>storage-monitor  tests/test_robot_runs.py   31 passed in 109.85s   (its stdlib run.json reader, cross-checked against data_recorder.runs.catalog())
 robot_dashboards tests/test_dashboard.py    10 passed in 18.30s    (imports data_recorder from this checkout: /home/bam/bam_ws/src/core/data_recorder/src)
 </pre>
