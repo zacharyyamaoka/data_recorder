@@ -17,6 +17,7 @@ already round-trip through `to_dict()`. A CDR/ROS encoding can come later as `ru
 from __future__ import annotations
 
 import dataclasses
+import bisect
 import heapq
 import json
 import math
@@ -78,8 +79,19 @@ FLUSH_EVERY_S = 1.0
 # WHY a small queue that WAITS when full (ruler v2, S006, 2026-11-30): a sim logging faster than the writer built a
 # ~146 s backlog with a 200k queue, and a SIGKILL lost all of it. A 1 kHz robot loop never fills 10k; a faster producer
 # is slowed to the writer's pace (run.json backpressure_s) and a crash loses at most what the queue holds (< 1 s).
-QUEUE_MAX = 10_000  # messages waiting for the writer thread
-QUEUE_FULL = "block"  # "block": log() waits for room (nothing lost); "drop": log() never waits, drops and counts
+QUEUE_MAX = 5_000  # messages waiting for the writer thread (S007: 10k of camera-heavy messages took > 1 s to drain)
+# WHY flush on idle: after a burst the backlog drained but sat unflushed until the 1 s tick, and a crash in between lost
+# up to 8.8 s of a sim's log time (ruler v2, S007). The writer flushes once nothing new has come for IDLE_FLUSH_S.
+IDLE_FLUSH_S = 0.1
+# WHY the policy follows the backend (2026-11-30): a robot's log() must never wait (Zach's top concern), so on a real
+# backend a full queue drops, counts (run.json dropped_messages) and records the dropped span as a `missing` gap; a sim
+# is not a robot and its record must be complete (ruler v2 checks every message), so there a full queue waits.
+# None = by backend; "drop" or "block" forces one for every run.
+QUEUE_FULL: str | None = None
+# A real robot's queue is large: it is the buffer that rides out a disk hiccup without dropping (a 1 kHz robot never
+# fills it otherwise); a sim's is small: it waits, and a crash loses at most what the queue holds.
+DROP_QUEUE_MAX = 100_000
+WAITING_BACKENDS = ("sim", "mujoco", "kin", "twin")
 YIELD_EVERY_S = 0.0002  # the writer hands the GIL back after this much work (a 100 us caller budget, not per message)
 OPEN_CHUNKS = 2  # the newest chunks kept open for out-of-order messages
 OPEN_WALL_S = 2.0  # and any chunk written to in the last 2 s of wall time
@@ -174,6 +186,7 @@ class _Shard:
         self.topics: dict[str, int] = {}
         self.events: dict[str, int] = {}
         self.last_write = time.monotonic()
+        self.dirty = False  # written since the last flush
 
     def add(self, topic: str, tree: Any, type_name: str, stamp_ns: int, sequence: int) -> int:
         key = f"{topic}\0{type_name}"
@@ -193,11 +206,16 @@ class _Shard:
         self.topics[topic] = self.topics.get(topic, 0) + 1
         self.bytes += len(data)
         self.last_write = time.monotonic()
+        self.dirty = True
         return len(data)
 
     def flush(self) -> None:
-        self.writer.flush()
-        self.handle.flush()
+        """Make what was written readable after a crash. Nothing to flush, nothing touched (an idle run's files keep
+        their mtime, so a dead process still reads as crashed)."""
+        if self.dirty:
+            self.writer.flush()
+            self.handle.flush()
+            self.dirty = False
 
     def finish(self) -> dict[str, Any]:
         """Footer, close, and the run.json files[] entry (run/1.1 chunk summary, actual t range)."""
@@ -263,6 +281,7 @@ class Run:
         self._closed = False
         self._dropped = 0  # caller side: refused past QUEUE_MAX ("drop")
         self._backpressure_ns = 0  # caller side: time log() waited for room ("block")
+        self._drops: list[list[float]] = []  # caller side: [t_start, t_end, messages] of dropped stretches (absolute s)
         # writer-thread state
         self._chunk_s = CHUNK_S
         self._open: dict[int | None, _Shard] = {}
@@ -275,6 +294,11 @@ class Run:
         self._sequence = 0
         self._last_flush = time.monotonic()
         self._failed: BaseException | None = None
+        self._manifest_lock = threading.Lock()
+        self._last_write = time.monotonic()
+        # events.jsonl lines whose event is not flushed to its MCAP yet: (file name, line). WHY: written straight away,
+        # a crash left the sidecar naming a chunk whose MCAP had lost the event (ruler v2 E1/chunk, S007).
+        self._pending_lines: list[tuple[str, str]] = []
         self._flush_manifest()
         from data_recorder import live as live_sinks
 
@@ -285,12 +309,20 @@ class Run:
 
     # ── the caller's side: snapshot, enqueue, return ─────────────────────────────────────────────
 
-    def _enqueue(self, item: tuple) -> None:
+    def _enqueue(self, item: tuple, *, droppable: bool = True, seconds: float | None = None) -> None:
         if self._failed is not None:
             raise RuntimeError(f"run {self.run_id}: the writer failed: {type(self._failed).__name__}: {self._failed}")
-        if self._queue.qsize() >= QUEUE_MAX:
-            if QUEUE_FULL == "drop":
+        policy = QUEUE_FULL or ("block" if self.manifest["backend"] in WAITING_BACKENDS else "drop")
+        if droppable and self._queue.qsize() >= (QUEUE_MAX if policy == "block" else DROP_QUEUE_MAX):
+            if policy == "drop":
                 self._dropped += 1
+                at = self._absolute_ns(seconds) / 1e9 if seconds is not None else time.time()
+                if self._drops and at - self._drops[-1][1] <= 1.0:
+                    self._drops[-1][1] = max(self._drops[-1][1], at)
+                    self._drops[-1][0] = min(self._drops[-1][0], at)
+                    self._drops[-1][2] += 1
+                else:
+                    self._drops.append([at, at, 1])
                 return
             began = time.perf_counter_ns()
             while self._queue.qsize() >= QUEUE_MAX and self._failed is None and self._thread.is_alive():
@@ -314,7 +346,8 @@ class Run:
                 return
             self._last_kept[topic] = seconds
         tree = _plain(value)
-        self._enqueue(("m", topic, tree, _type_name(tree) if isinstance(tree, Mapping) else _type_name(value), seconds))
+        self._enqueue(("m", topic, tree, _type_name(tree) if isinstance(tree, Mapping) else _type_name(value), seconds),
+                      seconds=seconds)
 
     def event(self, name: str, *, t: float | None = None, end: float | None = None, **fields: Any) -> RunEvent:
         """Mark that `name` happened at `t` (to `end`, default `t`), with `fields`: in the MCAP on /events and in
@@ -334,7 +367,7 @@ class Run:
         # stored and returned as absolute epoch (run/1.2); an epoch t is kept as the very float the producer passed
         start_abs = start if start >= RELATIVE_BELOW_S else start_ns / 1e9
         stop_abs = stop if stop >= RELATIVE_BELOW_S else stop_ns / 1e9
-        self._enqueue(("e", str(name), plain, start, start_abs, stop_abs))
+        self._enqueue(("e", str(name), plain, start, start_abs, stop_abs), droppable=False)  # events never drop
         return RunEvent(self.run_id, self.path, str(name), start_abs, stop_abs, plain, None)
 
     def _absolute_ns(self, seconds: float) -> int:
@@ -366,17 +399,34 @@ class Run:
                         item = self._queue.get_nowait()
                     except queue.Empty:
                         item = None
-                if time.monotonic() - self._last_flush >= FLUSH_EVERY_S:
-                    for shard in list(self._open.values()):
-                        shard.flush()
-                    self._last_flush = time.monotonic()
+                now = time.monotonic()
+                if now - self._last_flush >= FLUSH_EVERY_S:
+                    self._flush_all()
                     self._close_idle()
+                elif item is None and now - self._last_write >= IDLE_FLUSH_S and \
+                        any(shard.dirty for shard in self._open.values()):
+                    self._flush_all()  # gone idle: what came is on disk now, not at the next tick
             except BaseException as error:  # reported to the caller on its next log(); the run keeps what it wrote
                 self._failed = error
                 return
             # WHY yield: a Python writer thread holds the GIL up to the 5 ms switch interval, which alone would break the
             # caller's 100 us budget; sleep(0) hands it back at once.
             time.sleep(0)
+
+    def _flush_all(self) -> None:
+        for shard in list(self._open.values()):
+            shard.flush()
+        self._write_lines(None)
+        self._last_flush = time.monotonic()
+
+    def _write_lines(self, only: str | None) -> None:
+        """Append the pending events.jsonl lines (all, or those of file `only`) once their MCAP is on disk."""
+        ready = [line for name, line in self._pending_lines if only is None or name == only]
+        if not ready:
+            return
+        self._pending_lines = [(name, line) for name, line in self._pending_lines if only is not None and name != only]
+        with open(self.path / EVENTS_FILE, "a") as handle:
+            handle.write("".join(line + "\n" for line in ready))
 
     def _write_now(self, kind: str, *payload: Any) -> None:
         if kind == "m":
@@ -390,13 +440,13 @@ class Run:
             shard = self._put(EVENTS_TOPIC, record, EVENT_TYPE, self._absolute_ns(producer_start), producer_start)
             shard.events[name] = shard.events.get(name, 0) + 1
             line = {"name": name, "start": start_abs, "end": stop_abs, "fields": plain, "chunk": shard.path.name}
-            # WHY append + flush per event: the sidecar is the query index and must survive the same crash the MCAP does.
-            with open(self.path / EVENTS_FILE, "a") as handle:
-                handle.write(json.dumps(line, separators=(",", ":")) + "\n")
+            # the sidecar is the query index: it is written with the flush that makes its event durable, never before
+            self._pending_lines.append((shard.path.name, json.dumps(line, separators=(",", ":"))))
 
     def _put(self, topic: str, tree: Any, type_name: str, stamp_ns: int, producer_seconds: float) -> _Shard:
         shard = self._route(stamp_ns / 1e9)
         shard.add(topic, tree, type_name, stamp_ns, self._sequence)
+        self._last_write = time.monotonic()
         self._sequence += 1
         for sink in list(self.live):
             try:
@@ -445,6 +495,7 @@ class Run:
     def _finish(self, chunk: int | None) -> None:
         shard = self._open.pop(chunk)
         self._finished.append(shard.finish())
+        self._write_lines(shard.path.name)  # its MCAP is closed and footered: its events are durable
         if chunk is not None:
             self._closed_high = chunk if self._closed_high is None else max(self._closed_high, chunk)
         self.manifest["files"] = sorted(self._finished, key=lambda f: f["path"])
@@ -481,7 +532,8 @@ class Run:
         self.manifest["keep"] = True
 
     def _flush_manifest(self) -> None:
-        _write_json(self.path / "run.json", self.manifest)
+        with self._manifest_lock:  # the writer thread and the caller both rewrite it
+            _write_json(self.path / "run.json", self.manifest)
 
     def close(self, error: BaseException | None = None) -> None:
         """Write everything queued, close every chunk, write run.json. Live views get at most CLOSE_BUDGET_S between
@@ -493,6 +545,7 @@ class Run:
         self._thread.join()  # the final flush: what was logged is written (bounded by the backlog, never by a viewer)
         for chunk in list(self._open):
             self._finish(chunk)
+        self._write_lines(None)
         self._close_live()
         if error is not None:
             self.manifest["tags"]["error"] = f"{type(error).__name__}: {error}"
@@ -500,7 +553,7 @@ class Run:
             self.manifest["tags"]["writer_error"] = f"{type(self._failed).__name__}: {self._failed}"
         files = sorted(self._finished, key=lambda f: f["path"])
         for extra in sorted(self.path.rglob("*")):
-            if extra.is_file() and extra.suffix != ".mcap" and extra.name not in ("run.json", "run.json.tmp"):
+            if extra.is_file() and extra.suffix != ".mcap" and not extra.name.startswith("run.json"):
                 files.append({"path": str(extra.relative_to(self.path)), "bytes": extra.stat().st_size,
                               "format": extra.suffix.lstrip(".") or "bin"})
         self.manifest["files"] = files
@@ -508,6 +561,8 @@ class Run:
         self.manifest["late_messages"] = self._late
         self.manifest["dropped_messages"] = self._dropped
         self.manifest["backpressure_s"] = round(self._backpressure_ns / 1e9, 6)
+        if self._drops:  # what log() refused, so gaps() can say so (reason "missing")
+            self.manifest["dropped"] = [{"t_start": a, "t_end": b, "messages": int(n)} for a, b, n in self._drops]
         self.manifest["ended_utc"] = _utc_iso(time.time())
         self._flush_manifest()
 
@@ -560,7 +615,9 @@ def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot
 
 
 def _write_json(target: Path, payload: Mapping[str, Any]) -> None:
-    tmp = target.with_name(target.name + ".tmp")
+    # WHY a temp name per writer (2026-12-01): one shared run.json.tmp let two writers at once (the writer thread and
+    # the caller; two processes calling update()) rename each other's temp away. Each rename is still atomic.
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n")
     os.replace(tmp, target)
 
@@ -582,8 +639,18 @@ class Entry:
         manifest = json.loads((path / "run.json").read_text())
         if manifest.get("schema") != SCHEMA:
             raise ValueError(f"{path}: not {SCHEMA}")
-        files = [p for p in path.rglob("*") if p.is_file()]
-        return cls(path, manifest, sum(p.stat().st_size for p in files), max(p.stat().st_mtime for p in files))
+        # WHY stat each file once and skip what vanished: a recording run rewrites run.json through a temp file, and a
+        # listing that caught the temp crashed catalog() when it was gone a moment later (2026-12-01).
+        sizes, mtimes = 0, []
+        for item in path.rglob("*"):
+            try:
+                stat = item.stat()
+            except FileNotFoundError:
+                continue
+            if item.is_file() and not item.name.endswith(".tmp"):
+                sizes += stat.st_size
+                mtimes.append(stat.st_mtime)
+        return cls(path, manifest, sizes, max(mtimes) if mtimes else (path / "run.json").stat().st_mtime)
 
     @property
     def run_id(self) -> str:
@@ -920,8 +987,10 @@ class _ChunkReader:
         self.path = Path(path)
         self.offset_ns = 0  # set by the caller from Chunk.offset_ns: file log_time + offset = absolute epoch ns
 
-    def messages(self, start: float, end: float, topics: set[str] | None) -> Iterator[tuple[str, int, Any]]:
-        """`(topic, absolute log_time ns, value)` with start <= t <= end (absolute s)."""
+    def messages(self, start: float, end: float, topics: set[str] | None,
+                 keep: Any = None) -> Iterator[tuple[str, int, Any]]:
+        """`(topic, absolute log_time ns, value)` with start <= t <= end (absolute s). `keep(log_time)`, if given, is
+        asked before a message is decoded (decoding is most of a read's cost)."""
         offset = self.offset_ns
         if _is_closed(self.path):
             lo = None if math.isinf(start) else max(0, _ns(start) - offset - EDGE_SLACK_NS)
@@ -932,12 +1001,14 @@ class _ChunkReader:
                 for _, channel, message in make_reader(handle).iter_messages(
                         topics=sorted(topics) if topics is not None else None, starting_at=lo, ending_at=hi,
                         log_time_order=True):
-                    if _ns(start) - EDGE_SLACK_NS <= message.log_time + offset <= _ns(end) + EDGE_SLACK_NS:
+                    if _ns(start) - EDGE_SLACK_NS <= message.log_time + offset <= _ns(end) + EDGE_SLACK_NS and \
+                            (keep is None or keep(message.log_time + offset)):
                         yield channel.topic, message.log_time + offset, json.loads(message.data)
             return
         rows = [(topic, log_time + offset, data) for topic, log_time, data in _stream_records(self.path)
                 if (topics is None or topic in topics)
-                and _ns(start) - EDGE_SLACK_NS <= log_time + offset <= _ns(end) + EDGE_SLACK_NS]
+                and _ns(start) - EDGE_SLACK_NS <= log_time + offset <= _ns(end) + EDGE_SLACK_NS
+                and (keep is None or keep(log_time + offset))]
         rows.sort(key=lambda row: row[1])  # write order is not log order; one chunk is at most a minute, sort it
         for topic, log_time, data in rows:
             yield topic, log_time, json.loads(data)
@@ -1059,10 +1130,13 @@ def _covered(log_time: int, spans: list[tuple[float, float]]) -> bool:
 
 
 def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str = "best",
-         on_gap: str = "warn") -> Iterator[Message]:
+         on_gap: str = "warn", by_clip: bool = False) -> Iterator[Any]:
     """Every message in `window` (`(start, end)` s inclusive, a RecordingRef, or None for all) on `topics` (None = all)
     — or, the outer API (robot_msgs PEP 0001), `window` is a robot_msgs `Query` (its clips' messages, or its `time`
-    over the runs it selects; its topics and fidelity) or a robot_msgs `Clip` (that clip's span of its run).
+    over the runs it selects; its topics and fidelity) or a robot_msgs `Clip` (that clip's span of its run), or a list
+    of Clips. Many windows of a run are read in ONE pass: each chunk file once per call, not once per window.
+    `by_clip=True` (a Query or Clips) yields `(clip, [messages])` pairs in clip order instead of one stream; a message
+    inside two overlapping clips is in both.
     across `runs` (None = the catalog), as one stream in `t` order: stitched across chunks and runs, crashed runs
     included, opening only the chunks the window touches.
 
@@ -1077,7 +1151,15 @@ def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str
     Nothing is ever invented for a gap.
     """
     if _is_query(window):
+        if by_clip:
+            clips = _query_clips(window, runs)
+            yield from _load_clips(clips, topics if topics is not None else (list(window.topics) or None),
+                                   window.fidelity, on_gap, by_clip=True)
+            return
         yield from _load_query(window, runs, on_gap, topics)
+        return
+    if isinstance(window, (list, tuple)) and window and all(_is_clip(c) for c in window):
+        yield from _load_clips(list(window), topics, fidelity, on_gap, by_clip=by_clip)
         return
     if _is_clip(window):
         clip_runs = runs if runs is not None else [window.run_id]
@@ -1182,12 +1264,11 @@ def query(name: Any, where: Mapping[str, Any] | None = None, pad_s: Any = 0.0, t
         before, after = float(pad_s.before_s), float(pad_s.after_s)
     else:
         before = after = float(pad_s)
-    clips = []
-    for event in events(name, where, runs):
-        start, end = event.start - before, event.end + after
-        clips.append(Clip(event, start, end, list(load((start, end), topics, [event.path], fidelity, on_gap="ignore")),
-                          gaps((start, end), runs=[event.path], fidelity=fidelity)))
-    return clips
+    found = events(name, where, runs)
+    spans = [(event.path, event.start - before, event.end + after) for event in found]
+    grouped = _read_windows(spans, topics, fidelity)  # one pass per chunk file, not per event
+    return [Clip(event, start, end, messages, gaps((start, end), runs=[event.path], fidelity=fidelity))
+            for event, (_, start, end), messages in zip(found, spans, grouped)]
 
 
 def _chunk_states(path: Path) -> dict[str, str]:
@@ -1236,6 +1317,12 @@ def _gaps(window: Any, runs: Any = None, fidelity: str = "best") -> list[Gap]:
                 missing.append(Gap(chunk.t_start, stop, reason, chunk.run_id, chunk.path.name))
     covered = _merge_intervals(present)
     found: list[Gap] = []
+    for path in selected:  # stretches log() dropped on a full queue: here in time, missing in content
+        manifest = _manifest(path)
+        for drop in manifest.get("dropped") or []:
+            a, b = max(float(drop["t_start"]), start), min(float(drop["t_end"]), end)
+            if b >= a:
+                found.append(Gap(a, b, "missing", manifest.get("run_id", path.name), None))
     for gap in missing:
         for a, b in _subtract([(max(gap.start, start), min(gap.end, end))], covered):
             found.append(dataclasses.replace(gap, start=a, end=b))
@@ -1350,12 +1437,7 @@ def _load_query(q: Any, runs: Any, on_gap: str, topics: Any = None) -> Iterator[
         window = (q.time.start, q.time.end) if q.time is not None else None
         yield from load(window, topics, selected, q.fidelity, on_gap)
         return
-    by_run: dict[str, list[tuple[float, float]]] = {}
-    for clip in _query_clips(q, runs):
-        by_run.setdefault(clip.run_id, []).append((clip.start, clip.end))
-    streams = [load(span, topics, [run_id], q.fidelity, on_gap)
-               for run_id, spans in by_run.items() for span in _merge_intervals(spans)]
-    yield from heapq.merge(*streams, key=lambda m: (m.t_ns, m.run_id, m.topic))
+    yield from _load_clips(_query_clips(q, runs), topics, q.fidelity, on_gap, by_clip=False)
 
 
 def _query_gaps(q: Any, runs: Any) -> list[Gap]:
@@ -1367,3 +1449,113 @@ def _query_gaps(q: Any, runs: Any) -> list[Gap]:
     selected = [path for path, _ in _matching_runs(q, runs)]
     window = (q.time.start, q.time.end) if q.time is not None else None
     return _gaps(window, runs=selected, fidelity=q.fidelity)
+
+
+# ---------------------------------------------------------------- many windows, one pass (I-004)
+
+
+def _merge_streams(pending: list[tuple[int, str, str, Iterator[Message]]]) -> Iterator[Message]:
+    """Lazy k-way merge by t_ns of streams that each start at a known t_ns: open a stream only when the merged output
+    reaches its start (so a long read never holds every file open at once)."""
+    pending = sorted(pending, key=lambda p: (p[0], p[1], p[2]))
+    heap: list = []
+    order = 0
+    while pending or heap:
+        while pending and (not heap or pending[0][0] <= heap[0][0]):
+            _, _, _, iterator = pending.pop(0)
+            first = next(iterator, None)
+            if first is not None:
+                heapq.heappush(heap, (first.t_ns, first.run_id, order, first, iterator))
+                order += 1
+        if not heap:
+            continue
+        _, _, _, message, iterator = heapq.heappop(heap)
+        yield message
+        following = next(iterator, None)
+        if following is not None:
+            heapq.heappush(heap, (following.t_ns, following.run_id, order, following, iterator))
+            order += 1
+
+
+def _read_spans(path: Path, spans: list[tuple[float, float]], topics: Any, fidelity: str) -> Iterator[Message]:
+    """Every message of run `path` inside any of `spans` (absolute s, inclusive within EDGE_SLACK_NS), in t order,
+    reading each chunk file ONCE over the stretch its spans cover. WHY (Upload/Download's S2b, 2026-11-30): ~700
+    windows of a run were 700 load() calls, and each re-decompressed the same MCAP chunks (84 chunk decodes for 40
+    windows); a training-set read is hundreds of windows per run."""
+    merged = _merge_intervals([(a, b) for a, b in spans])
+    if not merged:
+        return iter(())
+    wanted = None if topics is None else ({topics} if isinstance(topics, str) else set(topics))
+    lo_ns = [_ns(a) - EDGE_SLACK_NS for a, _ in merged]
+    hi_ns = [_ns(b) + EDGE_SLACK_NS for _, b in merged]
+    pending = []
+    for chunk in chunks(path):
+        if fidelity in TIERS and chunk.tier != fidelity:
+            continue
+        c_lo, c_hi = _ns(chunk.t_start) - EDGE_SLACK_NS, _ns(chunk.t_end) + EDGE_SLACK_NS
+        first = bisect.bisect_left(hi_ns, c_lo)  # the first span that ends at or after the chunk starts
+        if first >= len(merged) or lo_ns[first] > c_hi:
+            continue
+        last = bisect.bisect_right(lo_ns, c_hi) - 1  # the last span that starts at or before the chunk ends
+        start, end = max(merged[first][0], chunk.t_start), min(merged[last][1], chunk.t_end)
+
+        def stream(chunk: Chunk = chunk, start: float = start, end: float = end) -> Iterator[Message]:
+            reader = _open_chunk(chunk.path)
+            reader.offset_ns = chunk.offset_ns
+            def inside(log_time: int) -> bool:  # in a span, not in a hole between two (asked before decoding)
+                k = bisect.bisect_right(lo_ns, log_time) - 1
+                return k >= 0 and log_time <= hi_ns[k]
+
+            for topic, log_time, value in reader.messages(start, end, wanted, keep=inside):
+                yield Message(chunk.run_id, topic, log_time, value, chunk.tier)
+
+        pending.append((_ns(chunk.t_start), chunk.run_id, chunk.path.name, stream()))
+    return _merge_streams(pending)
+
+
+def _read_windows(windows: list[tuple[Path, float, float]], topics: Any, fidelity: str) -> list[list[Message]]:
+    """For each `(run path, start, end)` window, its messages; each run read in one pass (`_read_spans`)."""
+    by_run: dict[Path, list[int]] = {}
+    for index, (path, _, _) in enumerate(windows):
+        by_run.setdefault(Path(path), []).append(index)
+    found: list[list[Message]] = [[] for _ in windows]
+    for path, indexes in by_run.items():
+        order = sorted(indexes, key=lambda i: windows[i][1])
+        starts = [_ns(windows[i][1]) - EDGE_SLACK_NS for i in order]
+        longest = max(_ns(windows[i][2]) - _ns(windows[i][1]) for i in order) + 2 * EDGE_SLACK_NS
+        for message in _read_spans(path, [(windows[i][1], windows[i][2]) for i in order], topics, fidelity):
+            k = bisect.bisect_right(starts, message.t_ns) - 1
+            while k >= 0 and message.t_ns - starts[k] <= longest:  # every window that holds it (overlaps share)
+                i = order[k]
+                if message.t_ns <= _ns(windows[i][2]) + EDGE_SLACK_NS:
+                    found[i].append(message)
+                k -= 1
+    for messages in found:
+        messages.sort(key=lambda m: (m.t_ns, m.topic))
+    return found
+
+
+def _load_clips(clips: list, topics: Any, fidelity: str, on_gap: str, *, by_clip: bool) -> Iterator[Any]:
+    """robot_msgs Clips -> their messages, each run in one pass; one stream, or (clip, messages) pairs."""
+    if on_gap not in ("warn", "raise", "ignore"):
+        raise ValueError(f"on_gap must be 'warn', 'raise' or 'ignore', got {on_gap!r}")
+    holes = [(clip.run_id, span, where) for clip in clips for span, where in clip.gaps]
+    if holes and on_gap != "ignore":
+        text = "; ".join(f"{where} {span.start:.3f}-{span.end:.3f} ({run_id})" for run_id, span, where in holes)
+        if on_gap == "raise":
+            raise GapError(f"window not all here: {text}")
+        warnings.warn(f"window not all here: {text}", GapWarning, stacklevel=3)
+    paths = {run_id: path for run_id, path in zip(sorted({c.run_id for c in clips}),
+                                                  _select(sorted({c.run_id for c in clips})))}
+    if by_clip:
+        grouped = _read_windows([(paths[c.run_id], c.start, c.end) for c in clips], topics, fidelity)
+        yield from zip(clips, grouped)
+        return
+    pending = []
+    by_run: dict[str, list[tuple[float, float]]] = {}
+    for clip in clips:
+        by_run.setdefault(clip.run_id, []).append((clip.start, clip.end))
+    for run_id, spans in by_run.items():
+        stream = _read_spans(paths[run_id], spans, topics, fidelity)
+        pending.append((0, run_id, "", stream))
+    yield from heapq.merge(*(p[3] for p in pending), key=lambda m: (m.t_ns, m.run_id, m.topic))

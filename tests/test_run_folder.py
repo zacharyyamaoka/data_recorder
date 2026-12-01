@@ -85,6 +85,7 @@ def test_open_run_is_recording_then_crashed_when_stale(root: Path):
     run.log("/x", {"v": 1}, t=0.0)
     run._flush_manifest()
     assert runs.Entry.load(run.path).status == "recording"
+    time.sleep(0.5)  # let the writer thread finish its idle flush; a crashed process has none left to touch the files
     old = time.time() - 11 * 60
     for path in run.path.rglob("*"):
         os.utime(path, (old, old))
@@ -181,3 +182,37 @@ def test_run_names_the_robot_description_it_used(root: Path):
     assert runs.Entry.load(bare.path).description is None
     with pytest.raises(ValueError):
         runs.record("bad", description={"version": "x"})  # a description without a ref names nothing
+
+
+def test_run_json_survives_concurrent_rewrites(root: Path):
+    """Regression (2026-12-01): every rewrite used one temp name, run.json.tmp, so two writers at once (the writer
+    thread noting the clock while the caller tags; two processes calling update()) renamed each other's temp away."""
+    import threading
+
+    with runs.record("contended") as run:
+        run.log("/x", {"v": 1}, t=0.0)
+    errors = []
+
+    def hammer(key: str):
+        try:
+            for i in range(300):
+                runs.update(run.path, tags={key: str(i)})
+        except Exception as error:  # noqa: BLE001 - the test collects any failure
+            errors.append(error)
+
+    def read():  # catalog() / Entry.load() on a run being rewritten (a recording run, a dashboard Keep click)
+        try:
+            for _ in range(300):
+                runs.Entry.load(run.path)
+        except Exception as error:  # noqa: BLE001
+            errors.append(error)
+
+    workers = [threading.Thread(target=hammer, args=(f"k{n}",)) for n in range(4)]
+    workers += [threading.Thread(target=read) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert errors == []
+    assert json.loads((run.path / "run.json").read_text())["schema"] == "run/1"
+    assert not list(run.path.glob("run.json*.tmp"))
