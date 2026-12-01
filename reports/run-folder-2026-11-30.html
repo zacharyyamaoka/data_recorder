@@ -11,57 +11,62 @@ pre{background:var(--card);border:1px solid var(--line);border-radius:8px;paddin
 <p class="mute">data_recorder · 2026-11-30 · contract docs/RUN_FOLDER.md</p>
 <p class="verdict"><b>Every run now has one door.</b> <code>with record(name, kind=…) as run: run.log(topic, value, t=…)</code>
 makes <code>&lt;root&gt;/&lt;date&gt;/&lt;run_id&gt;/</code> with <code>run.json</code> + <code>run.mcap</code>; the catalog is rebuilt from disk.
-Tests: <b>run/1 + live: 16 passed · full suite 129 passed earlier, 2 pre-existing camera-pose fixture failures</b></p>
-<h2>1 · The catalog, from disk (<code>data-recorder runs</code>)</h2><pre>2026-12-01T02:41:22  done      dev         kin           0.2 MB       20261201T024122Z-live-demo-sine-c911  /archive/datasets/runs/2026-12-01/20261201T024122Z-live-demo-sine-c911
+Tests: <b>run/1 + live: 18 passed · full suite 129 passed earlier, 2 pre-existing camera-pose fixture failures</b></p>
+<h2>1 · The catalog, from disk (<code>data-recorder runs</code>)</h2><pre>2026-12-01T02:50:24  done      dev         kin           0.0 MB       20261201T025024Z-live-demo-sine-baab  /archive/datasets/runs/2026-12-01/20261201T025024Z-live-demo-sine-baab
+2026-12-01T02:41:22  done      dev         kin           0.2 MB       20261201T024122Z-live-demo-sine-c911  /archive/datasets/runs/2026-12-01/20261201T024122Z-live-demo-sine-c911
 2026-12-01T02:40:51  recording dev         kin           0.1 MB       20261201T024051Z-live-demo-sine-7cbe  /archive/datasets/runs/2026-12-01/20261201T024051Z-live-demo-sine-7cbe
-2026-12-01T02:39:51  recording dev         kin           0.1 MB       20261201T023951Z-live-demo-sine-d14a  /archive/datasets/runs/2026-12-01/20261201T023951Z-live-demo-sine-d14a
+2026-12-01T02:39:51  crashed   dev         kin           0.1 MB       20261201T023951Z-live-demo-sine-d14a  /archive/datasets/runs/2026-12-01/20261201T023951Z-live-demo-sine-d14a
 2026-12-01T02:38:57  done      dev         kin           0.1 MB       20261201T023857Z-live-demo-sine-af97  /archive/datasets/runs/2026-12-01/20261201T023857Z-live-demo-sine-af97
 2026-12-01T02:08:41  done      dev         kin           0.0 MB       20261201T020841Z-demo-sine-revolute-5-de48  /archive/datasets/runs/2026-12-01/20261201T020841Z-demo-sine-revolute-5-de48
-5 of 5 runs under /archive/datasets/runs</pre>
-<h2>2 · The newest run's folder</h2><pre>run.json  608 B
-run.mcap  240,371 B</pre>
+6 of 6 runs under /archive/datasets/runs</pre>
+<h2>2 · The newest run's folder</h2><pre>run.json  621 B
+run.mcap  38,482 B</pre>
 <h2>3 · Its run.json (written at open with ended_utc null, rewritten at close)</h2><pre>{
   &quot;schema&quot;: &quot;run/1&quot;,
-  &quot;run_id&quot;: &quot;20261201T024122Z-live-demo-sine-c911&quot;,
+  &quot;run_id&quot;: &quot;20261201T025024Z-live-demo-sine-baab&quot;,
   &quot;name&quot;: &quot;live demo sine&quot;,
   &quot;kind&quot;: &quot;dev&quot;,
   &quot;deployment&quot;: &quot;bench&quot;,
   &quot;robot&quot;: &quot;bam_arm&quot;,
   &quot;backend&quot;: &quot;kin&quot;,
-  &quot;started_utc&quot;: &quot;2026-12-01T02:41:22.612Z&quot;,
-  &quot;ended_utc&quot;: &quot;2026-12-01T02:42:23.738Z&quot;,
+  &quot;started_utc&quot;: &quot;2026-12-01T02:50:24.382Z&quot;,
+  &quot;ended_utc&quot;: &quot;2026-12-01T02:50:36.464Z&quot;,
   &quot;git&quot;: {
     &quot;repo&quot;: &quot;data_recorder&quot;,
-    &quot;sha&quot;: &quot;3deb8c8bf&quot;,
-    &quot;dirty&quot;: true
+    &quot;sha&quot;: &quot;9caeee797&quot;,
+    &quot;dirty&quot;: false
   },
   &quot;host&quot;: &quot;bam-GPU&quot;,
   &quot;producer&quot;: &quot;data_recorder 0.1&quot;,
   &quot;files&quot;: [
     {
       &quot;path&quot;: &quot;run.mcap&quot;,
-      &quot;bytes&quot;: 240371,
+      &quot;bytes&quot;: 38482,
       &quot;format&quot;: &quot;mcap&quot;
     }
   ],
-  &quot;bytes_total&quot;: 240371,
+  &quot;bytes_total&quot;: 38482,
   &quot;keep&quot;: false,
   &quot;tags&quot;: {
-    &quot;made_by&quot;: &quot;live smoke&quot;
+    &quot;made_by&quot;: &quot;scripts/live_run_demo.py&quot;
   }
 }</pre>
-<h2>4 · Read back by the stock mcap reader</h2><p class="mute">5826 messages · channels: /joints/revolute_5 (json), /joints/revolute_11 (json)</p><pre>/joints/revolute_5     t=   0.000s  {&quot;position&quot;:2.8610229492186414e-07,&quot;velocity&quot;:1.1999999999998636}
+<h2>4 · Read back by the stock mcap reader</h2><p class="mute">926 messages · channels: /joints/revolute_5 (json), /joints/revolute_11 (json)</p><pre>/joints/revolute_5     t=   0.000s  {&quot;position&quot;:2.8610229492186414e-07,&quot;velocity&quot;:1.1999999999998636}
 /joints/revolute_11    t=   0.000s  {&quot;position&quot;:0.2524414113786016}
-/joints/revolute_5     t=   0.021s  {&quot;position&quot;:0.02469766722534507,&quot;velocity&quot;:1.1989829443884947}
-/joints/revolute_11    t=   0.021s  {&quot;position&quot;:0.2619646002012205}
-/joints/revolute_5     t=   0.041s  {&quot;position&quot;:0.04896995592130051,&quot;velocity&quot;:1.1959965608931589}
-/joints/revolute_11    t=   0.041s  {&quot;position&quot;:0.270364009713676}</pre>
+/joints/revolute_5     t=   0.024s  {&quot;position&quot;:0.028305034856670238,&quot;velocity&quot;:1.1986639645901809}
+/joints/revolute_11    t=   0.024s  {&quot;position&quot;:0.2632736946742989}
+/joints/revolute_5     t=   0.044s  {&quot;position&quot;:0.05249921193319086,&quot;velocity&quot;:1.1953975618954455}
+/joints/revolute_11    t=   0.044s  {&quot;position&quot;:0.2715046403430613}</pre>
 <h2>5 · Live while it records (<code>record(live=…)</code>, 39b1d72)</h2>
 <p>The same <code>run.log()</code> also streams to a viewer, and the MCAP stays the record. No viewer code goes in the script.</p>
 <ul><li><b>auto</b> (default): into the always-on data-recorder viewer (127.0.0.1:9090), as its own recording named after the run; silently file-only if the service is down.</li>
 <li><b>rerun</b>: the service, or else its own loopback server that stops with the run. <b>spawn</b>: Rerun's window. <b>foxglove</b>: ws://127.0.0.1:8765. <code>ROBOT_RUNS_LIVE</code> sets it per shell.</li>
 <li><b>Never blocks the robot:</b> Rerun's <code>log</code> blocks once its 100 MiB queue fills, so each live sink runs on its own thread behind a bounded drop-oldest queue. A test logs 5,000 messages into a stuck viewer in under 2 s.</li>
 <li><b>Proof:</b> Rerun's own <code>rerun --save</code> gRPC receiver gets all 40 rows as <code>position_deg</code>, read back by <code>rerun rrd</code>; a raw <code>foxglove.sdk.v1</code> WebSocket client receives the JSON at the right ns timestamp. Both tests go red when their sink is broken.</li>
+<li><b>Two hangs found and fixed tonight:</b>
+<ol><li>Two demo runs never closed, because Rerun 0.40's <code>flush()</code> waits forever by default. Flush is now bounded at 5 s and a sink's whole close at 8 s (<code>c270e01</code>).</li>
+<li>The script then hung at exit in Rerun's atexit flush. That hook is now unregistered when a sink is abandoned (<code>9caeee7</code>).</li></ol>
+Both have regression tests that hang or fail on the old code. A 10 s demo against the real service closes in 2 s. The two killed demo runs will show as <i>crashed</i>, which is correct.</li>
 <li><b>NOT VERIFIED IN-APP:</b> the run appearing in the service's 9090 web viewer. The pane was hidden, and headless Chrome would not connect the WASM viewer to the proxy.</li></ul>
 <h2>6 · Domain split (vault note)</h2>
 <p><b>P1: three boxes over one folder.</b> The recorder writes and reads, the Storage Monitor retires by kind/keep, and the Uploader copies data off the machine with its own ledger. All three read the <code>robot_msgs.data</code> intent types (Retention, Replication, RecordingPolicy) and bind to ReductStore/B2 later. Sources and sinks live inside the recorder. The uploader is not a sink, because upload has to survive offline. Five options are scored in the vault note <i>Run Data — Recorder, Storage Monitor, Uploader as Sources and Sinks — Prior Art + Domain Split (2026-11-30)</i>.</p>
