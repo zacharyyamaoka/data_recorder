@@ -101,8 +101,8 @@ def test_a_message_on_a_padded_edge_is_in_the_clip_for_a_relative_run_too(root: 
 
     for k in range(12):
         fixed = 1_796_040_000.0 + k * 0.123456789 + k * 7.0
-        monkeypatch.setattr(runs, "time", types.SimpleNamespace(time=lambda fixed=fixed: fixed,
-                                                                monotonic=time.monotonic))
+        clock = {name: getattr(time, name) for name in dir(time) if not name.startswith("_")}
+        monkeypatch.setattr(runs, "time", types.SimpleNamespace(**{**clock, "time": lambda fixed=fixed: fixed}))
         with runs.record(f"relative edges {k}", kind="sim") as run:
             for step in range(4 * 120):
                 t = step / 4

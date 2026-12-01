@@ -20,6 +20,9 @@ import dataclasses
 import heapq
 import json
 import math
+import queue
+import threading
+import warnings
 import os
 import re
 import secrets
@@ -72,6 +75,10 @@ PRODUCER = "data_recorder 0.1"
 # WHY flush every second: mcap buffers a 1 MiB chunk in memory, so an open run's file was a 42-byte header and a crash
 # lost everything (found by the robot-dashboard session, 2026-11-30). One second of data is the most a crash can lose.
 FLUSH_EVERY_S = 1.0
+QUEUE_MAX = 200_000  # messages waiting for the writer thread; past it log() drops and counts (run.json dropped_messages)
+OPEN_CHUNKS = 2  # the newest chunks kept open for out-of-order messages
+OPEN_WALL_S = 2.0  # and any chunk written to in the last 2 s of wall time
+CLOSE_BUDGET_S = 2.0  # close(): what live views get, together, whatever a viewer does
 MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 
@@ -146,8 +153,78 @@ def _type_name(value: Any) -> str:
 # ---------------------------------------------------------------- writing
 
 
+class _Shard:
+    """One open MCAP file of a run, owned by the writer thread."""
+
+    def __init__(self, path: Path, chunk: int | None) -> None:
+        self.path = path
+        self.chunk = chunk
+        self.handle = open(path, "wb")
+        self.writer = Writer(self.handle, compression=CompressionType.ZSTD, chunk_size=MCAP_CHUNK_BYTES)
+        self.writer.start(profile="", library=PRODUCER)
+        self.schemas: dict[str, int] = {}
+        self.channels: dict[str, int] = {}
+        self.bytes = 0
+        self.span: list[float] | None = None  # [t_start, t_end]: the ACTUAL min / max log time written (absolute s)
+        self.topics: dict[str, int] = {}
+        self.events: dict[str, int] = {}
+        self.last_write = time.monotonic()
+
+    def add(self, topic: str, tree: Any, type_name: str, stamp_ns: int, sequence: int) -> int:
+        key = f"{topic}\0{type_name}"
+        if key not in self.channels:
+            if type_name not in self.schemas:
+                schema = json.dumps({"title": type_name, "type": "object" if isinstance(tree, Mapping)
+                                     else ["array", "number", "string", "boolean", "null"]})
+                self.schemas[type_name] = self.writer.register_schema(name=type_name, encoding="jsonschema",
+                                                                      data=schema.encode())
+            self.channels[key] = self.writer.register_channel(topic=topic, message_encoding="json",
+                                                              schema_id=self.schemas[type_name])
+        data = json.dumps(tree, separators=(",", ":")).encode()
+        self.writer.add_message(channel_id=self.channels[key], log_time=stamp_ns, publish_time=stamp_ns, data=data,
+                                sequence=sequence)
+        seconds = stamp_ns / 1e9
+        self.span = [seconds, seconds] if self.span is None else [min(self.span[0], seconds), max(self.span[1], seconds)]
+        self.topics[topic] = self.topics.get(topic, 0) + 1
+        self.bytes += len(data)
+        self.last_write = time.monotonic()
+        return len(data)
+
+    def flush(self) -> None:
+        self.writer.flush()
+        self.handle.flush()
+
+    def finish(self) -> dict[str, Any]:
+        """Footer, close, and the run.json files[] entry (run/1.1 chunk summary, actual t range)."""
+        self.writer.finish()
+        self.handle.close()
+        entry: dict[str, Any] = {"path": self.path.name, "bytes": self.path.stat().st_size, "format": "mcap"}
+        if self.span is not None:
+            entry["t_start"], entry["t_end"] = self.span
+            entry["topics"] = dict(self.topics)
+            entry["events"] = dict(self.events)
+        return entry
+
+
+_STOP = object()
+
+
 class Run:
-    """An open run. `log()` from one thread; close it with the `with` block (or `close()`)."""
+    """An open run. `log()` / `event()` from one thread; close it with the `with` block (or `close()`).
+
+    WHY a writer thread (ruler v2's log_stall gate, 2026-11-30): `log()` used to encode, flush the MCAP every second and
+    close shards on the caller, measured at p99.9 2.4 ms and 81 ms worst case under a slow disk and a stalled viewer,
+    against a 100 us / 5 ms budget for a robot's control loop. Now the caller only snapshots the value and enqueues
+    (never blocks: past QUEUE_MAX it drops and counts); the writer thread owns encoding, chunk routing, the 1 s flush,
+    shard close, the sidecar and live fan-out, and yields the GIL after every message.
+
+    WHY route by each message's own t (dashboard-session bug, 2026-11-30): with "chunks only move forward", one
+    future-t event moved the writer to the last chunk and the t=0 samples after it piled in there. Each message now goes
+    to the chunk of its own t; the newest OPEN_CHUNKS chunks (and any written to in the last OPEN_WALL_S) stay open; a
+    chunk closes once the high-water mark is a chunk past it. A message for a chunk already closed is late: it goes into
+    the oldest open chunk, is counted in run.json `late_messages`, and files[] t_start / t_end (the file's actual
+    range) keep it findable by time.
+    """
 
     def __init__(self, name: str, *, kind: str, deployment: str | None, robot: str | None, backend: str,
                  tags: Mapping[str, str] | None, keep: bool, root: Path | None, live: Any = None,
@@ -177,61 +254,44 @@ class Run:
         self._period = 1.0 / fidelity.rate_hz if fidelity is not None and fidelity.rate_hz > 0 else None
         self._drop_all = fidelity is not None and fidelity.rate_hz == 0
         self._last_kept: dict[str, float] = {}
-        self._chunk_s = CHUNK_S
         self._t0_ns = _ns_of(self.started)
-        self._chunk_index: int | None = None
-        self._spans: dict[str, list[float]] = {}  # shard name -> [t_start, t_end] of what it holds
-        self._topic_counts: dict[str, dict[str, int]] = {}  # shard name -> topic -> messages (the chunk summary)
-        self._event_counts: dict[str, dict[str, int]] = {}  # shard name -> event name -> events
-        self._shards: list[Path] = []
-        self._handle = None
-        self._writer: Writer | None = None
-        self._schemas: dict[str, int] = {}
-        self._channels: dict[str, int] = {}
-        self._sequence = 0
-        self._shard_bytes = 0
-        self._last_flush = time.monotonic()
         self._closed = False
+        self._dropped = 0  # caller side: enqueued past QUEUE_MAX
+        # writer-thread state
+        self._chunk_s = CHUNK_S
+        self._open: dict[int | None, _Shard] = {}
+        self._finished: list[dict[str, Any]] = []
+        self._next_file = 1
+        self._high_water: int | None = None
+        self._closed_high: int | None = None  # the newest chunk index already closed
+        self._late = 0
+        self._warned_late = False
+        self._sequence = 0
+        self._last_flush = time.monotonic()
+        self._failed: BaseException | None = None
         self._flush_manifest()
         from data_recorder import live as live_sinks
 
         self.live = live_sinks.open_sinks(live_sinks.requested(live), run_id=self.run_id, name=name)
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread = threading.Thread(target=self._writer_loop, name=f"run-writer-{self.run_id}", daemon=True)
+        self._thread.start()
 
-    # -- shards: run.mcap, renamed run.0001.mcap once a second shard is needed (contract wording)
-    def _open_shard(self) -> None:
-        if self._chunk_s is not None:  # run/1.1: numbered from the first chunk on, never renamed
-            self._close_shard()
-            self._start_shard(self.path / f"run.{len(self._shards) + 1:04d}.mcap")
+    # ── the caller's side: snapshot, enqueue, return ─────────────────────────────────────────────
+
+    def _enqueue(self, item: tuple) -> None:
+        if self._failed is not None:
+            raise RuntimeError(f"run {self.run_id}: the writer failed: {type(self._failed).__name__}: {self._failed}")
+        if self._queue.qsize() >= QUEUE_MAX:
+            self._dropped += 1
             return
-        if self._shards:
-            self._close_shard()
-            if len(self._shards) == 1 and self._shards[0].name == "run.mcap":
-                renamed = self.path / "run.0001.mcap"
-                self._shards[0].rename(renamed)
-                self._shards[0] = renamed
-            shard = self.path / f"run.{len(self._shards) + 1:04d}.mcap"
-        else:
-            shard = self.path / "run.mcap"
-        self._start_shard(shard)
-
-    def _start_shard(self, shard: Path) -> None:
-        self._shards.append(shard)
-        self._handle = open(shard, "wb")
-        self._writer = Writer(self._handle, compression=CompressionType.ZSTD, chunk_size=MCAP_CHUNK_BYTES)
-        self._writer.start(profile="", library=PRODUCER)
-        self._schemas, self._channels = {}, {}
-        self._shard_bytes = 0
-
-    def _close_shard(self) -> None:
-        if self._writer is not None:
-            self._writer.finish()
-            self._handle.close()
-            self._writer = self._handle = None
+        self._queue.put(item)
 
     def log(self, topic: str, value: Any, *, t: float | None = None) -> None:
         """Write one message on `topic`. `t` is seconds (run-relative or epoch, the producer's clock); default wall time.
 
-        A low-fidelity run keeps at most `rate_hz` messages per second per topic and drops the rest here."""
+        Returns at once: the value is snapshotted here (a numpy array the caller then changes is not seen changed) and
+        written by the writer thread. A low-fidelity run keeps at most `rate_hz` messages per second per topic."""
         if self._closed:
             raise RuntimeError(f"run {self.run_id} is closed")
         seconds = time.time() if t is None else float(t)
@@ -242,12 +302,13 @@ class Run:
             if last is not None and seconds - last < self._period - 1e-9:
                 return
             self._last_kept[topic] = seconds
-        self._note_clock(seconds)
-        self._write(topic, value, self._absolute_ns(seconds), producer_seconds=seconds)
+        tree = _plain(value)
+        self._enqueue(("m", topic, tree, _type_name(tree) if isinstance(tree, Mapping) else _type_name(value), seconds))
 
     def event(self, name: str, *, t: float | None = None, end: float | None = None, **fields: Any) -> RunEvent:
         """Mark that `name` happened at `t` (to `end`, default `t`), with `fields`: in the MCAP on /events and in
-        `events.jsonl`, so `events()` and `query()` find it without reading the streams. Never thinned by fidelity."""
+        `events.jsonl`, so `events()` and `query()` find it without reading the streams. Never thinned by fidelity.
+        Returns at once; the returned RunEvent's `chunk` is None (the writer picks it; `events()` has it)."""
         if self._closed:
             raise RuntimeError(f"run {self.run_id} is closed")
         reserved = sorted(set(fields) & {"start", "chunk"})
@@ -258,28 +319,124 @@ class Run:
         if stop < start:
             raise ValueError(f"event {name!r}: end ({stop}) is before start ({start})")
         plain = _plain(dict(fields))
-        producer_start = start
-        self._note_clock(start)
         start_ns, stop_ns = self._absolute_ns(start), self._absolute_ns(stop)
         # stored and returned as absolute epoch (run/1.2); an epoch t is kept as the very float the producer passed
-        start = start if start >= RELATIVE_BELOW_S else start_ns / 1e9
-        stop = stop if stop >= RELATIVE_BELOW_S else stop_ns / 1e9
-        record = {"_type": EVENT_TYPE, "name": str(name), "start": start, "end": stop, "fields": plain}
-        self._write(EVENTS_TOPIC, record, start_ns, producer_seconds=producer_start)
-        chunk = self._shards[-1].name
-        counts = self._event_counts.setdefault(chunk, {})
-        counts[str(name)] = counts.get(str(name), 0) + 1
-        line = {"name": str(name), "start": start, "end": stop, "fields": plain, "chunk": chunk}
-        # WHY append + flush per event: the sidecar is the query index and must survive the same crash the MCAP does.
-        with open(self.path / EVENTS_FILE, "a") as handle:
-            handle.write(json.dumps(line, separators=(",", ":")) + "\n")
-        return RunEvent(self.run_id, self.path, str(name), start, stop, plain, chunk)
+        start_abs = start if start >= RELATIVE_BELOW_S else start_ns / 1e9
+        stop_abs = stop if stop >= RELATIVE_BELOW_S else stop_ns / 1e9
+        self._enqueue(("e", str(name), plain, start, start_abs, stop_abs))
+        return RunEvent(self.run_id, self.path, str(name), start_abs, stop_abs, plain, None)
 
     def _absolute_ns(self, seconds: float) -> int:
         """run/1.2: a producer t below RELATIVE_BELOW_S is seconds since the run's t0; stored as absolute epoch ns.
         WHY integer addition: (t0 + t) in float loses ~0.25 us at epoch scale; t0_ns + round(t * 1e9) is exact, so a
         reader gives back exactly the t the producer passed."""
         return self._t0_ns + int(round(seconds * 1e9)) if seconds < RELATIVE_BELOW_S else int(round(seconds * 1e9))
+
+    # ── the writer thread ─────────────────────────────────────────────────────────────────────────
+
+    def _writer_loop(self) -> None:
+        wait = max(FLUSH_EVERY_S / 4, 0.01)
+        while True:
+            try:
+                item = self._queue.get(timeout=wait)
+            except queue.Empty:
+                item = None
+            if item is _STOP:
+                return
+            try:
+                if item is not None:
+                    self._write_now(*item)
+                if time.monotonic() - self._last_flush >= FLUSH_EVERY_S:
+                    for shard in list(self._open.values()):
+                        shard.flush()
+                    self._last_flush = time.monotonic()
+                    self._close_idle()
+            except BaseException as error:  # reported to the caller on its next log(); the run keeps what it wrote
+                self._failed = error
+                return
+            # WHY yield after every message: a Python writer thread holds the GIL up to the 5 ms switch interval,
+            # which alone would break the caller's 100 us budget; sleep(0) hands it back at once.
+            time.sleep(0)
+
+    def _write_now(self, kind: str, *payload: Any) -> None:
+        if kind == "m":
+            topic, tree, type_name, seconds = payload
+            self._note_clock(seconds)
+            self._put(topic, tree, type_name, self._absolute_ns(seconds), seconds)
+        else:
+            name, plain, producer_start, start_abs, stop_abs = payload
+            self._note_clock(producer_start)
+            record = {"_type": EVENT_TYPE, "name": name, "start": start_abs, "end": stop_abs, "fields": plain}
+            shard = self._put(EVENTS_TOPIC, record, EVENT_TYPE, self._absolute_ns(producer_start), producer_start)
+            shard.events[name] = shard.events.get(name, 0) + 1
+            line = {"name": name, "start": start_abs, "end": stop_abs, "fields": plain, "chunk": shard.path.name}
+            # WHY append + flush per event: the sidecar is the query index and must survive the same crash the MCAP does.
+            with open(self.path / EVENTS_FILE, "a") as handle:
+                handle.write(json.dumps(line, separators=(",", ":")) + "\n")
+
+    def _put(self, topic: str, tree: Any, type_name: str, stamp_ns: int, producer_seconds: float) -> _Shard:
+        shard = self._route(stamp_ns / 1e9)
+        shard.add(topic, tree, type_name, stamp_ns, self._sequence)
+        self._sequence += 1
+        for sink in list(self.live):
+            try:
+                sink.log(topic, producer_seconds, tree, tree)
+            except Exception as error:  # WHY: a live view is best-effort; the MCAP is the record and keeps going
+                self.live.remove(sink)
+                warnings.warn(f"live sink {type(sink).__name__} dropped: {type(error).__name__}: {error}", stacklevel=2)
+        return shard
+
+    def _route(self, seconds: float) -> _Shard:
+        """The open shard for a message at `seconds` (absolute): its own chunk; the oldest open one if it is late."""
+        chunk = math.floor(seconds / self._chunk_s) if self._chunk_s is not None else None
+        shard = self._open.get(chunk)
+        if shard is not None:
+            if shard.bytes > SPLIT_BYTES:  # WHY payload bytes: the writer buffers chunks, tell() lags
+                self._finish(chunk)
+                return self._start(chunk)
+            return shard
+        if chunk is not None and self._closed_high is not None and chunk <= self._closed_high and self._open:
+            self._late += 1
+            if not self._warned_late:
+                self._warned_late = True
+                warnings.warn(f"run {self.run_id}: a message for t={seconds:.3f} arrived after its chunk closed (late);"
+                              f" it is kept in the oldest open chunk and counted in run.json late_messages", stacklevel=2)
+            return self._open[min(self._open)]
+        return self._start(chunk)
+
+    def _start(self, chunk: int | None) -> _Shard:
+        if self._chunk_s is None and not self._finished and not self._open and self._next_file == 1:
+            path = self.path / "run.mcap"  # the run/1 writer: one shard until SPLIT_BYTES
+        else:
+            path = self.path / f"run.{self._next_file:04d}.mcap"
+            if self._chunk_s is None and (self.path / "run.mcap").exists() and self._next_file == 1:
+                (self.path / "run.mcap").rename(path)  # run/1: renamed run.0001.mcap once a second shard is needed
+                self._finished = [{**f, "path": path.name} if f["path"] == "run.mcap" else f for f in self._finished]
+                self._next_file += 1
+                path = self.path / f"run.{self._next_file:04d}.mcap"
+        self._next_file += 1
+        shard = _Shard(path, chunk)
+        self._open[chunk] = shard
+        if chunk is not None:
+            self._high_water = chunk if self._high_water is None else max(self._high_water, chunk)
+            self._close_idle()
+        return shard
+
+    def _finish(self, chunk: int | None) -> None:
+        shard = self._open.pop(chunk)
+        self._finished.append(shard.finish())
+        if chunk is not None:
+            self._closed_high = chunk if self._closed_high is None else max(self._closed_high, chunk)
+        self.manifest["files"] = sorted(self._finished, key=lambda f: f["path"])
+        self._flush_manifest()  # a closed chunk is listed at once: uploadable, retirable
+
+    def _close_idle(self) -> None:
+        if self._high_water is None:
+            return
+        now = time.monotonic()
+        for chunk in sorted(k for k in self._open if k is not None):
+            if chunk <= self._high_water - OPEN_CHUNKS and now - self._open[chunk].last_write >= OPEN_WALL_S:
+                self._finish(chunk)
 
     def _note_clock(self, seconds: float) -> None:
         clock = "relative" if seconds < RELATIVE_BELOW_S else "epoch"
@@ -288,44 +445,7 @@ class Run:
             self.manifest["clock"] = clock if previous is None else "mixed"
             self._flush_manifest()  # rare (once, or twice for a mixed run): a crashed run must know its clock
 
-    def _write(self, topic: str, value: Any, stamp_ns: int, producer_seconds: float | None = None) -> None:
-        seconds = stamp_ns / 1e9  # absolute epoch: chunks, spans and the MCAP all use it
-        chunk = math.floor(seconds / self._chunk_s) if self._chunk_s is not None else None
-        # WHY payload bytes: the writer buffers chunks, tell() lags. A message older than the open chunk (out of order,
-        # a few ms) stays in it: chunks only move forward.
-        if (self._writer is None or self._shard_bytes > SPLIT_BYTES
-                or (chunk is not None and self._chunk_index is not None and chunk > self._chunk_index)):
-            self._open_shard()
-            self._chunk_index = chunk
-        span = self._spans.setdefault(self._shards[-1].name, [seconds, seconds])
-        span[0], span[1] = min(span[0], seconds), max(span[1], seconds)
-        topic_counts = self._topic_counts.setdefault(self._shards[-1].name, {})
-        topic_counts[topic] = topic_counts.get(topic, 0) + 1
-        tree = _plain(value)
-        type_name = _type_name(tree) if isinstance(tree, Mapping) else _type_name(value)
-        key = f"{topic}\0{type_name}"
-        if key not in self._channels:
-            if type_name not in self._schemas:
-                schema = json.dumps({"title": type_name, "type": "object" if isinstance(tree, Mapping) else ["array", "number", "string", "boolean", "null"]})
-                self._schemas[type_name] = self._writer.register_schema(name=type_name, encoding="jsonschema", data=schema.encode())
-            self._channels[key] = self._writer.register_channel(topic=topic, message_encoding="json",
-                                                                schema_id=self._schemas[type_name])
-        data = json.dumps(tree, separators=(",", ":")).encode()
-        self._writer.add_message(channel_id=self._channels[key], log_time=stamp_ns, publish_time=stamp_ns,
-                                 data=data, sequence=self._sequence)
-        self._shard_bytes += len(data)
-        if time.monotonic() - self._last_flush >= FLUSH_EVERY_S:
-            self._writer.flush()
-            self._last_flush = time.monotonic()
-        for sink in list(self.live):
-            try:
-                sink.log(topic, seconds if producer_seconds is None else producer_seconds, tree, value)
-            except Exception as error:  # WHY: a live view is best-effort; the MCAP is the record and keeps going
-                self.live.remove(sink)
-                import warnings
-
-                warnings.warn(f"live sink {type(sink).__name__} dropped: {type(error).__name__}: {error}", stacklevel=2)
-        self._sequence += 1
+    # ── after-close edits and close ───────────────────────────────────────────────────────────────
 
     def attach(self, source: str | os.PathLike[str], name: str | None = None) -> Path:
         """Copy a file the run used (config, URDF, calibration) into `attachments/`."""
@@ -344,34 +464,54 @@ class Run:
         _write_json(self.path / "run.json", self.manifest)
 
     def close(self, error: BaseException | None = None) -> None:
+        """Write everything queued, close every chunk, write run.json. Live views get at most CLOSE_BUDGET_S between
+        them, whatever a viewer does; the record never waits on one."""
         if self._closed:
             return
-        self._close_shard()
         self._closed = True
-        for sink in self.live:
-            try:
-                sink.close()
-            except Exception:
-                pass
+        self._queue.put(_STOP)
+        self._thread.join()  # the final flush: what was logged is written (bounded by the backlog, never by a viewer)
+        for chunk in list(self._open):
+            self._finish(chunk)
+        self._close_live()
         if error is not None:
             self.manifest["tags"]["error"] = f"{type(error).__name__}: {error}"
-        files = []
-        for p in self._shards:
-            entry: dict[str, Any] = {"path": p.name, "bytes": p.stat().st_size, "format": "mcap"}
-            if p.name in self._spans:  # run/1.1: the chunk's log-time span, so readers never open it to find out
-                entry["t_start"], entry["t_end"] = self._spans[p.name]
-                # the chunk summary: what an uploader or pool catalog asks instead of reading messages
-                entry["topics"] = dict(self._topic_counts.get(p.name, {}))
-                entry["events"] = dict(self._event_counts.get(p.name, {}))
-            files.append(entry)
+        if self._failed is not None:
+            self.manifest["tags"]["writer_error"] = f"{type(self._failed).__name__}: {self._failed}"
+        files = sorted(self._finished, key=lambda f: f["path"])
         for extra in sorted(self.path.rglob("*")):
             if extra.is_file() and extra.suffix != ".mcap" and extra.name not in ("run.json", "run.json.tmp"):
                 files.append({"path": str(extra.relative_to(self.path)), "bytes": extra.stat().st_size,
                               "format": extra.suffix.lstrip(".") or "bin"})
         self.manifest["files"] = files
         self.manifest["bytes_total"] = sum(f["bytes"] for f in files)
+        self.manifest["late_messages"] = self._late
+        self.manifest["dropped_messages"] = self._dropped
         self.manifest["ended_utc"] = _utc_iso(time.time())
         self._flush_manifest()
+
+    def _close_live(self) -> None:
+        if not self.live:
+            return
+        closers = [threading.Thread(target=self._close_sink, args=(sink,), daemon=True) for sink in self.live]
+        for closer in closers:
+            closer.start()
+        # WHY the sinks get CLOSE_BUDGET_S - 0.25 and we wait CLOSE_BUDGET_S + 0.25: a sink that gives up on a stalled
+        # viewer must finish abandoning it (unhook Rerun's exit-time flush) before close() returns; with equal deadlines
+        # close() sometimes returned first, the script exited, and Rerun's atexit flush hung on the viewer forever (1 run
+        # in 4, 2026-11-30).
+        deadline = time.monotonic() + CLOSE_BUDGET_S + 0.25
+        for closer in closers:
+            closer.join(max(0.0, deadline - time.monotonic()))
+
+    @staticmethod
+    def _close_sink(sink: Any) -> None:
+        try:
+            sink.close(timeout_s=CLOSE_BUDGET_S - 0.25)
+        except TypeError:
+            sink.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> Run:
         return self
@@ -475,8 +615,8 @@ def read_messages(path: str | os.PathLike[str]) -> Iterator[tuple[str, float, An
     and this subtracts the run's t0 again), epoch if it logged epoch."""
     path = Path(path)
     manifest = json.loads((path / "run.json").read_text())
-    shards = [path / f["path"] for f in manifest.get("files", [])
-              if f.get("format") == "mcap"] or sorted(path.glob("run*.mcap"))
+    # in time order (a planned future event may have opened run.0001.mcap for a later minute); retired ones skipped
+    shards = [chunk.path for chunk in chunks(path)]
     minus_ns = _t0_ns(manifest) if manifest.get("clock") == "relative" else 0
     for shard in shards:
         if shard.exists():  # a chunk retired after close is a gap, not an error
@@ -658,8 +798,10 @@ def _producer_t0_ns(manifest: Mapping[str, Any], relative_data: bool) -> int | N
 
 
 def _shard_paths(path: Path, manifest: Mapping[str, Any]) -> list[Path]:
+    """Every chunk run.json lists (present or not) and every MCAP on disk (an open run lists only its closed chunks)."""
     listed = [path / f["path"] for f in manifest.get("files", []) if f.get("format") == "mcap"]
-    return listed or sorted(path.glob("run*.mcap"))
+    on_disk = [p for p in sorted(path.glob("run*.mcap")) if p not in listed]
+    return sorted(listed + on_disk, key=lambda p: p.name)
 
 
 def _is_closed(shard: Path) -> bool:
@@ -729,7 +871,8 @@ def chunks(path: str | os.PathLike[str], include_missing: bool = False) -> list[
             times = [log_time for _, log_time, _ in _stream_records(shard)]
             if times:
                 found.append(make(shard, min(times), max(times), False))
-    return found
+    # time order, not file-number order: routing by each message's own t numbers files in creation order
+    return sorted(found, key=lambda c: (c.t_start, c.path.name))
 
 
 # WHY a 1 us slack: at epoch scale a float second has ~238 ns resolution, and an edge computed in floats (an event's

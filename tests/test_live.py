@@ -159,6 +159,9 @@ def test_a_stuck_viewer_never_blocks_log(root: Path, monkeypatch):
         for step in range(5000):
             run.log("/x", {"v": step}, t=float(step))
         assert time.perf_counter() - start < 2.0
+        deadline = time.monotonic() + 10.0  # the writer thread fans out to the view after log() returned
+        while run.live[0].dropped <= 4000 and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert run.live[0].dropped > 4000
         gate.set()
     assert len(list(runs.read_messages(run.path))) == 5000
@@ -216,7 +219,7 @@ def test_a_script_exits_even_when_its_viewer_stalls(tmp_path: Path):
     server.listen(8)
     port = server.getsockname()[1]
     held = []
-    __import__("threading").Thread(target=lambda: [held.append(server.accept()[0]) for _ in range(20)], daemon=True).start()
+    __import__("threading").Thread(target=lambda: [held.append(server.accept()[0]) for _ in range(100)], daemon=True).start()
     doc = tmp_path / "svc.json"
     doc.write_text(json.dumps({"updated": time.time(), "viewer_url": "http://viewer",
                                "view_cmd": f"x --url rerun+http://127.0.0.1:{port}/proxy"}))
@@ -228,13 +231,16 @@ with record('exit check', root={str(tmp_path / 'runs')!r}, live='auto') as run:
     for i in range(3000):
         run.log('/x', {{'position': float(i), 'pad': 'y' * 500}}, t=i * 0.01)
 """
-    start = time.time()
+    # WHY five times: with the writer thread, close() and the sink's abandon raced, and the script hung at exit 1 run in
+    # 4 (2026-11-30); one try passes by luck. Each try must exit on its own, well inside the budget.
     try:
-        done = subprocess.run([sys.executable, "-c", child], timeout=40, capture_output=True, text=True,
-                              env={**__import__("os").environ, "ROBOT_RUNS_LIVE": "auto"})
+        for attempt in range(5):
+            start = time.time()
+            done = subprocess.run([sys.executable, "-c", child], timeout=40, capture_output=True, text=True,
+                                  env={**__import__("os").environ, "ROBOT_RUNS_LIVE": "auto"})
+            assert done.returncode == 0, (attempt, done.stderr[-2000:])
+            assert time.time() - start < 30, attempt
     finally:
         for conn in held:
             conn.close()
         server.close()
-    assert done.returncode == 0, done.stderr[-2000:]
-    assert time.time() - start < 30

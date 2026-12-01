@@ -172,18 +172,27 @@ class Background(LiveSink):
                     self.failed = error
 
     def close(self, timeout_s: float = 10.0) -> None:
-        try:
-            self._queue.put(None, timeout=timeout_s)
-        except queue.Full:  # the inner sink is stuck: give up on the view, never on the run
-            pass
-        self._thread.join(timeout_s)
+        """Stop the view within `timeout_s` in all, whatever the viewer does (a stalled one is abandoned)."""
+        deadline = time.monotonic() + min(timeout_s, CLOSE_TIMEOUT_S)
+        while True:  # never block: make room by dropping the oldest, as log() does
+            try:
+                self._queue.put_nowait(None)
+                break
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                    self.dropped += 1
+                except queue.Empty:
+                    pass
+        self._thread.join(max(0.0, deadline - time.monotonic()))
         if self.dropped:
             warnings.warn(f"live {type(self.inner).__name__}: {self.dropped} messages dropped (the MCAP has them all)")
         closer = threading.Thread(target=self._close_inner, name="live-close", daemon=True)
         closer.start()
-        closer.join(CLOSE_TIMEOUT_S)
-        if closer.is_alive():
-            warnings.warn(f"live {type(self.inner).__name__}: close timed out after {CLOSE_TIMEOUT_S:.0f} s; abandoned")
+        closer.join(max(0.0, deadline - time.monotonic()))
+        if closer.is_alive() or self._thread.is_alive():
+            warnings.warn(f"live {type(self.inner).__name__}: close timed out after {min(timeout_s, CLOSE_TIMEOUT_S):.1f} s;"
+                          " abandoned")
             if isinstance(self.inner, RerunLive):
                 # WHY: Rerun's atexit hook flushes every stream with no timeout, so an abandoned stream to a stalled viewer
                 # kept the script from ever exiting (measured 2026-11-30). Its data is in the MCAP; let the process go.

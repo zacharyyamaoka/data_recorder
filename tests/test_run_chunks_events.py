@@ -204,6 +204,7 @@ for step in range(150 * 50):
     run.log('/joints/q', {{'i': step}}, t=t)
     if step == 100 * 50:
         run.event('grasp', t=t, outcome='fail')
+time.sleep(2.5)  # the writer thread catches up, flushes, and closes the chunk the high-water mark left behind
 print(run.path, flush=True)
 time.sleep(60)
 """
@@ -214,7 +215,7 @@ time.sleep(60)
     finally:
         process.wait()
     chunks = runs.chunks(path)
-    assert [c.closed for c in chunks] == [True, True, False]
+    assert [c.closed for c in chunks] == [True, False, False]  # the newest OPEN_CHUNKS stay open for late messages
     got = list(runs.load(window=(T0 + 50.0, T0 + 149.0), runs=[path], topics=["/joints/q"]))
     assert [m.value["i"] for m in got] == list(range(50 * 50, 149 * 50 + 1))
     (clip,) = runs.query("grasp", pad_s=2.0, runs=[path], topics=["/joints/q"])
