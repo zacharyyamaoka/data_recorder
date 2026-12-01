@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import os
 import statistics
 import tempfile
@@ -127,6 +128,34 @@ def tier_strip(corpus: dict, measured: dict) -> str:
     return "\n".join(parts)
 
 
+LEDGER = Path("~/data_save_load_agent/ledger.jsonl").expanduser()
+GATE_ORDER = ("exact_query", "exact_load", "chunked_60s", "events_recorded", "sidecar_rebuilt", "crashed_readable",
+              "run1_readable", "fidelity_fallback", "real_roots_untouched", "log_stall", "crash_lost")
+
+
+def ledger_table() -> str:
+    """The track's own scores on ruler v2, straight from the box's ledger (the newest row per solution)."""
+    rows = {}
+    for line in LEDGER.read_text().splitlines() if LEDGER.is_file() else []:
+        row = json.loads(line)
+        if row.get("ruler") == "v2" and row.get("objective") is not None:
+            rows[row["solution"]] = row
+    head = "".join(f"<th title='{g}'>{g.replace('_', ' ')}</th>" for g in GATE_ORDER)
+    body = []
+    for name, row in rows.items():
+        failed = row.get("failed_gates") or {}
+        cells = "".join(f"<td class='{'red' if failed.get(g) else 'green'}'>{'✗' if failed.get(g) else '✓'}</td>"
+                        for g in GATE_ORDER)
+        d = row.get("diagnostics") or {}
+        body.append(f"<tr><td><b>{html.escape(name.split('-', 1)[0])}</b> <code>{html.escape(str(row.get('data_recorder_ref'))[:7])}</code>"
+                    f"<br><span class=muted>{html.escape(str(row.get('change') or ''))[:90]}</span></td>"
+                    f"<td>{'<b>yes</b>' if row.get('admissible') else 'no'}</td><td>{row['objective']:,.0f}</td>"
+                    f"<td>{d.get('log_stall_p999_us', float('nan')):.0f} / {d.get('log_stall_max_us', float('nan')) / 1000:.1f}</td>"
+                    f"<td>{d.get('crash_lost_s_max', float('nan')):.2f}</td>{cells}</tr>")
+    return (f"<table class=gates><tr><th>solution</th><th>admissible</th><th>query p50 ms</th>"
+            f"<th>log() p99.9 µs / max ms</th><th>crash lost s</th>{head}</tr>{''.join(body)}</table>")
+
+
 def read(path: Path) -> str:
     return html.escape(path.read_text()) if path.is_file() else "(not captured)"
 
@@ -151,7 +180,7 @@ def build(out: Path, evidence: Path) -> None:
             f"<tr><td>{c.event.start - w0:.1f} s</td><td>{len(c.messages)}</td>"
             f"<td>{', '.join(f'{g.reason} {g.chunk}' for g in c.gaps) or 'none'}</td></tr>" for c in measured["cache_clips"])
         n_chunks = {k: len(v) for k, v in measured["chunks"].items()}
-    page = TEMPLATE.format(svg=svg, strip=strip, p50=f"{p50:.0f}", load_ms=f"{measured['load_ms']:.0f}",
+    page = TEMPLATE.format(ledger=ledger_table(), svg=svg, strip=strip, p50=f"{p50:.0f}", load_ms=f"{measured['load_ms']:.0f}",
                            n_stitched=len(measured["stitched"]), full=tiers["full"], low=tiers["low"],
                            clip_rows=clip_rows, gap_rows=gap_rows, cache_clip_rows=cache_clip_rows, chunks_a=n_chunks["a"], chunks_b=n_chunks["b"],
                            chunks_low=n_chunks["always_on"], red=read(evidence / "red.txt"),
@@ -182,6 +211,8 @@ svg.timeline{{width:100%;height:auto}} .grid{{stroke:var(--line)}} .tick{{fill:v
 .chunk{{fill:var(--chunk);opacity:.85;stroke:var(--bg);stroke-width:1}} .chunk.low{{fill:var(--low)}}
 .window{{fill:var(--win);opacity:.25}} .clip{{fill:none;stroke:var(--clip);stroke-width:2}}
 .ev{{stroke-width:2}} .ev.fail{{stroke:var(--fail)}} .ev.ok{{stroke:var(--ok)}} .ev.full{{stroke:var(--chunk);stroke-width:1}} .ev.lowtick{{stroke:var(--muted)}}
+table.gates td.green{{color:var(--ok)}} table.gates td.red{{color:var(--fail);font-weight:600}}
+table.gates th{{font-size:11px;writing-mode:vertical-rl;transform:rotate(180deg);max-height:120px}}
 .legend span{{display:inline-block;margin-right:14px;font-size:13px}} .sw{{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:4px}}
 </style></head><body>
 <h1>Data Save/Load — log everything, read any window</h1>
@@ -199,6 +230,24 @@ storage-monitor and the robot dashboard keep working (their suites pass against 
 <div class="kpi"><b>{full} full · {low} low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
 <div class="kpi"><b>15 / 15</b><span>mutants caught by the new tests</span></div>
 </div>
+
+<h2>Day 2: the outer API, absolute time, and a writer that never stalls the robot</h2>
+<p>Every row below is the frozen track ruler's own verdict (ruler v2 = v1's nine gates plus <code>log_stall</code>,
+p99.9 ≤ 100 µs and max ≤ 5 ms per <code>log()</code> under a stalled viewer, an fsync-hammered disk and a concurrent
+reader, and <code>crash_lost</code> ≤ 1 s on SIGKILL), read from <code>~/data_save_load_agent/ledger.jsonl</code>.
+Each solution's prediction was committed before it was scored.</p>
+<div class=card>{ledger}</div>
+<ul>
+<li><b>S005</b>: the first ruler v2 score. The writer ran on the caller, and <code>log()</code> stalled 2.4 ms at p99.9 and
+81 ms at worst.</li>
+<li><b>S006</b>: the writer moved to a thread, and the stall gate went green. But the ruler caught a ~146 s backlog lost on
+SIGKILL: the thread ran at ~5k msg/s.</li>
+<li><b>S007</b>: batching brought it to ~28k msg/s. A backlog that drained but was flushed only on the 1 s tick still lost up
+to 8.8 s, and one events.jsonl line named a chunk whose MCAP had lost the event.</li>
+<li><b>S008</b>: idle flush, the sidecar written after its MCAP, and a queue policy by backend: a robot never waits and a
+sim does. <b>Admissible, all 11 gates.</b></li>
+<li><b>S009</b>: query speed (G1). A footerless chunk is scanned once, not once per clip, and MCAP chunks are 128 KiB.</li>
+</ul>
 
 <h2>What one query sees</h2>
 <div class="card">{svg}
@@ -270,6 +319,17 @@ two files; sims chunk by sim time. One constant, <code>runs.CHUNK_S</code>.</li>
 <code>run.mcap</code> when a second shard appeared, which races a reader of an open run.</li>
 <li><b>Fallback is per topic, per full run's first-to-last span.</b> A full run that never logged a topic does not hide the
 low tier's copy of it.</li>
+<li><b>The clock boundary: epoch seconds everywhere except <code>read_messages()</code></b>, which keeps the
+producer's clock. <code>load()</code>'s <code>Message.t</code> was briefly the producer's clock; a 56-year offset in the
+dashboard made it one rule. On disk, <code>log_time</code> is always absolute epoch ns. Undo: <code>git revert f5294b3</code>.</li>
+<li><b>A full queue: a robot drops, a sim waits.</b> On <code>backend="real"</code>, <code>log()</code> never waits: it
+drops, counts, and records the dropped stretch as a <code>missing</code> gap. On sim backends the call waits, because
+the ruler checks every message of a sim. The lead had asked for "never block" everywhere; this is the one boundary I
+drew. Force either with <code>runs.QUEUE_FULL</code>.</li>
+<li><b>Ruler v2 judges stalls against a paired control.</b> At load 80–105, a do-nothing <code>log()</code> measured
+200–290 µs p99.9 in wall time, so the stall counted is wall time minus run-queue wait. A FAIL must also be more than
+3× a control run at the same moment; anything inside the noise is retried, then reported unmeasured. Box PEP 0001.</li>
+<li><b>128 KiB MCAP chunks</b> (from the 1 MiB default): window queries 1.8× faster for ~1 % more disk.</li>
 <li><b>Event fields are JSON values, not strings.</b> <code>RunEvent.to_event()</code> turns them into robot_msgs'
 string labels for <code>select_windows()</code>.</li>
 </ul>

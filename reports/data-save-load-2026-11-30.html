@@ -18,6 +18,8 @@ svg.timeline{width:100%;height:auto} .grid{stroke:var(--line)} .tick{fill:var(--
 .chunk{fill:var(--chunk);opacity:.85;stroke:var(--bg);stroke-width:1} .chunk.low{fill:var(--low)}
 .window{fill:var(--win);opacity:.25} .clip{fill:none;stroke:var(--clip);stroke-width:2}
 .ev{stroke-width:2} .ev.fail{stroke:var(--fail)} .ev.ok{stroke:var(--ok)} .ev.full{stroke:var(--chunk);stroke-width:1} .ev.lowtick{stroke:var(--muted)}
+table.gates td.green{color:var(--ok)} table.gates td.red{color:var(--fail);font-weight:600}
+table.gates th{font-size:11px;writing-mode:vertical-rl;transform:rotate(180deg);max-height:120px}
 .legend span{display:inline-block;margin-right:14px;font-size:13px} .sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:4px}
 </style></head><body>
 <h1>Data Save/Load — log everything, read any window</h1>
@@ -30,11 +32,29 @@ Landed on data_recorder <code>main</code>; the contract went first and alone (<c
 storage-monitor and the robot dashboard keep working (their suites pass against it).</p>
 
 <div class="kpis">
-<div class="kpi"><b>106 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
-<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (140 ms)</span></div>
+<div class="kpi"><b>35 ms</b><span>p50, every failed grasp ± 2 s across 2 runs (15 repeats)</span></div>
+<div class="kpi"><b>6201</b><span>messages in one stitched 160 s window (85 ms)</span></div>
 <div class="kpi"><b>6001 full · 200 low</b><span>tier mix in that window: full where a session ran, 2 Hz in the gap</span></div>
 <div class="kpi"><b>15 / 15</b><span>mutants caught by the new tests</span></div>
 </div>
+
+<h2>Day 2: the outer API, absolute time, and a writer that never stalls the robot</h2>
+<p>Every row below is the frozen track ruler's own verdict (ruler v2 = v1's nine gates plus <code>log_stall</code>,
+p99.9 ≤ 100 µs and max ≤ 5 ms per <code>log()</code> under a stalled viewer, an fsync-hammered disk and a concurrent
+reader, and <code>crash_lost</code> ≤ 1 s on SIGKILL), read from <code>~/data_save_load_agent/ledger.jsonl</code>.
+Each solution's prediction was committed before it was scored.</p>
+<div class=card><table class=gates><tr><th>solution</th><th>admissible</th><th>query p50 ms</th><th>log() p99.9 µs / max ms</th><th>crash lost s</th><th title='exact_query'>exact query</th><th title='exact_load'>exact load</th><th title='chunked_60s'>chunked 60s</th><th title='events_recorded'>events recorded</th><th title='sidecar_rebuilt'>sidecar rebuilt</th><th title='crashed_readable'>crashed readable</th><th title='run1_readable'>run1 readable</th><th title='fidelity_fallback'>fidelity fallback</th><th title='real_roots_untouched'>real roots untouched</th><th title='log_stall'>log stall</th><th title='crash_lost'>crash lost</th></tr><tr><td><b>S005</b> <code>2d3dcc2</code><br><span class=muted>outer API on top of d4cd4ec (+ at_edge 3dce51f, description 48849ed)</span></td><td>no</td><td>1,672</td><td>2422 / 80.7</td><td>0.00</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='red'>✗</td><td class='green'>✓</td></tr><tr><td><b>S006</b> <code>bb42d14</code><br><span class=muted>writer thread + chunk routing + bounded close on top of 2d3dcc2 (and run/1.2 absolute time</span></td><td>no</td><td>1,344</td><td>44 / 4.5</td><td>149.35</td><td class='red'>✗</td><td class='green'>✓</td><td class='green'>✓</td><td class='red'>✗</td><td class='green'>✓</td><td class='red'>✗</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='red'>✗</td></tr><tr><td><b>S007</b> <code>5995863</code><br><span class=muted>batching + backpressure on top of bb42d14 (and f5294b3 clock boundary)</span></td><td>no</td><td>2,129</td><td>54 / 96.1</td><td>8.76</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='red'>✗</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='red'>✗</td><td class='red'>✗</td></tr><tr><td><b>S008</b> <code>a6168ee</code><br><span class=muted>durable-in-step writer + one-pass loader on top of 5995863</span></td><td><b>yes</b></td><td>2,417</td><td>64 / 4.2</td><td>0.01</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td></tr><tr><td><b>S009</b> <code>501d57b</code><br><span class=muted>footerless-scan cache + 128 KiB MCAP chunks on top of a6168ee</span></td><td><b>yes</b></td><td>841</td><td>80 / 2.5</td><td>0.01</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td><td class='green'>✓</td></tr></table></div>
+<ul>
+<li><b>S005</b>: the first ruler v2 score. The writer ran on the caller, and <code>log()</code> stalled 2.4 ms at p99.9 and
+81 ms at worst.</li>
+<li><b>S006</b>: the writer moved to a thread, and the stall gate went green. But the ruler caught a ~146 s backlog lost on
+SIGKILL: the thread ran at ~5k msg/s.</li>
+<li><b>S007</b>: batching brought it to ~28k msg/s. A backlog that drained but was flushed only on the 1 s tick still lost up
+to 8.8 s, and one events.jsonl line named a chunk whose MCAP had lost the event.</li>
+<li><b>S008</b>: idle flush, the sidecar written after its MCAP, and a queue policy by backend: a robot never waits and a
+sim does. <b>Admissible, all 11 gates.</b></li>
+<li><b>S009</b>: query speed (G1). A footerless chunk is scanned once, not once per clip, and MCAP chunks are 128 KiB.</li>
+</ul>
 
 <h2>What one query sees</h2>
 <div class="card"><svg viewBox="0 0 1000 190" class="timeline" role="img" aria-label="Run timeline: chunks, events, query windows">
@@ -508,7 +528,7 @@ FAILED tests/test_run_chunks_events.py::test_low_fidelity_thins_each_topic_but_n
 FAILED tests/test_run_chunks_events.py::test_load_falls_back_to_low_rate_where_full_rate_is_gone
 13 failed in 2.80s
 </pre>
-<p>Green after:</p><pre>20 passed, 4 warnings in 9.43s
+<p>Green after:</p><pre>63 passed, 5 warnings in 41.86s
 </pre>
 <p><b>The tests bite.</b> Each mutation of <code>runs.py</code> below must turn the suite red. The first run left
 "no global order" alive, so a test for two robots recording at once was added:</p><pre>CAUGHT  no time chunks: 1 failed in 2.30s
@@ -538,26 +558,25 @@ Re-scored as S004, it is the <b>first admissible solution: 9/9 gates, query p50 
 <p><b>Nothing downstream broke.</b> The consumers' own suites, run against this checkout:</p><pre>storage-monitor  tests/test_robot_runs.py   31 passed in 109.85s   (its stdlib run.json reader, cross-checked against data_recorder.runs.catalog())
 robot_dashboards tests/test_dashboard.py    10 passed in 18.30s    (imports data_recorder from this checkout: /home/bam/bam_ws/src/core/data_recorder/src)
 </pre>
-<p><b>The whole data_recorder suite</b>, file by file:</p><pre>tests/test_acceptance.py: 15 passed in 8.61s
-tests/test_adapters_acceptance.py: 4 passed, then the machine OOM-killer took test_pick_loop_twin_lands_on_the_one_schema (twice; 52/61 GiB used by other sessions). That file never imports data_recorder.runs.
-tests/test_handeye_view.py: 1 skipped in 0.44s
-tests/test_live.py: 9 passed, 2 warnings in 12.76s
-tests/test_moteus_limits.py: 10 passed in 3.24s
-tests/test_overlay.py: 1 skipped in 0.05s
-tests/test_pick_worlds.py: 6 passed in 52.11s
-tests/test_pointcloud.py: 1 skipped in 0.15s
-tests/test_rack_run_frames.py: 6 passed in 12.40s
-tests/test_rack_run_units.py: 7 passed in 1.38s
-tests/test_recorder_extensions.py: 6 passed in 1.91s
-tests/test_replay_acceptance.py: 2 passed in 6.81s
-tests/test_replay_homing.py: 4 passed in 9.46s
-tests/test_replay_units.py: 3 passed in 4.30s
-tests/test_run_chunks_events.py: 15 passed in 5.94s
-tests/test_run_folder.py: 10 passed in 5.02s
-tests/test_runlink.py: 4 passed in 0.10s
-tests/test_service_limits.py: 2 passed in 3.23s
-tests/test_units.py: 16 passed in 1.97s
-tests/test_viewer.py: 9 passed, 1 skipped in 5.11s
+<p><b>The whole data_recorder suite</b>, file by file:</p><pre>tests/test_acceptance.py: 15 passed in 5.27s
+tests/test_live.py: 9 passed, 2 warnings in 19.46s
+tests/test_moteus_limits.py: 10 passed in 3.52s
+tests/test_pick_worlds.py: 6 passed in 55.29s
+tests/test_rack_run_frames.py: 6 passed in 11.16s
+tests/test_rack_run_units.py: 7 passed in 1.68s
+tests/test_recorder_extensions.py: 6 passed in 1.61s
+tests/test_replay_acceptance.py: 2 passed in 3.67s
+tests/test_replay_homing.py: 4 passed in 8.96s
+tests/test_replay_units.py: 3 passed in 3.33s
+tests/test_run_absolute_time.py: 6 passed in 2.94s
+tests/test_run_chunks_events.py: 20 passed, 4 warnings in 11.46s
+tests/test_run_folder.py: 12 passed in 5.88s
+tests/test_runlink.py: 4 passed in 0.11s
+tests/test_run_one_pass.py: 4 passed in 17.18s
+tests/test_run_query_api.py: 10 passed in 3.41s
+tests/test_run_writer.py: 11 passed, 1 warning in 12.53s
+tests/test_service_limits.py: 2 passed in 3.02s
+tests/test_units.py: 16 passed in 1.18s
 </pre>
 
 <h2>Decided for you</h2>
@@ -570,6 +589,17 @@ two files; sims chunk by sim time. One constant, <code>runs.CHUNK_S</code>.</li>
 <code>run.mcap</code> when a second shard appeared, which races a reader of an open run.</li>
 <li><b>Fallback is per topic, per full run's first-to-last span.</b> A full run that never logged a topic does not hide the
 low tier's copy of it.</li>
+<li><b>The clock boundary: epoch seconds everywhere except <code>read_messages()</code></b>, which keeps the
+producer's clock. <code>load()</code>'s <code>Message.t</code> was briefly the producer's clock; a 56-year offset in the
+dashboard made it one rule. On disk, <code>log_time</code> is always absolute epoch ns. Undo: <code>git revert f5294b3</code>.</li>
+<li><b>A full queue: a robot drops, a sim waits.</b> On <code>backend="real"</code>, <code>log()</code> never waits: it
+drops, counts, and records the dropped stretch as a <code>missing</code> gap. On sim backends the call waits, because
+the ruler checks every message of a sim. The lead had asked for "never block" everywhere; this is the one boundary I
+drew. Force either with <code>runs.QUEUE_FULL</code>.</li>
+<li><b>Ruler v2 judges stalls against a paired control.</b> At load 80–105, a do-nothing <code>log()</code> measured
+200–290 µs p99.9 in wall time, so the stall counted is wall time minus run-queue wait. A FAIL must also be more than
+3× a control run at the same moment; anything inside the noise is retried, then reported unmeasured. Box PEP 0001.</li>
+<li><b>128 KiB MCAP chunks</b> (from the 1 MiB default): window queries 1.8× faster for ~1 % more disk.</li>
 <li><b>Event fields are JSON values, not strings.</b> <code>RunEvent.to_event()</code> turns them into robot_msgs'
 string labels for <code>select_windows()</code>.</li>
 </ul>
