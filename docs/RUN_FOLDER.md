@@ -79,5 +79,22 @@ Live viewing is a sink beside the file, not part of the contract: `record(live=.
 - The **recorder** creates the folder and writes `run.json` at open and at close.
 - **Anyone** may change only `kind`, `keep` and `tags`, by atomic rewrite (write `run.json.tmp`, then `rename`). Nothing else
   is edited after close.
-- The **storage monitor** removes a run folder as a whole, or not at all. It never edits files inside one.
-- The **uploader** records what it copied in its own ledger, never in `run.json`.
+- The **storage monitor** removes a run folder as a whole, or (run/1.2) one `run.NNNN.mcap` chunk at a time. It never
+  edits a file inside a run, and never removes `run.json`, `events.jsonl`, `attachments/`, `media/` or any chunk of a run
+  whose `fidelity.tier` is `low`.
+- The **uploader** never writes `run.json`; what it copied goes in its own ledger and in `chunks.jsonl` (below).
+
+## `chunks.jsonl` — where each chunk is (run/1.2, 2026-11-30)
+
+An append-only sidecar, one JSON line per state change of one chunk, `{"path": "run.0007.mcap", "state": …, …}`
+(other keys allowed: `at_utc`, `by`, `store`, `bytes`). The **last line per path wins**. One owner per state:
+
+| `state` | Appended by | Means (robot_msgs `Availability`) |
+|---|---|---|
+| `uploaded` | **Upload/Download** (fleet_pool), on the robot, for each chunk it sends | `in_pool` once the local file is gone |
+| `retired` | **Storage Monitor**, when it deletes the chunk (`deleted`, the draft's spelling, reads the same) | `retired` |
+| `at_edge` | **Upload/Download**'s downloader, in a pool cache, for a chunk that never left the robot | `at_edge` |
+
+**Save/Load only reads it** (`data_recorder.runs.gaps()` / `chunks(include_missing=True)`): a chunk listed in `files[]`,
+absent on disk and with no line here is `missing`. `chunks.jsonl` itself is never uploaded. `run.json` stays write-once
+after close.

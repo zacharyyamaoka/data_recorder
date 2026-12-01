@@ -51,6 +51,9 @@ EVENTS_TOPIC = "/events"
 EVENT_TYPE = "data_recorder/Event"
 EVENTS_FILE = "events.jsonl"
 TIERS = ("full", "low")
+# chunks.jsonl state -> robot_msgs Availability (run/1.2: "uploaded" by Upload/Download, "retired" by Storage Monitor;
+# "deleted" is the Storage Monitor draft's first spelling of "retired", "at_edge" the downloader's never-uploaded).
+CHUNK_STATE_AVAILABILITY = {"uploaded": "in_pool", "retired": "retired", "deleted": "retired", "at_edge": "at_edge"}
 CHUNK_STATES_FILE = "chunks.jsonl"  # draft run/1.2: storage-monitor / uploader append {"path", "state": local|uploaded|deleted}
 # WHY ~1 MiB MCAP chunks inside each 60 s file: they are the seek unit (a ±2 s read decompresses ~1 MiB, not the
 # minute); the mcap default, pinned so a library change can't silently make windows read whole files.
@@ -416,8 +419,14 @@ class Entry:
         return "crashed" if time.time() - self.last_change > CRASHED_AFTER_S else "recording"
 
 
-def catalog(search: list[Path] | None = None) -> Iterator[Entry]:
-    """Every run under every root, newest first; rebuilt from disk each call. A folder without a run/1 run.json is skipped."""
+def catalog(search: Any = None) -> Iterator[Entry]:
+    """Every run under every root, newest first; rebuilt from disk each call. A folder without a run/1 run.json is skipped.
+
+    `search` is a list of roots to scan (default `roots()`), or a robot_msgs `Query`: then only the runs whose run-level
+    fields it selects (robot, deployment, kind, tags, time, a run-level `where`)."""
+    if _is_query(search):
+        yield from (entry for entry in catalog() if search.matches(entry.manifest))
+        return
     found: dict[str, Entry] = {}
     for base in search or roots():
         for manifest in sorted(Path(base).glob("*/*/run.json")):
@@ -492,11 +501,19 @@ class RunEvent:
     chunk: str | None
 
     def to_event(self):
-        """As a `robot_msgs.data.Event` (trigger_id = name, labels = fields as strings), e.g. for select_windows()."""
+        """As a `robot_msgs.data.Event`: trigger_id = name, number fields -> `values`, the rest -> `labels` as text.
+
+        WHY a view, never a rename (robot_msgs PEP 0001): `fields` stays what the producer passed; numbers stay
+        numbers so `values['force_n'] > 10` works in every box."""
         from robot_msgs.data import Event
 
-        return Event(trigger_id=self.name, start=self.start, end=self.end,
-                     labels=tuple((str(k), str(v)) for k, v in self.fields.items()))
+        labels, values = [], []
+        for key, value in self.fields.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                values.append((str(key), float(value)))
+            else:
+                labels.append((str(key), str(value)))
+        return Event(trigger_id=self.name, start=self.start, end=self.end, labels=tuple(labels), values=tuple(values))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -517,15 +534,27 @@ class Chunk:
 
 @dataclasses.dataclass(frozen=True)
 class Gap:
-    """Part of an asked-for window with no data here. `reason`: "unrecorded" (no run covers it), "missing" (a listed
-    chunk is not on disk: not in this cache), "retired" (storage-monitor deleted it), "offsite" (uploaded, not local), "at_edge" (a pool cache's chunk that
-    never left the robot: ask the robot for it)."""
+    """Part of an asked-for window with no data here. `reason` is a robot_msgs `Availability` word (PEP 0001):
+    "unrecorded" (no run covers it), "missing" (a listed chunk is not on disk and chunks.jsonl says nothing),
+    "retired" (retention deleted it), "in_pool" (uploaded, not on this machine), "at_edge" (never left the robot: ask
+    the robot for it). Before 2026-11-30 "in_pool" was spelled "offsite"."""
 
     start: float
     end: float
     reason: str
     run_id: str | None = None
     chunk: str | None = None
+
+    @property
+    def availability(self) -> str:
+        return self.reason
+
+    @property
+    def range(self):
+        """As a `robot_msgs.data.TimeRange`."""
+        from robot_msgs.data import TimeRange
+
+        return TimeRange(self.start, self.end)
 
 
 class GapWarning(UserWarning):
@@ -770,6 +799,8 @@ def _covered(log_time: int, spans: list[tuple[float, float]]) -> bool:
 def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str = "best",
          on_gap: str = "warn") -> Iterator[Message]:
     """Every message in `window` (`(start, end)` s inclusive, a RecordingRef, or None for all) on `topics` (None = all)
+    — or, the outer API (robot_msgs PEP 0001), `window` is a robot_msgs `Query` (its clips' messages, or its `time`
+    over the runs it selects; its topics and fidelity) or a robot_msgs `Clip` (that clip's span of its run).
     across `runs` (None = the catalog), as one stream in `t` order: stitched across chunks and runs, crashed runs
     included, opening only the chunks the window touches.
 
@@ -780,6 +811,13 @@ def load(window: Any = None, topics: Any = None, runs: Any = None, fidelity: str
     GapWarning listing the gaps and yields what is here; "raise" raises GapError before yielding; "ignore" is silent.
     Nothing is ever invented for a gap.
     """
+    if _is_query(window):
+        yield from _load_query(window, runs, on_gap, topics)
+        return
+    if _is_clip(window):
+        clip_runs = runs if runs is not None else [window.run_id]
+        yield from load((window.start, window.end), topics, clip_runs, fidelity, on_gap)
+        return
     if fidelity not in ("best", *TIERS):
         raise ValueError(f"fidelity must be 'best', 'full' or 'low', got {fidelity!r}")
     if on_gap not in ("warn", "raise", "ignore"):
@@ -863,11 +901,15 @@ def _run_topics(run_chunks: list[Chunk]) -> set[str]:
     return found
 
 
-def query(name: str, where: Mapping[str, Any] | None = None, pad_s: Any = 0.0, topics: Any = None, runs: Any = None,
-          fidelity: str = "best") -> list[Clip]:
-    """One `Clip` per event named `name` whose fields match `where`: the event's span widened by `pad_s` (seconds on
-    both sides, or a robot_msgs.data.Window for before/after), with that run's messages in it, e.g.
-    `query("grasp", where={"outcome": "fail"}, pad_s=2)` = every failed grasp ± 2 s."""
+def query(name: Any, where: Mapping[str, Any] | None = None, pad_s: Any = 0.0, topics: Any = None, runs: Any = None,
+          fidelity: str = "best") -> list:
+    """The outer API: `query(Query)` -> robot_msgs `Clip`s, one per selected event (or one per selected run for a
+    query with no event condition), each with its `availability` and `gaps`; no messages (`load(clip)` reads them).
+
+    Sugar, kept: `query("grasp", where={"outcome": "fail"}, pad_s=2)` -> local `Clip`s with their messages, one per
+    event named `name` whose fields match `where`, its span widened by `pad_s` (s both sides, or a Window)."""
+    if _is_query(name):
+        return _query_clips(name, runs)
     if hasattr(pad_s, "before_s") and hasattr(pad_s, "after_s"):
         before, after = float(pad_s.before_s), float(pad_s.after_s)
     else:
@@ -895,6 +937,12 @@ def _chunk_states(path: Path) -> dict[str, str]:
 
 
 def gaps(window: Any, runs: Any = None, fidelity: str = "best") -> list[Gap]:
+    if _is_query(window):
+        return _query_gaps(window, runs)
+    return _gaps(window, runs, fidelity)
+
+
+def _gaps(window: Any, runs: Any = None, fidelity: str = "best") -> list[Gap]:
     """The parts of `window` with no data here, in time order: chunks run.json lists but the disk lacks (reason
     "missing", or "retired"/"offsite" from chunks.jsonl) and stretches no run covers ("unrecorded", only for a bounded
     window). Inside one run, chunk edges are not gaps: each chunk is taken to run until the next one starts.
@@ -915,7 +963,7 @@ def gaps(window: Any, runs: Any = None, fidelity: str = "best") -> list[Gap]:
                 present.append((chunk.t_start, stop))
             else:
                 state = states.get(chunk.path.name)
-                reason = {"deleted": "retired", "uploaded": "offsite", "at_edge": "at_edge"}.get(state or "", "missing")
+                reason = CHUNK_STATE_AVAILABILITY.get(state or "", "missing")
                 missing.append(Gap(chunk.t_start, stop, reason, chunk.run_id, chunk.path.name))
     covered = _merge_intervals(present)
     found: list[Gap] = []
@@ -943,3 +991,110 @@ def _subtract(spans: list[tuple[float, float]], holes: list[tuple[float, float]]
                 next_result.append((h1, b))
         result = next_result
     return result
+
+
+# ---------------------------------------------------------------- the outer API (robot_msgs PEP 0001): Query in, Clip out
+
+
+def _is_query(value: Any) -> bool:
+    return type(value).__name__ == "Query" and hasattr(value, "matches") and hasattr(value, "sampled")
+
+
+def _is_clip(value: Any) -> bool:
+    return type(value).__name__ == "Clip" and hasattr(value, "run_id") and hasattr(value, "availability")
+
+
+def _is_event_query(q: Any) -> bool:
+    from robot_msgs.data import predicate
+
+    return q.event is not None or q.region is not None or predicate.compile(q.where).uses_events
+
+
+def _matching_runs(q: Any, runs: Any) -> list[tuple[Path, dict[str, Any]]]:
+    found = []
+    for path in _select(runs):
+        manifest = _manifest(path)
+        if q.matches(_on_log_clock(path, manifest)):
+            found.append((path, manifest))
+    return found
+
+
+def _on_log_clock(path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """`manifest` with started_utc / ended_utc replaced by the run's log-time span (from its chunks).
+
+    WHY: a Query's `time` is on the log clock, the clock every window and event here uses; run.json's started_utc is
+    the wall clock at open, which differs for a sim, a replay or a producer that logs its own clock."""
+    spans = chunks(path, include_missing=True)
+    if not spans:
+        return manifest
+    start, end = spans[0].t_start, max(c.t_end for c in spans)
+    return {**manifest, "started_utc": _utc_iso(start).replace("Z", "+00:00"),
+            "ended_utc": _utc_iso(end + 0.001).replace("Z", "+00:00")}
+
+
+def _availability(span: tuple[float, float], holes: list[Gap]) -> str:
+    """`here` when nothing is missing, else the availability that covers the most of the missing time."""
+    if not holes:
+        return "here"
+    weight: dict[str, float] = {}
+    for hole in holes:
+        weight[hole.reason] = weight.get(hole.reason, 0.0) + max(0.0, hole.end - hole.start)
+    return max(sorted(weight), key=lambda reason: weight[reason])
+
+
+def _clip(run_id: str, path: Path, start: float, end: float, event: Any, fidelity: str):
+    from robot_msgs.data import Clip as ClipMsg
+
+    holes = _gaps((start, end), runs=[path], fidelity=fidelity)
+    return ClipMsg(run_id=run_id, start=start, end=end, event=event, availability=_availability((start, end), holes),
+                   gaps=tuple((hole.range, hole.reason) for hole in holes))
+
+
+def _query_clips(q: Any, runs: Any) -> list:
+    clips = []
+    for path, manifest in _matching_runs(q, runs):
+        run_id = manifest.get("run_id", path.name)
+        if _is_event_query(q):
+            for row in _run_events(path):
+                event = row.to_event()
+                if not q.matches(manifest, event) or not q.sampled(f"{run_id}:{event.start!r}"):
+                    continue
+                span = q.span(event)
+                clips.append(_clip(run_id, path, span.start, span.end, event, q.fidelity))
+            continue
+        spans = chunks(path, include_missing=True)
+        if not spans or not q.sampled(run_id):
+            continue
+        start, end = spans[0].t_start, max(c.t_end for c in spans)
+        if q.time is not None:
+            start, end = max(start, q.time.start), min(end, q.time.end)
+            if end < start:
+                continue
+        clips.append(_clip(run_id, path, start, end, None, q.fidelity))
+    return sorted(clips, key=lambda c: (c.start, c.run_id))
+
+
+def _load_query(q: Any, runs: Any, on_gap: str, topics: Any = None) -> Iterator[Message]:
+    topics = topics if topics is not None else (list(q.topics) or None)
+    if not _is_event_query(q):
+        selected = [path for path, _ in _matching_runs(q, runs)]
+        window = (q.time.start, q.time.end) if q.time is not None else None
+        yield from load(window, topics, selected, q.fidelity, on_gap)
+        return
+    by_run: dict[str, list[tuple[float, float]]] = {}
+    for clip in _query_clips(q, runs):
+        by_run.setdefault(clip.run_id, []).append((clip.start, clip.end))
+    streams = [load(span, topics, [run_id], q.fidelity, on_gap)
+               for run_id, spans in by_run.items() for span in _merge_intervals(spans)]
+    yield from heapq.merge(*streams, key=lambda m: (m.t_ns, m.run_id, m.topic))
+
+
+def _query_gaps(q: Any, runs: Any) -> list[Gap]:
+    if _is_event_query(q):
+        found = []
+        for clip in _query_clips(q, runs):
+            found += [Gap(span.start, span.end, where, clip.run_id) for span, where in clip.gaps]
+        return sorted(found, key=lambda g: (g.start, g.run_id or ""))
+    selected = [path for path, _ in _matching_runs(q, runs)]
+    window = (q.time.start, q.time.end) if q.time is not None else None
+    return _gaps(window, runs=selected, fidelity=q.fidelity)

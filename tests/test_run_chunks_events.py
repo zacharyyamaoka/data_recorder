@@ -281,7 +281,7 @@ def test_a_retired_chunk_is_a_gap_not_an_error(root: Path):
     assert [g.reason for g in runs.gaps(window, runs=[run.path])] == ["missing"]
     with open(run.path / "chunks.jsonl", "a") as states:  # draft run/1.2: storage-monitor says why it is gone
         states.write(json.dumps({"path": "run.0002.mcap", "state": "uploaded"}) + "\n")
-    assert [g.reason for g in runs.gaps(window, runs=[run.path])] == ["offsite"]
+    assert [g.reason for g in runs.gaps(window, runs=[run.path])] == ["in_pool"]  # robot_msgs Availability (was "offsite")
     with open(run.path / "chunks.jsonl", "a") as states:
         states.write(json.dumps({"path": "run.0002.mcap", "state": "deleted"}) + "\n")
     assert [(g.reason, g.chunk) for g in runs.gaps(window, runs=[run.path])] == [("retired", "run.0002.mcap")]
