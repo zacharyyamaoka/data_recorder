@@ -251,6 +251,22 @@ def read(folder: str | Path) -> Run:
                float(min(starts)) if starts else 0.0, float(max(ends)) if ends else 0.0, wall_offset, notes)
 
 
+def clip(run: Run, start: float, end: float) -> Run:
+    """The run between plant `start` and `end` s: every series and move cut to it, t0 / t_end the window. The cycles stay whole
+    (a card still reads "cycle 2 of 13"); `convert(window=...)` drops whatever they log outside the window. WHY: one attempt's
+    recording (about 20 s) loads in seconds where the whole session's is 100+ MB."""
+
+    def cut(series: Series) -> Series:
+        keep = (series.t >= start) & (series.t <= end)
+        return Series(series.t[keep], series.value[keep])
+
+    return Run(run.folder, run.summary, run.session, run.loop, run.cycles,
+               [(name, max(a, start), min(b, end)) for name, a, b in run.moves if b >= start and a <= end],
+               {k: cut(s) for k, s in run.measured.items()}, {k: cut(s) for k, s in run.commanded.items()},
+               {k: cut(s) for k, s in run.devices.items()}, float(start), float(end), run.wall_offset,
+               [*run.notes, f"clipped to plant t {start:.2f}-{end:.2f} s of {run.name}"])
+
+
 def craig_to_urdf(role: str, craig: np.ndarray) -> np.ndarray:
     """J2 / C1 bench Craig angle -> revolute_6 / revolute_7 (pick_loop's offsets; FullArm's export tree, sign +1)."""
     offset = J2_OFFSET_RAD if role == "J2" else C1_OFFSET_RAD
@@ -501,19 +517,30 @@ def _jpeg(rgb: np.ndarray) -> bytes | np.ndarray:
 
 
 def convert(run_dir: str | Path, out: str | Path | None = None, *, urdf: bool | Path = True, profile: bool = True,
-            blueprint: bool | Callable[..., Any] = True, progress: Callable[[str], None] | None = None) -> Path:
+            blueprint: bool | Callable[..., Any] = True, progress: Callable[[str], None] | None = None,
+            window: tuple[float, float] | None = None) -> Path:
     """One repick run folder -> one `.rrd` (default `<run_dir>/run.rrd`) and `profile.json` beside it. `blueprint`: True for
-    data_recorder's review layout, or a `Recorder(blueprint=...)` callable (robot_dashboards' pick_and_lift)."""
+    data_recorder's review layout, or a `Recorder(blueprint=...)` callable (robot_dashboards' pick_and_lift). `window`:
+    (start, end) plant seconds - only that stretch is written (`clip`), on the same `t` as the whole run's recording."""
     from data_recorder.blueprint import review_blueprint
 
     say = progress or (lambda _text: None)
     run = read(run_dir)
+    if window is not None:
+        run = clip(run, *window)
     out = Path(out) if out is not None else run.folder / "run.rrd"
     layout = review_blueprint(urdf=bool(urdf)) if blueprint is True else blueprint
     steps: list[tuple[float, int, Callable[[Recorder], None]]] = []
 
-    def at(t: float, order: int, action: Callable[[Recorder], None]) -> None:
-        steps.append((float(t), order, action))
+    context: list[tuple[float, int, Callable[[Recorder], None], Cycle]] = []
+
+    def at(t: float, order: int, action: Callable[[Recorder], None], cycle: Cycle | None = None) -> None:
+        """`cycle`: this step is that cycle's context (its card, look, grasp) - kept at its own time when a `window` cuts
+        into the cycle, so the look the plan was made on is still the one on screen at the close."""
+        if cycle is not None:
+            context.append((float(t), order, action, cycle))
+        else:
+            steps.append((float(t), order, action))
 
     # the joints and devices: one Recorder call per tick and kind (the loop's files share one tick clock), each joint in its
     # URDF angle. WHY grouped: one call per sample was 2 M calls and 4.5 min for a 26 min session.
@@ -542,13 +569,13 @@ def convert(run_dir: str | Path, out: str | Path | None = None, *, urdf: bool | 
             times, joints = planned
             for k, t in enumerate(times):
                 at(t, 1, lambda rec, q={j: float(v[k]) for j, v in joints.items()}: rec.joints(q, kind="target"))
-        at(cycle.start, 0, lambda rec, md=cycle_card(run, cycle): rec.note("cycle", md))
+        at(cycle.start, 0, lambda rec, md=cycle_card(run, cycle): rec.note("cycle", md), cycle)
         look = run.folder / "looks" / f"look_{cycle.number:04d}.jpg"
         if look.exists():
-            at(cycle.look_end, 2, lambda rec, data=look.read_bytes(): rec.image(CAMERA, data))
+            at(cycle.look_end, 2, lambda rec, data=look.read_bytes(): rec.image(CAMERA, data), cycle)
         grasp = grasp_matrix(cycle)
         if grasp is not None:
-            at(cycle.plan_end, 2, lambda rec, g=grasp: rec.grasp("grasp", g[0], g[1]))
+            at(cycle.plan_end, 2, lambda rec, g=grasp: rec.grasp("grasp", g[0], g[1]), cycle)
         hover = run.folder / "hover" / f"hover_c{cycle.number:03d}.npz"
         settle = next((float(leg["t0"]) for leg in cycle.row.get("legs") or () if "settle" in str(leg.get("name"))), None)
         if hover.exists() and settle is not None:
@@ -592,6 +619,12 @@ def convert(run_dir: str | Path, out: str | Path | None = None, *, urdf: bool | 
             if open_loop:
                 run.notes.append(f"arm: {open_loop} of {len(grid)} poses did not close the five-bar (left where they were)")
 
+    if window is not None:  # what falls outside the window goes, except the context of a cycle the window cuts into
+        steps = [step for step in steps if window[0] <= step[0] <= window[1]]
+        steps += [(t, order, action) for t, order, action, cycle in context
+                  if t <= window[1] and cycle.end > window[0] and cycle.start <= window[1]]
+    else:
+        steps += [(t, order, action) for t, order, action, _ in context]
     steps.sort(key=lambda step: (step[0], step[1]))
     say(f"writing {len(steps)} steps to {out}")
     with Recorder.to_file(out, domain=DOMAIN, episode=run.name, source=f"repick:{run.folder}", blueprint=layout) as rec:

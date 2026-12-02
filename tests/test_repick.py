@@ -132,6 +132,28 @@ def test_the_runs_coordinates_and_lanes(tmp_path: Path):
     assert place(np.array([0.0, 1.0, 2.5, 3.5])) == pytest.approx([5.0, 6.2, 7.5, 8.5])
 
 
+def test_a_window_writes_one_attempt_on_the_runs_clock(tmp_path: Path):
+    """convert(window=...) keeps only that stretch (one attempt's recording for a failure page), on the same `t`."""
+    from data_recorder.adapters import repick
+
+    run = make_run(tmp_path)
+    out = repick.convert(run, tmp_path / "c2.rrd", urdf=False, profile=False, window=(10.0, 19.5))
+    rrd_verify(out)
+    rows = rrd_rows(out)
+    assert rows["/devices/can_17/gap_mm/real"] == 476  # 10.00-19.50 s inclusive at 20 ms, not the whole run's 1000
+    assert rows["/notes/cycle/real"] == 1  # cycle 2's card only
+    assert rows["/devices/overhead_d435/image/real"] == 2  # its look and its hover
+    assert rows["/world/real/grasp"] == 1
+    # a window that starts after the look and the plan still shows them: the cycle's context stays at its own time
+    late = rrd_rows(repick.convert(run, tmp_path / "late.rrd", urdf=False, profile=False, window=(16.0, 19.5)))
+    assert late["/devices/overhead_d435/image/real"] == 1  # the look at 11.0 s (the hover at 15.1 s is outside)
+    assert late["/world/real/grasp"] == 1 and late["/notes/cycle/real"] == 1
+    assert late["/devices/can_17/gap_mm/real"] == 176  # 16.00-19.50 s
+    clipped = repick.clip(repick.read(run), 10.0, 19.5)
+    assert (clipped.t0, clipped.t_end) == (10.0, 19.5) and len(clipped.cycles) == 2  # the card still says "of 2"
+    assert clipped.measured["CLAW"].t.min() >= 10.0 and clipped.measured["CLAW"].t.max() <= 19.5
+
+
 def test_the_profile_is_pick_loop_agents(tmp_path: Path):
     from data_recorder.adapters import repick
 
