@@ -39,6 +39,15 @@ Every name segment goes through `robot_msgs.viz.rerun.path_part`.
 | notes, warnings, faults | `/events/<domain>` | `TextLog` (fault → level ERROR) |
 | a pose (tool, object) | `/world/<domain>/<name>` | `Transform3D` + axes |
 | a sim's prismatic joint (rail, cartesian axis, gripper width; m) | `/devices/<joint>/linear_position_mm/<series>` | `Scalars` (mm) |
+| a gripper's jaw gap (m) | `/devices/<device>/gap_mm/<series>` | `Scalars` (mm) |
+| a component's state lane (arm, claw, camera, planner, loop) | `/lanes/<component>/<domain>` | `StateChange(state=name)` |
+| a depth image (m) | `/devices/<camera>/depth/<domain>` | `DepthImage(meter=1)` |
+| a camera's cloud / field of view, in base_link | `/devices/<camera>/points/<domain>`, `/devices/<camera>/frustum/<domain>` | `CoordinateFrame("base_link")` + `Points3D` / `LineStrips3D` |
+| a grasp (parallel jaws + approach), in base_link | `/world/<domain>/<name>` | `CoordinateFrame("base_link")` + `LineStrips3D` |
+| a markdown card (a cycle's outcome and why) | `/notes/<name>/<domain>` | `TextDocument` (markdown) |
+| the robot (URDF) and its joints | `/robot` (geometry, `ViewCoordinates` z up), `/robot/joint_transforms/<joint>` | rerun.urdf's own archetypes |
+
+The last seven rows were added 2026-12-01 (adds-only, for a pick loop: robot_dashboards' `pick_and_lift` layout reads them).
 
 Joints use URDF joint names (bam_fb_v2: `revolute_3` J1, `revolute_6` J2, `revolute_7` C1, wrist
 `revolute_11/14/17`, claw `revolute_5`). Devices use rig names from the config (`can_17`, `overhead_d435`,
@@ -68,6 +77,14 @@ rec.flag("collision", True)
 rec.event("text", level="INFO")               # INFO | WARN | ERROR
 rec.fault("can_17", code=33, message="")      # also logs the device's fault field and an ERROR event
 rec.pose("tool", xyz=(x, y, z), quat_xyzw=(0, 0, 0, 1))
+# added 2026-12-01 (adds-only): a pick loop's lanes, look and arm
+rec.lane("arm", "descend")                    # /lanes/arm/<domain>; also claw / camera / planner / loop
+rec.depth("overhead_d435", depth_m)           # H x W metres
+rec.points("overhead_d435", xyz_base, rgb)    # N x 3 in base_link
+rec.frustum("overhead_d435", fx, fy, cx, cy, width, height, T_base_camera)
+rec.grasp("grasp", T_base_grasp, width_m)     # the jaws along the grasp's x, the approach along its z
+rec.note("cycle", markdown)                   # /notes/cycle/<domain>
+rec.arm(urdf_path); rec.arm_pose({"revolute_11": 0.3, ...})   # the URDF at /robot, posed at the pinned time
 rec.close()                                   # also a context manager
 ```
 
@@ -135,6 +152,24 @@ rec.close()                                   # also a context manager
   bam_pick_worlds' environment into `<out>/<name>_videos/` (`<camera>_<world>.mp4` + `.csv` `frame_index,case,t`, `render.json`).
   A stream whose frames are not all at its world's own sample times is not logged (ERROR event). Added 2026-11-13: adds-only.
 
+- `data-recorder import repick <dir> [-o OUT] [--no-urdf] [--no-profile]` (`adapters.repick.convert`): a REAL five-bar repick /
+  lift-drop session (`pick_loop_v1 --robot full_arm --mode repick`) on domain `real`, plant `t` plus `wall` (the first cycle's
+  wall_start - plant_t_start_s). The 7 joints measured / commanded (`real`, `real.command`) and each cycle's plan
+  (`real.target`, its legs placed on the executed moves) in URDF angles - J1 from j1.npz, J2 / C1 from the bench's Craig angles by
+  pick_loop's offsets, W1-W3 by pick_loop.json `maps.wrist`, the claw by the homed map whose stamp is the session's; the boards'
+  torque, temperature and the claw's gap on `can_12`..`can_17`; the lanes arm / claw / camera / planner / loop; `/stage` = the
+  arm's move; each cycle's card (`/notes/cycle`) and outcome (`/events`); the look's JPEG and the hover's colour, depth and
+  cloud (`overhead_d435`), the frustum and the plan's grasp; the arm at `/robot` at 10 Hz, the five-bar's passive hinges closed
+  by bam_cad_descriptions' FullArm in its own venv (`adapters/bam_fb_v2_fk.py`, cached under ~/.cache/data-recorder/repick).
+  Beside the `.rrd`, `profile.json`: pick_loop_agent's `outputs.profile` (`sppm-time-profile/1`) over the same lanes. Added
+  2026-12-01: adds-only.
+
+## `StreamSink(stream)` (added 2026-12-01)
+
+Every record into a RecordingStream someone else owns, at that stream's current time (no set_time; blueprints dropped, the
+stream left open). For a dashboard that draws its inputs through a Recorder into a recording whose caller sets `t`
+(robot_dashboards' `pick_and_lift`).
+
 ## Service (`data-recorder run --config rigs/bam_arm.toml`)
 
 Taps → `Recorder(domain=…, sinks=[LiveSink, RingSink, LowRateSink])` → discovery doc. On a trigger, the
@@ -162,10 +197,15 @@ per dump is appended to `<output.dir>/dumps/index.jsonl` (`{"path", "reason", "w
 {"v":1,"stream":"flag","wall":1763060000.12,"name":"collision","value":true}
 {"v":1,"stream":"event","wall":1763060000.12,"text":"…","level":"WARN"}
 {"v":1,"stream":"fault","wall":1763060000.12,"device":"can_17","code":33,"message":"…"}
+{"v":1,"stream":"device","wall":1763060000.12,"device":"can_17","kind":"command","fields":{"gap":0.018}}
+{"v":1,"stream":"lane","wall":1763060000.12,"component":"arm","state":"descend"}
+{"v":1,"stream":"note","wall":1763060000.12,"name":"cycle","markdown":"**Cycle 3 · missed** · dropped during the hold"}
+{"v":1,"stream":"grasp","wall":1763060000.12,"name":"grasp","matrix":[[1,0,0,0.1],[0,1,0,0],[0,0,1,-0.6],[0,0,0,1]],"width":0.05}
 {"v":1,"stream":"control","op":"dump","reason":"manual"}
 ```
 
-A producer sends this with `data_recorder.tap.Publisher(port=47800)`, which is stdlib only. Importing it never imports rerun. It
+`device`'s optional `kind` and the `lane`, `note` and `grasp` streams were added 2026-12-01 (adds-only; `Publisher.device(kind=)`,
+`.lane`, `.note`, `.grasp`). A producer sends this with `data_recorder.tap.Publisher(port=47800)`, which is stdlib only. Importing it never imports rerun. It
 never raises, never blocks, and drops a datagram when nobody listens. A producer that would rather not depend on
 data_recorder sends the same JSON with five lines of `socket`. Unknown `stream` values are counted and skipped.
 

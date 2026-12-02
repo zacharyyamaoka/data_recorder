@@ -100,6 +100,26 @@ class StreamWriter:
         self.stream.disconnect()
 
 
+class StreamSink(Sink):
+    """Every record into a RecordingStream someone else owns, at THAT stream's current time (added 2026-12-01, adds-only).
+
+    WHY: a dashboard (robot_dashboards' pick_and_lift) is handed a stream whose caller has already set `t`; it draws its
+    inputs through a Recorder so the paths are this schema's, and the records must land at the caller's time, not the
+    Recorder's own clock. Statics, properties and blueprints are written as StreamWriter writes them; the stream is not
+    closed here (its owner closes it)."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+
+    def write(self, record: Record) -> None:
+        if record.kind == "property":
+            self.stream.send_property(record.entity, record.archetype)
+        elif record.kind == "blueprint":
+            pass  # WHY: the owner's layout wins; a Recorder's default layout would replace it
+        else:
+            self.stream.log(record.entity, *_as_tuple(record.archetype), static=record.static)
+
+
 def _as_tuple(archetype: Any) -> tuple:
     return tuple(archetype) if isinstance(archetype, (tuple, list)) else (archetype,)
 

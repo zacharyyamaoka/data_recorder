@@ -36,8 +36,24 @@ class Publisher:
         self._send({"stream": "joints", "kind": kind, "positions": positions, "velocities": velocities, "efforts": efforts,
                     "currents": currents}, wall)
 
-    def device(self, device: str, wall: float | None = None, **fields: float | None) -> None:
-        self._send({"stream": "device", "device": device, "fields": fields}, wall)
+    def device(self, device: str, wall: float | None = None, kind: str = "measured", **fields: float | None) -> None:
+        """`kind` "command" / "target" for what was sent or asked (added 2026-12-01; omitted on the wire when measured)."""
+        message: dict[str, Any] = {"stream": "device", "device": device, "fields": fields}
+        if kind != "measured":
+            message["kind"] = kind
+        self._send(message, wall)
+
+    # added 2026-12-01 (adds-only) for a pick loop: a lane per component, a markdown card, the grasp the pick takes
+    def lane(self, component: str, state: str, wall: float | None = None) -> None:
+        self._send({"stream": "lane", "component": component, "state": state}, wall)
+
+    def note(self, name: str, markdown: str, wall: float | None = None) -> None:
+        self._send({"stream": "note", "name": name, "markdown": markdown}, wall)
+
+    def grasp(self, name: str, T_base_grasp: Any, width_m: float, wall: float | None = None) -> None:
+        """`T_base_grasp`: 4x4 nested lists (or anything with tolist()) in base_link, m."""
+        matrix = T_base_grasp.tolist() if hasattr(T_base_grasp, "tolist") else T_base_grasp
+        self._send({"stream": "grasp", "name": name, "matrix": matrix, "width": width_m}, wall)
 
     def stage(self, name: str, wall: float | None = None) -> None:
         self._send({"stream": "stage", "name": name}, wall)

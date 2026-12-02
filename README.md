@@ -127,6 +127,10 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
 ```
 
 ```bash
+/home/bam/data_recorder/.venv/bin/data-recorder import repick /archive/datasets/bam_rig/rack_2026-11-10/fivebar_real/pick_loop_full_arm_repick_real_222549
+```
+
+```bash
 /home/bam/data_recorder/.venv/bin/python -m data_recorder.replay /archive/datasets/bam_rig/rack_2026-11-13/wrist_home_v1/wrist_home_v1_182448.json --videos /path/to/videos -o /tmp/wrist_ab.rrd
 ```
 
@@ -139,6 +143,11 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
   `sign`/`zero_board_rad` or the `bam-homed/1` file (`--homed`) maps the board. A run with no `t_wall` gets its wall times from the file's
   mtime (the module docstring says how), so copy such a file with its mtime. Optional `moves` (with `t_wall_start`) become the stage
   lane and `/metrics/J`; `joints/<joint>/sim_rows` land as domain `sim` beside the real series.
+- **`import repick`** reads a REAL five-bar repick / lift-drop session folder on the `real` domain: every joint measured,
+  commanded and planned, the boards, one state lane per component (arm, claw, camera, planner, loop), each cycle's card and
+  outcome, the look and hover frames with depth and cloud, the grasp, and the arm in 3D; `profile.json` beside it
+  (pick_loop_agent's `sppm-time-profile/1`). robot_dashboards' `pick_and_lift` is its layout
+  (`python -m robot_dashboards.repick_runs <dir>`). A 26 min session: ~2 min, ~200 MB (the arm's CAD meshes ~50 MB of it).
 - **`import pick-loop`** reads a full-arm twin run directory on the `twin` domain (plant seconds, no wall).
 - **`import pick-worlds`** reads a bam_pick_worlds run (`seed<N>/{kinematic,mujoco,trajectories}/case_NNNN.json`) and writes **one
   `.rrd` per seed** (`<run>_seed<N>.rrd` in `-o`, default the run dir; `--seed` / `--case` pick a subset). Its cases sit back to back

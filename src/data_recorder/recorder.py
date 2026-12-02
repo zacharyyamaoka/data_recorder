@@ -233,6 +233,107 @@ class Recorder:
                     rr.Transform3D(translation=list(xyz), quaternion=list(quat_xyzw)), rr.TransformAxes3D(schema.AXIS_LENGTH)))
             self._finish()
 
+    # ── a pick loop's extras (added 2026-12-01, adds-only; schema.lane_path ... arm_joint_path) ──────────────────────────
+    def lane(self, component: str, state: str, domain: str | None = None) -> None:
+        """One component's state (`/lanes/<component>/<domain>`): the arm, claw, camera, planner and loop each get a lane.
+        Each lane's states get fixed calm colours as they appear (`lane_colour`)."""
+        with self._lock:
+            entity = schema.lane_path(component, domain or self.domain)
+            seen = self.__dict__.setdefault("_lane_states", {}).setdefault(entity, [])
+            if str(state) not in seen:
+                seen.append(str(state))
+                self._emit(entity, rr.StateConfiguration(values=list(seen), colors=[lane_colour(v, k) for k, v in enumerate(seen)]),
+                           static=True)
+            self._emit(entity, rr.StateChange(state=str(state)))
+            self._finish()
+
+    def _base_frame(self) -> str:
+        """The frame points, grasps and frusta are in: the arm's root link once `arm()` loaded it, else base_link."""
+        tree = getattr(self, "_tree", None)
+        return tree.root_link().name if tree is not None else schema.BASE_FRAME
+
+    def depth(self, camera: str, depth_m: np.ndarray, domain: str | None = None) -> None:
+        """A depth image in metres (H x W float; 0 or NaN = no return): `/devices/<camera>/depth/<domain>`."""
+        with self._lock:
+            self._touch(camera)
+            data = np.nan_to_num(np.asarray(depth_m, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            self._emit(schema.depth_path(camera, domain or self.domain), rr.DepthImage(data, meter=1.0))
+            self._finish()
+
+    def points(self, camera: str, xyz_base: np.ndarray, rgb: np.ndarray | None = None, domain: str | None = None,
+               radius_m: float = 0.0015) -> None:
+        """A camera's cloud already in base_link (N x 3, m): `/devices/<camera>/points/<domain>`, drawn over the arm."""
+        with self._lock:
+            xyz = np.asarray(xyz_base, dtype=np.float32).reshape(-1, 3)
+            keep = np.isfinite(xyz).all(axis=1)
+            colours = None if rgb is None else np.asarray(rgb, dtype=np.uint8).reshape(-1, 3)[keep]
+            self._emit(schema.points_path(camera, domain or self.domain),
+                       (rr.CoordinateFrame(self._base_frame()), rr.Points3D(xyz[keep], colors=colours, radii=radius_m)))
+            self._finish()
+
+    def frustum(self, camera: str, fx: float, fy: float, cx: float, cy: float, width: int, height: int,
+                T_base_camera: np.ndarray, domain: str | None = None, reach_m: float = 0.3) -> None:
+        """The camera's field of view as lines in base_link, `reach_m` deep along its optical axis (z forward)."""
+        corners = np.array([[(u - cx) / fx * reach_m, (v - cy) / fy * reach_m, reach_m]
+                            for u, v in ((0, 0), (width, 0), (width, height), (0, height))])
+        pose = np.asarray(T_base_camera, dtype=float)
+        centre, ends = pose[:3, 3], corners @ pose[:3, :3].T + pose[:3, 3]
+        strips = [[centre, end] for end in ends] + [[*ends, ends[0]]]
+        with self._lock:
+            self._emit(schema.frustum_path(camera, domain or self.domain),
+                       (rr.CoordinateFrame(self._base_frame()), rr.LineStrips3D(strips, colors=[(120, 160, 210)], radii=0.0015)))
+            self._finish()
+
+    def grasp(self, name: str, T_base_grasp: np.ndarray, width_m: float, domain: str | None = None,
+              depth_m: float = 0.04, colour: Sequence[int] = (235, 185, 40)) -> None:
+        """A parallel-jaw grasp in base_link (`/world/<domain>/<name>`): the jaws `width_m` apart along the grasp's x, fingers
+        `depth_m` long back along its z (the approach), the palm, and the approach line above it (robot_msg_viz's glyph)."""
+        pose = np.asarray(T_base_grasp, dtype=float)
+        w, d = float(width_m) / 2.0, float(depth_m)
+        local = [[[-w, 0, 0], [-w, 0, -d], [w, 0, -d], [w, 0, 0]], [[0, 0, -d], [0, 0, -3 * d]]]
+        strips = [np.asarray(strip) @ pose[:3, :3].T + pose[:3, 3] for strip in local]
+        with self._lock:
+            self._emit(schema.grasp_path(name, domain or self.domain),
+                       (rr.CoordinateFrame(self._base_frame()), rr.LineStrips3D(strips, colors=[tuple(colour)], radii=0.002)))
+            self._finish()
+
+    def note(self, name: str, markdown: str, domain: str | None = None) -> None:
+        """A markdown card at `/notes/<name>/<domain>` (latest-at: the card for the time under the cursor)."""
+        with self._lock:
+            self._emit(schema.note_path(name, domain or self.domain), rr.TextDocument(markdown, media_type="text/markdown"))
+            self._finish()
+
+    def arm(self, urdf_path: str | Path, collision: bool = False) -> Any:
+        """The URDF's geometry at `/robot` once (static, z up), without its collision boxes unless asked; returns the tree that
+        `arm_pose` drives. WHY here and not per adapter: replay, pointcloud and every pick run draw the same arm the same way."""
+        with self._lock:
+            tree = rr.urdf.UrdfTree.from_file_path(Path(urdf_path), entity_path_prefix=schema.URDF_ENTITY)
+            chunks = tree.stream()
+            if not collision:
+                chunks = chunks.filter(content=["+ /**", f"- /{schema.URDF_ENTITY}/{tree.name}/collision_geometries/**"])
+            for sink in self.sinks:
+                stream = getattr(sink, "stream", None)
+                if stream is not None:
+                    stream.flush()  # WHY: replay's Rerun 0.40 batcher deadlock (meshes behind buffered scalars)
+                    stream.send_chunks(chunks)
+            self._emit(schema.URDF_ENTITY, rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+            self._tree = tree
+            return tree
+
+    def arm_pose(self, positions: Mapping[str, float | None]) -> None:
+        """Every given joint's transform (rad or m) at the pinned time; joints the URDF lacks or non-finite values are skipped.
+        WHY clamp=False: the arm is drawn where the board says it is, not where the URDF's limits would like it."""
+        tree = getattr(self, "_tree", None)
+        if tree is None:
+            raise RuntimeError("Recorder.arm(urdf) first")
+        with self._lock:
+            for name, value in positions.items():
+                joint = tree.get_joint_by_name(name)
+                if joint is None or value is None or not _finite(value):
+                    continue
+                self._emit(schema.arm_joint_path(name), joint.compute_transform(float(value), clamp=False))
+            self._finish()
+
     def on_trigger(self, callback: Callable[[str], None]) -> None:
         """`callback(reason)` on every fault rising edge, e.g. "fault can_17 code 33". Keep it quick: it runs on the tap's thread."""
         self._triggers.append(callback)
@@ -353,6 +454,24 @@ class Recorder:
             layout = self._blueprint_layout(self._joints, self._devices, self._cameras, self._videos)
         pinned = self._pinned or (0.0, None, None)
         self._fan_out(Record(pinned[1], pinned[0], None, "blueprint", layout, True, "blueprint"))
+
+
+# WHY fixed colours (Zach's calm-UI rule): Rerun's automatic palette paints ordinary states red or amber; here grey is idle,
+# amber and red mean a problem, and every other state gets a calm hue in the order it first appears.
+_NEUTRAL, _WARN, _ERROR = (150, 155, 165), (230, 160, 40), (215, 60, 60)
+_CALM = ((90, 140, 200), (120, 170, 120), (170, 150, 210), (110, 170, 180), (200, 170, 110), (140, 160, 120), (180, 140, 160),
+         (120, 130, 200))
+
+
+def lane_colour(state: str, index: int) -> tuple[int, int, int]:
+    word = state.lower()
+    if word.startswith(("idle", "between", "waiting", "start", "end")):
+        return _NEUTRAL
+    if any(bad in word for bad in ("fail", "missed", "error", "refused", "dropped", "trip", "fault")):
+        return _ERROR
+    if any(odd in word for odd in ("suspect", "warn", "empty", "outside")):
+        return _WARN
+    return _CALM[index % len(_CALM)]
 
 
 def _finite(value: Any) -> bool:

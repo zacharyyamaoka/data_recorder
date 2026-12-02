@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from data_recorder import moteus
 from data_recorder.recorder import Recorder
 
@@ -293,7 +295,7 @@ class UdpTap:
                 # are read as moteus; a producer that sends a fault without a mode means a fault.
                 if "fault" in fields and fields.get("mode") is not None and "limit" not in fields:
                     fields["fault"], fields["limit"] = moteus.split_fault(fields["fault"], fields["mode"])
-                rec.device(str(message["device"]), **fields)
+                rec.device(str(message["device"]), kind=str(message.get("kind") or "measured"), **fields)
             elif stream == "stage":
                 rec.stage(str(message["name"]))
             elif stream == "flag":
@@ -302,6 +304,12 @@ class UdpTap:
                 rec.event(str(message.get("text", "")), level=str(message.get("level") or "INFO"))
             elif stream == "fault":
                 rec.fault(str(message["device"]), message.get("code", 0), str(message.get("message") or ""))
+            elif stream == "lane":
+                rec.lane(str(message["component"]), str(message["state"]))
+            elif stream == "note":
+                rec.note(str(message["name"]), str(message.get("markdown", "")))
+            elif stream == "grasp":
+                rec.grasp(str(message["name"]), np.asarray(message["matrix"], dtype=float), float(message["width"]))
             else:
                 self.stats["unknown_stream"] += 1
 

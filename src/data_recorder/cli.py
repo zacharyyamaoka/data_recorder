@@ -39,6 +39,11 @@ def main(argv: list[str] | None = None) -> int:
     pick = sources.add_parser("pick-loop", help="a full-arm twin pick-loop run directory")
     pick.add_argument("path", help="the run directory (commands.npz, timeline.npz, wrist.npz, attempts.jsonl)")
     pick.add_argument("-o", "--out", help="output .rrd (default: <dir>/<dir name>.rrd)")
+    repick = sources.add_parser("repick", help="a REAL five-bar repick / lift-drop session folder (domain real, lanes, looks, plans)")
+    repick.add_argument("path", help="the run folder (attempts.jsonl, timeline.npz, j1.npz, wrist/claw/board_timeline.npz, plans/)")
+    repick.add_argument("-o", "--out", help="output .rrd (default: <dir>/run.rrd); profile.json is written beside it")
+    repick.add_argument("--no-urdf", action="store_true", help="skip the 3D arm (bam_cad_descriptions' venv closes the five-bar)")
+    repick.add_argument("--no-profile", action="store_true", help="skip profile.json (pick_loop_agent's sppm-time-profile/1)")
     worlds = sources.add_parser("pick-worlds", help="a bam_pick_worlds run: each case's kinematic + MuJoCo episodes, one .rrd per seed")
     worlds.add_argument("path", help="the run directory (seed<N>/{kinematic,mujoco,trajectories}/case_NNNN.json)")
     worlds.add_argument("-o", "--out", help="output directory (default: the run directory); files <run>_seed<N>.rrd")
@@ -188,6 +193,10 @@ def _import(args: argparse.Namespace) -> int:
         from data_recorder.adapters import rack_run
 
         out = rack_run.convert(args.path, args.out, **({"homed": args.homed} if args.homed else {}))
+    elif args.source == "repick":
+        from data_recorder.adapters import repick
+
+        out = repick.convert(args.path, args.out, urdf=not args.no_urdf, profile=not args.no_profile, progress=print)
     elif args.source == "pick-worlds":
         from data_recorder.adapters import pick_worlds
 

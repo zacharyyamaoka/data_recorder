@@ -36,7 +36,9 @@ DEVICE_DISPLAY = {"position": ("position_deg", RAD_TO_DEG, "deg"), "velocity": (
                   "oracle_reproj_px": ("oracle_reproj_px", 1.0, "px"),
                   # a sim's prismatic joint (a rail, a cartesian axis, a gripper width): metres, never an angle, so never under
                   # /positions_deg (adapters.pick_worlds)
-                  "linear_position": ("linear_position_mm", 1000.0, "mm")}
+                  "linear_position": ("linear_position_mm", 1000.0, "mm"),
+                  # a gripper's jaw gap (adapters.repick: the claw's pad gap), metres in, mm on screen
+                  "gap": ("gap_mm", 1000.0, "mm")}
 
 
 def device_field(field: str) -> tuple[str, float, str]:
@@ -99,6 +101,45 @@ def events_path(domain: str) -> str:
 
 def pose_path(name: str, domain: str) -> str:
     return f"/world/{path_part(domain)}/{path_part(name)}"
+
+
+# ── added 2026-12-01 (adds-only): what a pick loop also shows - one state lane per component, a depth camera, a grasp, a
+# cycle's card, the arm itself. WHY lanes beside /stage: a pick loop runs several parts at once (the arm moves while the
+# planner plans and the camera looks); one stage lane cannot say that, one lane per part can (pick_loop_agent's lanes).
+URDF_ENTITY = "robot"  # the URDF's geometry and joint transforms (replay's spelling, moved here so the Recorder shares it)
+BASE_FRAME = "base_link"  # the URDF's root link: points, grasps and frusta logged in base_link carry this CoordinateFrame
+
+
+def lane_path(component: str, domain: str) -> str:
+    """A component's state lane (arm, claw, camera, planner, loop): `/lanes/<component>/<domain>`."""
+    return f"/lanes/{path_part(component)}/{path_part(domain)}"
+
+
+def depth_path(camera: str, domain: str) -> str:
+    return f"{device_root(camera)}/depth/{path_part(domain)}"
+
+
+def points_path(camera: str, domain: str) -> str:
+    """A camera's cloud in base_link (pointcloud.py's POINTS_ENTITY is this for overhead_d435 / real)."""
+    return f"{device_root(camera)}/points/{path_part(domain)}"
+
+
+def frustum_path(camera: str, domain: str) -> str:
+    return f"{device_root(camera)}/frustum/{path_part(domain)}"
+
+
+def grasp_path(name: str, domain: str) -> str:
+    """A grasp drawn in base_link (the jaws and their approach): beside the poses, `/world/<domain>/<name>`."""
+    return pose_path(name, domain)
+
+
+def note_path(name: str, domain: str) -> str:
+    """A markdown card (a cycle's outcome and why): `/notes/<name>/<domain>`."""
+    return f"/notes/{path_part(name)}/{path_part(domain)}"
+
+
+def arm_joint_path(joint: str) -> str:
+    return f"/{URDF_ENTITY}/joint_transforms/{path_part(joint)}"
 
 
 def viewer_url(grpc_port: int, web_port: int) -> str:
