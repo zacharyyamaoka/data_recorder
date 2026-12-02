@@ -16,6 +16,7 @@ them). What each becomes (plant seconds on `t`; `wall` = t + the first cycle's w
 | plans/cNNN.npz + .json | each cycle's plan, its legs placed on the executed legs | `/positions_deg/<joint>/real.target`; its grasp at `/world/real/grasp` |
 | looks/look_NNNN.jpg, hover/hover_cNNN.npz | the look's frame; the hover's colour + depth | `/devices/overhead_d435/{image,depth,points}/real`, the frustum |
 | attempts.jsonl, session.json | cycles: look / plan / motion seconds, legs, outcome, why | `/lanes/{arm,claw,camera,planner,loop}/real`, `/stage/real`, `/events/real`, `/notes/cycle/real` |
+| profile.trace.json (when the run saved one: `--profile-trace`) | each process's sections and top calls, epoch us | `/lanes/profile_<process>_sections` and `..._calls` (profile_trace.py) |
 
 The arm (`/robot`, the bam_fb_v2 URDF; `--no-urdf` skips it) is posed at 10 Hz from the last measured value of every joint, the
 five-bar's passive hinges closed by bam_cad_descriptions' FullArm (``bam_fb_v2_fk.py``, run in that package's venv, as
@@ -566,6 +567,9 @@ def convert(run_dir: str | Path, out: str | Path | None = None, *, urdf: bool | 
         at(t, 0, lambda rec, lane=lane, state=state: rec.lane(lane, state))
         if lane == "arm" and fields.get("move"):
             at(t, 0, lambda rec, move=fields["move"]: rec.stage(move))
+    # the run's function-level profile, when it saved one, as top-level lanes on the same clock (profile_trace.py)
+    for t, lane, state in _profile_lanes(run):
+        at(t, 0, lambda rec, lane=lane, state=state: rec.lane(lane, state))
 
     # the arm at 10 Hz, every joint held at its last measured value, the five-bar closed
     urdf_path: Path | None = None
@@ -605,6 +609,23 @@ def convert(run_dir: str | Path, out: str | Path | None = None, *, urdf: bool | 
         if doc is not None:
             out.with_name("profile.json").write_text(json.dumps(doc, indent=1))
     return out
+
+
+def _profile_lanes(run: Run) -> list[tuple[float, str, str]]:
+    """`profile.trace.json`'s lanes (profile_trace.lane_events) on this run's `t`, or none - a note says why when the file is there."""
+    from data_recorder.adapters import profile_trace
+
+    path = run.folder / profile_trace.PROFILE_FILE
+    if not path.exists():
+        return []
+    if run.wall_offset is None:
+        run.notes.append(f"profile: {path.name} not drawn - the run has no wall clock to put it on")
+        return []
+    try:
+        return profile_trace.lane_events(path, run.wall_offset)
+    except (OSError, ValueError, KeyError) as error:
+        run.notes.append(f"profile: {path.name} not drawn - {error}")
+        return []
 
 
 def _log_hover(rec: Recorder, path: Path, camera: Mapping[str, Any] | None) -> None:
