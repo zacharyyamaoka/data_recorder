@@ -366,7 +366,10 @@ def build(view: ViewPlan, workdir: Path) -> tuple[str, Path, Path]:
     return rid, overlay, layout
 
 
-BLUEPRINT_ROOTS = ("/view", "/container", "/viewport")  # where a blueprint store keeps its views (never data paths)
+# where a blueprint store keeps its views and panels (never data paths). WHY the panels (2026-12-07): the four-tab live layout
+# sets the blueprint, selection and time panels; a lowrate segment holding it kept those chunks through clean() and
+# `rrd route` panicked on it (exit 102), so robot-view could not open live.
+BLUEPRINT_ROOTS = ("/view", "/container", "/viewport", "/time_panel", "/selection_panel", "/blueprint_panel", "/top_panel")
 CLEAN_CACHE_BYTES = 12 * 1024**3
 
 

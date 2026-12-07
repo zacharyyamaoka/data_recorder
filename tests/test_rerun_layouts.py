@@ -8,6 +8,7 @@ Run it in data_recorder's own venv (the Body tab's fallback) AND in robot_dashbo
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -228,3 +229,17 @@ def test_body_names_its_parts_in_plain_words_and_shows_every_joint():
                      "five-bar crank C1 [c1]"]
     overview = [str(view.name) for view in rerun_layouts.walk_views(tabs.contents[0])]
     assert sorted(name.split(" ")[0] for name in overview) == sorted(JOINT_LABELS.values())
+
+
+def test_robot_view_strips_every_blueprint_entity_of_the_live_tabs(tmp_path, trees):
+    """A history file that holds the four-tab layout must lose ALL its blueprint chunks in robot_view.clean(), panels
+    included, or `rrd route` panics (measured 2026-12-07: exit 102 on the first lowrate segment after the switch)."""
+    from data_recorder import robot_view
+    from data_recorder.viewer import rerun_binary
+
+    blueprint = blueprint_for(rerun_layouts.BodyParts(reason="test"), trees, "v1")
+    path = tmp_path / "live.rbl"
+    blueprint.save("data_recorder", str(path))
+    printed = subprocess.run([rerun_binary(), "rrd", "print", str(path)], capture_output=True, text=True).stdout
+    roots = {line.split(" - ", 1)[1].split(" ", 1)[0] for line in printed.splitlines() if line.startswith("Chunk(") and " - /" in line}
+    assert roots and set(robot_view.blueprint_entities(path, rerun_binary())) == roots
