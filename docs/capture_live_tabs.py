@@ -36,6 +36,7 @@ def main() -> int:
     parser.add_argument("--settle", type=float, default=4.0, help="seconds after each click before the capture")
     parser.add_argument("--click", action="append", default=[], help="NAME=X,Y: click there (or NAME=key:End: press a key), then capture NAME.png")
     parser.add_argument("--prefix", default="")
+    parser.add_argument("--until", default="", help="after --wait, poll this shell command (every 2 s) until it exits 0, then click")
     parser.add_argument("--video", type=Path, default=None,
                         help="record the clicks after the first --video-after of them as a muted H.264 mp4 (+ a .gif beside it)")
     parser.add_argument("--video-after", type=int, default=0, help="how many --click steps happen before the recording starts")
@@ -58,6 +59,8 @@ def main() -> int:
         _xdotool(display, "search --name . windowmove 0 0")
         time.sleep(1.0)
         grab(display, args.out / f"{args.prefix}initial.png")
+        while args.until and subprocess.run(args.until, shell=True).returncode != 0:
+            time.sleep(2.0)
         recorder = None
         for step, item in enumerate(args.click):
             if args.video is not None and step == args.video_after and recorder is None:
