@@ -8,6 +8,9 @@ enabled = true
 grpc_port = 9877   # NOT Rerun's default 9876: a bare `rerun file.rrd` would stream into the live server (Zach, 21:00Z)
 web_port = 9090
 memory_limit = "1GiB"
+# The four-tab live view (Body · Mind · Hardware · System, rerun_layouts.live_tabs), sent by this recorder itself; the mind
+# sidecar (systemd/data-recorder-mind.service, --no-blueprint) feeds it. "default" is the plain joints/devices layout.
+layout = "live_tabs"
 # One recorder front end, two streaming backends (2026-12-07): Rerun's web viewer on :9090 and a Foxglove WebSocket server on
 # ws://127.0.0.1:8765 (app.foxglove.dev: Open connection -> Foxglove WebSocket). Topics: /servo/state (joints, SI + _deg copies),
 # /devices/<camera>/image/real (CompressedImage), /events (data_recorder/Event) + /log (foxglove.Log). Drop "foxglove" to turn

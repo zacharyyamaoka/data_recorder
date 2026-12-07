@@ -25,6 +25,7 @@ REMOTE_HOMED = ARM_VOLUME + "/root/archive/datasets/bam_rig/full_arm/homed/lates
 
 
 LIVE_BACKENDS = ("rerun", "foxglove")
+LIVE_LAYOUTS = ("default", "live_tabs")
 
 
 class ConfigError(ValueError):
@@ -51,6 +52,10 @@ class LiveConfig:
     # Foxglove Remote Access (Pro: 300 min per device per month): on only when a device token exists
     # (FOXGLOVE_DEVICE_TOKEN or ~/.config/foxglove/device_token, mode 600); false keeps it off even then.
     foxglove_remote_access: bool = True
+    # The live view's layout (added 2026-12-07, adds-only): "default" is blueprint.default_blueprint; "live_tabs" is
+    # rerun_layouts.live_tabs (Body · Mind · Hardware · System). WHY the recorder sends it itself: Rerun 0.40 keeps one active
+    # blueprint per app id and the recorder re-sends its own whenever a new series appears, so a sidecar's layout lost that fight.
+    layout: str = "default"
 
 
 @dataclass(frozen=True)
@@ -196,6 +201,8 @@ def _live(raw: dict[str, Any]) -> LiveConfig:
     section = dict(_table(raw.get("live", {}), "[live]", set(LiveConfig.__dataclass_fields__)))
     backends = section.pop("backends", None)
     live = _section({"live": section}, "live", LiveConfig)
+    if live.layout not in LIVE_LAYOUTS:
+        raise ConfigError(f"[live].layout: {live.layout!r} (allowed: {', '.join(LIVE_LAYOUTS)})")
     if backends is None:
         return live
     if not isinstance(backends, list) or not all(isinstance(name, str) for name in backends):

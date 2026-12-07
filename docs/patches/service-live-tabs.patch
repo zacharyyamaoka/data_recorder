@@ -1,50 +1,60 @@
-Make data-recorder.service send the four-tab live layout itself (rerun_layouts.live_tabs), so the mind sidecar stops
-re-sending it. NOT APPLIED (2026-12-07): service.py, config.py and rigs/bam_arm.toml carry a peer's in-flight edits.
-Made against HEAD; apply with: git -C /home/bam/data_recorder apply --3way docs/patches/service-live-tabs.patch
-Then: [live] layout = "live_tabs" in the rig, restart data-recorder.service, add --no-blueprint to data-recorder-mind.service.
-Note: live_tabs_layout imports robot_dashboards lazily; in data_recorder's own venv the Body tab is the fallback joint plots.
+data-recorder.service sends the four-tab live layout itself: [live] layout = "live_tabs" (rerun_layouts.live_tabs).
+APPLIED on 2026-12-07 (this commit), made against data_recorder main @ 319d000; kept as the record of the change.
 
-diff -ru a/rigs/bam_arm.toml b/rigs/bam_arm.toml
---- a/rigs/bam_arm.toml	2026-12-07 14:37:23.699875723 -0700
-+++ b/rigs/bam_arm.toml	2026-12-07 14:37:34.888195991 -0700
-@@ -8,6 +8,7 @@
+diff --git a/rigs/bam_arm.toml b/rigs/bam_arm.toml
+index 14e9df5..ded2c1c 100644
+--- a/rigs/bam_arm.toml
++++ b/rigs/bam_arm.toml
+@@ -8,6 +8,9 @@ enabled = true
  grpc_port = 9877   # NOT Rerun's default 9876: a bare `rerun file.rrd` would stream into the live server (Zach, 21:00Z)
  web_port = 9090
  memory_limit = "1GiB"
-+layout = "live_tabs"   # Body · Mind · Hardware · System (rerun_layouts.py); then run data-recorder-mind.service with --no-blueprint
++# The four-tab live view (Body · Mind · Hardware · System, rerun_layouts.live_tabs), sent by this recorder itself; the mind
++# sidecar (systemd/data-recorder-mind.service, --no-blueprint) feeds it. "default" is the plain joints/devices layout.
++layout = "live_tabs"
  # One recorder front end, two streaming backends (2026-12-07): Rerun's web viewer on :9090 and a Foxglove WebSocket server on
  # ws://127.0.0.1:8765 (app.foxglove.dev: Open connection -> Foxglove WebSocket). Topics: /servo/state (joints, SI + _deg copies),
- # /devices/<camera>/image/real (CompressedImage), /events (Log). Drop "foxglove" to turn it off.
-diff -ru a/src/data_recorder/config.py b/src/data_recorder/config.py
---- a/src/data_recorder/config.py	2026-12-07 14:37:23.694875580 -0700
-+++ b/src/data_recorder/config.py	2026-12-07 14:37:34.887195962 -0700
-@@ -51,6 +51,10 @@
+ # /devices/<camera>/image/real (CompressedImage), /events (data_recorder/Event) + /log (foxglove.Log). Drop "foxglove" to turn
+diff --git a/src/data_recorder/config.py b/src/data_recorder/config.py
+index 66f61af..96ffa13 100644
+--- a/src/data_recorder/config.py
++++ b/src/data_recorder/config.py
+@@ -25,6 +25,7 @@ REMOTE_HOMED = ARM_VOLUME + "/root/archive/datasets/bam_rig/full_arm/homed/lates
+ 
+ 
+ LIVE_BACKENDS = ("rerun", "foxglove")
++LIVE_LAYOUTS = ("default", "live_tabs")
+ 
+ 
+ class ConfigError(ValueError):
+@@ -51,6 +52,10 @@ class LiveConfig:
      # Foxglove Remote Access (Pro: 300 min per device per month): on only when a device token exists
      # (FOXGLOVE_DEVICE_TOKEN or ~/.config/foxglove/device_token, mode 600); false keeps it off even then.
      foxglove_remote_access: bool = True
 +    # The live view's layout (added 2026-12-07, adds-only): "default" is blueprint.default_blueprint; "live_tabs" is
-+    # rerun_layouts.live_tabs (Body · Mind · Hardware · System). WHY the recorder sends it: Rerun 0.40 keeps one active
-+    # blueprint per app id and the recorder re-sends its own when a new series appears, so a sidecar sending another one fights it.
++    # rerun_layouts.live_tabs (Body · Mind · Hardware · System). WHY the recorder sends it itself: Rerun 0.40 keeps one active
++    # blueprint per app id and the recorder re-sends its own whenever a new series appears, so a sidecar's layout lost that fight.
 +    layout: str = "default"
  
  
  @dataclass(frozen=True)
-@@ -189,6 +193,8 @@
+@@ -196,6 +201,8 @@ def _live(raw: dict[str, Any]) -> LiveConfig:
      section = dict(_table(raw.get("live", {}), "[live]", set(LiveConfig.__dataclass_fields__)))
      backends = section.pop("backends", None)
      live = _section({"live": section}, "live", LiveConfig)
-+    if live.layout not in ("default", "live_tabs"):
-+        raise ConfigError(f"[live].layout: {live.layout!r} (allowed: default, live_tabs)")
++    if live.layout not in LIVE_LAYOUTS:
++        raise ConfigError(f"[live].layout: {live.layout!r} (allowed: {', '.join(LIVE_LAYOUTS)})")
      if backends is None:
          return live
      if not isinstance(backends, list) or not all(isinstance(name, str) for name in backends):
-diff -ru a/src/data_recorder/service.py b/src/data_recorder/service.py
---- a/src/data_recorder/service.py	2026-12-07 14:37:23.691875494 -0700
-+++ b/src/data_recorder/service.py	2026-12-07 14:37:34.888195991 -0700
-@@ -71,7 +71,12 @@
-         if config.lowrate.enabled:
-             sinks.append(LowRateSink(config.output.dir / "lowrate", config.lowrate.rate_hz, config.lowrate.image_rate_hz,
-                                      config.lowrate.rotate_s, config.lowrate.max_bytes))
+diff --git a/src/data_recorder/service.py b/src/data_recorder/service.py
+index 32a73de..adaa6a9 100644
+--- a/src/data_recorder/service.py
++++ b/src/data_recorder/service.py
+@@ -82,7 +82,12 @@ class Service:
+                 robot=lowrate.mcap_robot or config.rig, rig=config.rig, backend=config.domain, rate_hz=lowrate.rate_hz,
+                 image_every_s=lowrate.mcap_image_every_s, rotate_s=lowrate.rotate_s)
+             sinks.append(self.lowrate_runs)
 -        self.recorder = Recorder(domain=config.domain, sinks=sinks, source=config.rig)
 +        blueprint: Any = True
 +        if config.live.layout == "live_tabs":

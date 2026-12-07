@@ -128,25 +128,20 @@ def test_no_lines_means_nothing_reported(bt_tree):
 
 
 def v1_observations() -> list[Observation]:
-    lines = mind_feed.folder_observations(V1_FOLDER)
-    start = lines[0].wall
-    phases = [Observation(start - 60, "phase", {"phase": "session 480: planning"}),
-              Observation(start - 30, "phase", {"phase": "session 480: seed -0.18,0.03 (graspable belt_items_unknown)"}),
-              Observation(start - 20, "phase", {"phase": "session 480: hand-over hold -> pick (rated25)"})]
-    return phases + lines
+    return mind_feed.folder_observations(V1_FOLDER)
 
 
 def test_v1_steps_replayed_over_a_real_session():
     observations = v1_observations()
-    snapshot = mind_state.derive_v1(observations[:3])
-    assert snapshot.statuses["plan"] == SUCCESS and snapshot.statuses["hand_over"] == SUCCESS
-    assert snapshot.statuses["look"] == IDLE and snapshot.session == "480"
+    assert set(mind_state.derive_v1([]).statuses.values()) == {IDLE}
 
-    first_look = 4  # three phases, then the first j1_tracking (stage look)
-    snapshot = mind_state.derive_v1(observations[:first_look])
+    first_look = 0  # the folder's first line: j1_tracking at the look
+    assert observations[first_look].record.get("event") == "j1_tracking"
+    snapshot = mind_state.derive_v1(observations[: first_look + 1], session=V1_FOLDER.name)
     assert snapshot.statuses["look"] == RUNNING and snapshot.now_running and snapshot.cycle == 1
+    assert snapshot.session == V1_FOLDER.name
 
-    refused = mind_state.derive_v1(observations[: first_look + 1])
+    refused = mind_state.derive_v1(observations[: first_look + 2])
     assert refused.statuses["look"] == SUCCESS and refused.statuses["choose"] == FAILURE
     assert refused.reason.startswith("nothing admissible: ") and refused.reason.endswith("]")
     assert "choose a grasp: failed" in mind_state.headline(refused, refused.since_wall + 2)
@@ -160,18 +155,52 @@ def test_v1_steps_replayed_over_a_real_session():
 
     whole = mind_state.derive_v1(observations)
     assert whole.cycle == sum(1 for o in observations if o.record.get("event") == "j1_tracking")
-    ended = mind_state.derive_v1([*observations, Observation(observations[-1].wall + 5, "phase",
-                                                              {"phase": "session 480: rc 1 (/home/bam/bam_rig_runs/x)"})])
-    assert ended.statuses["session_end"] == FAILURE and ended.statuses["session"] == FAILURE
 
 
-def test_a_new_session_resets_the_cycle():
+def test_a_new_look_starts_the_cycle_again():
     observations = v1_observations()
-    later = observations[-1].wall + 10
-    snapshot = mind_state.derive_v1([*observations, Observation(later, "phase", {"phase": "session 481: planning"})])
-    assert snapshot.session == "481" and snapshot.cycle == 0
-    assert snapshot.statuses["plan"] == RUNNING
-    assert all(snapshot.statuses[s] == IDLE for s in ("look", "choose", "close", "session_end"))
+    looks = [i for i, o in enumerate(observations) if o.record.get("event") == "j1_tracking"]
+    snapshot = mind_state.derive_v1(observations[: looks[1] + 1])
+    assert snapshot.cycle == 2 and snapshot.statuses["look"] == RUNNING
+    assert all(snapshot.statuses[s] == IDLE for s in ("choose", "hover", "close", "drop"))
+
+
+def test_one_place_decides_behaviour_the_running_now_card_reads_only_the_tree(bt_tree):
+    """Zach: the behaviour tree is the one central place that says what the robot is doing. For v1 and bt alike, the
+    running-now card and every Mind status lane come from the program's own records (attempts.jsonl / tree_events.jsonl and
+    the tree description); whatever the arm heartbeat's phase text says, the same node is shown running."""
+    trees = {"v1": mind_state.V1_TREE, "bt": bt_tree}
+    phase_texts = ([], [Observation(0.0, "phase", {"phase": "session 1: planning"})],
+                   [Observation(9e9, "phase", {"phase": "session 999: rc 1 (/x)"})],
+                   [Observation(9e9, "phase", {"phase": "session 7: hand-over hold -> pick (rated25)"}),
+                    Observation(9e9 + 1, "phase", {"phase": "nothing admissible to plan - ARM_BELT=off"})])
+
+    class Lanes:
+        def __init__(self) -> None:
+            self.lanes: dict[str, str] = {}
+            self.cards: list[str] = []
+
+        def lane(self, component, state, wall):
+            self.lanes[component] = state
+
+        def note(self, name, markdown, wall):
+            self.cards.append(markdown)
+
+        def event(self, *_):
+            pass
+
+    for program, folder in (("v1", V1_FOLDER), ("bt", BT_FOLDER)):
+        lines = mind_feed.folder_observations(folder)
+        for cut in (3, len(lines) // 2, len(lines)):
+            seen = []
+            for phases in phase_texts:
+                snapshot = mind_feed.derive(program, trees, lines[:cut], phases, session=folder.name)
+                outlet = Lanes()
+                mind_feed.MindPublisher(outlet, trees).publish(snapshot, now_wall=lines[cut - 1].wall + 1, feed_age_s=1.0,
+                                                               run=folder.name)
+                seen.append((snapshot.now_id, snapshot.now_running, dict(snapshot.statuses), outlet.lanes, outlet.cards))
+            assert all(entry == seen[0] for entry in seen), (program, cut)
+            assert all("planning" not in card and "rc 1" not in card for card in seen[0][4])
 
 
 def test_refusals_in_plain_words():

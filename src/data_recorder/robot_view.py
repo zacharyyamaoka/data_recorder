@@ -270,11 +270,31 @@ def run_topics(view: ViewPlan) -> list[str]:
 # ---------------------------------------------------------------- the layout
 
 
+def _live_tabs(spec: catalog.RobotSpec) -> Any:
+    """The recorder's own four-tab layout when its rig says `[live] layout = "live_tabs"`, else None. WHY: in live mode this
+    viewer shows the live recording, whose recorder sends live_tabs; sending the history layout here replaced those tabs in
+    this window (the blueprint fight of 2026-12-07)."""
+    if spec.rig is None or not Path(spec.rig).exists():
+        return None
+    from data_recorder.config import load_config
+    from data_recorder.rerun_layouts import live_tabs_layout
+    from data_recorder.robots import JOINT_LABELS
+
+    config = load_config(spec.rig)
+    if config.live.layout != "live_tabs":
+        return None
+    cameras = [tap.camera for tap in config.taps if tap.kind == "jpeg-file" and tap.camera]
+    return live_tabs_layout(config)(tuple(JOINT_LABELS), {device.name: () for device in config.devices}, cameras, ())
+
+
 def blueprint(view: ViewPlan, spec: catalog.RobotSpec) -> Any:
     """data_recorder's cell layout (the live view's own) for this robot's joints, devices and cameras, plus a `run` tab and
     the lanes the overlay adds, with the time panel on `wall`: following live, or paused on the focus span."""
     import rerun.blueprint as rrb
 
+    live_tabs = _live_tabs(spec) if view.mode == "live" else None
+    if live_tabs is not None:
+        return live_tabs
     from data_recorder.blueprint import _joint_title, camera_views
     from data_recorder.robots import JOINT_LABELS
     from data_recorder.schema import JOINT_FIELDS, device_root, path_part

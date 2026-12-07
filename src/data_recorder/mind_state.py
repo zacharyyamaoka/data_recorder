@@ -2,14 +2,14 @@
 
     tree = tree_from_description(robot_bt_describe_dict)        # the real PickLoopSequential, big subtrees collapsed
     snapshot = derive_bt(tree, observations)                     # tree_events.jsonl lines  -> node statuses + "now"
-    snapshot = derive_v1(observations)                           # attempts.jsonl + arm phases -> the v1 cycle as a tree
+    snapshot = derive_v1(observations)                           # attempts.jsonl -> the v1 cycle as a tree
     card = now_card(snapshot, now_wall=time.time(), feed_age_s=0.4)
 
 Two programs run on the box (`arm.program` in its /api/status):
 
 - **v1** (`repick_loop`, what runs on 2026-12-07): no behaviour tree. Its cycle is a fixed sequence (plan a seed -> hand over
   -> look -> choose a grasp -> hover -> descend -> close -> lift -> drop -> session end), so it is drawn as that small tree
-  (`V1_TREE`) and fed from the arm heartbeat's phases plus `attempts.jsonl` (one `empty` line per look that found nothing it
+  (`V1_TREE`) and fed from `attempts.jsonl` alone (one `empty` line per look that found nothing it
   may pick, with the refusal; one attempt record per cycle, written when the cycle ends, naming the stage that failed).
 - **bt** (`PickLoopSequential` on robot_bt's python engine): `tree_events.jsonl` names each leaf call as it finishes
   (`DetectGrasps`, `ChooseGrasp`, ...) and each controller play (`jtc` activated/finished, `ready-*` / `pick-*`). The box pin
@@ -108,8 +108,6 @@ def _step(code: str, label: str, *children: TreeNode, kind: str = "step") -> Tre
 
 # The v1 cycle (repick_loop) as a tree: code ids are what this module and the lanes call them, labels are plain words.
 V1_TREE = _step("session", "pick session (v1 repick loop)",
-                _step("plan", "plan: find a seed item"),
-                _step("hand_over", "hand over: hold -> pick"),
                 _step("cycle", "pick cycle (repeats)",
                       _step("look", "look (overhead camera)"),
                       _step("choose", "choose a grasp"),
@@ -119,8 +117,9 @@ V1_TREE = _step("session", "pick session (v1 repick loop)",
                       _step("lift", "lift"),
                       _step("drop", "drop / put back"),
                       kind="control"),
-                _step("session_end", "session end"),
                 kind="control")
+# WHY no plan / hand-over / session-end steps: only the arm heartbeat's phase text reports those, and the tree is decided by the
+# program's own records alone (derive_v1's WHY); the heartbeat phase stays visible on its own lane (box_tap's arm_phase).
 V1_STAGES = ("hover", "descend", "close", "lift", "drop")  # an attempt's motion, in order
 V1_STAGE_FAILED = {"hover": "hover", "descend": "descend", "close": "close", "first grasp": "close", "lift": "lift",
                    "drop": "drop", "place": "drop"}
@@ -241,7 +240,6 @@ class MindSnapshot:
     session: str = ""
     cycle: int = 0
     reason: str = ""  # the newest refusal or failure, in plain words with its code in brackets
-    phase: str = ""  # the arm heartbeat's phase, as it says it
 
     def label(self, node_id: str | None) -> str:
         if node_id is None:
@@ -260,15 +258,18 @@ SESSION = re.compile(r"^session (?P<n>\d+): (?P<rest>.*)$")
 RC = re.compile(r"^rc (?P<rc>-?\d+)")
 
 
-def derive_v1(observations: Iterable[Observation]) -> MindSnapshot:
-    """The v1 cycle's node statuses from the arm phases and attempts.jsonl lines, in time order (the module doc's rules)."""
+def derive_v1(observations: Iterable[Observation], *, session: str = "") -> MindSnapshot:
+    """The v1 cycle's node statuses from the run folder's attempts.jsonl lines alone, in time order (the module doc's rules).
+    WHY the program's own records only (Zach: the behaviour tree is the one place that says what the robot is doing): the
+    arm heartbeat's phase text is another writer's prose; it is shown beside the tree (the arm_phase lane), never decides it.
+    Anything else passed in (a "phase" observation) is ignored."""
     tree = V1_TREE
     index = _Index(tree)
     statuses = _empty_statuses(tree)
     now_id: str | None = None
     running = False
     since: float | None = None
-    session, cycle, reason, phase = "", 0, "", ""
+    cycle, reason = 0, ""
 
     def mark(node: str, status: str, wall: float) -> None:
         nonlocal now_id, running, since
@@ -277,29 +278,6 @@ def derive_v1(observations: Iterable[Observation]) -> MindSnapshot:
 
     for observation in sorted(observations, key=lambda o: o.wall):
         record, wall = observation.record, observation.wall
-        if observation.source == "phase":
-            phase = str(record.get("phase") or "")
-            match = SESSION.match(phase)
-            rest = match["rest"] if match else phase
-            if match and match["n"] != session:
-                session, cycle = match["n"], 0
-            if rest.startswith("planning"):
-                reason = ""
-                mark("plan", RUNNING, wall)
-            elif rest.startswith("seed"):
-                mark("plan", SUCCESS, wall)
-            elif rest.startswith("nothing admissible"):
-                reason = "nothing admissible to plan: no seed item the arm may pick (planning)"
-                mark("plan", FAILURE, wall)
-            elif rest.startswith("hand-over"):
-                mark("hand_over", SUCCESS, wall)
-            elif RC.match(rest):
-                code = int(RC.match(rest)["rc"])  # type: ignore[index]
-                mark("session_end", SUCCESS if code == 0 else FAILURE, wall)
-                statuses["session"] = SUCCESS if code == 0 else FAILURE
-                if code != 0 and not reason:
-                    reason = f"session ended rc {code} (nothing picked)"
-            continue
         if observation.source != "attempts":
             continue
         event = record.get("event")
@@ -330,7 +308,7 @@ def derive_v1(observations: Iterable[Observation]) -> MindSnapshot:
                 detail = str(record.get("bucket_detail") or record.get("why") or "")
                 reason = f"{outcome} at {index.by_id[failed].label}" + (f": {detail}" if detail else "") + \
                          f" [stage_failed={record.get('stage_failed')}]"
-    return MindSnapshot("v1", tree, dict(statuses), now_id, running, None, since, session, cycle, reason, phase)
+    return MindSnapshot("v1", tree, dict(statuses), now_id, running, None, since, session, cycle, reason)
 
 
 def _parse_play(name: str) -> str:
@@ -507,7 +485,7 @@ def _age(seconds: float | None) -> str:
 def headline(snapshot: MindSnapshot, now_wall: float) -> str:
     """One line: what the program is doing now, in plain words."""
     if snapshot.now_id is None:
-        return f"{snapshot.program}: no step reported yet" + (f" (arm: {snapshot.phase})" if snapshot.phase else "")
+        return f"{snapshot.program}: no step reported yet"
     label = snapshot.label(snapshot.now_id)
     status = snapshot.statuses.get(snapshot.now_id, IDLE)
     since = "" if snapshot.since_wall is None else f" · {_age(now_wall - snapshot.since_wall)}"
@@ -538,8 +516,6 @@ def now_card(snapshot: MindSnapshot, *, now_wall: float, feed_age_s: float | Non
              ""]
     if snapshot.reason:
         lines += [f"**Last refusal or failure:** {snapshot.reason}", ""]
-    if snapshot.phase:
-        lines += [f"arm heartbeat phase: `{snapshot.phase}`", ""]
     lines.append(state)
     return "\n".join(lines)
 

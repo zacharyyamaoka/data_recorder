@@ -409,7 +409,7 @@ def derive(program: str, trees: Mapping[str, TreeNode], lines: Sequence[Observat
     if (program == "bt" or has_tree_lines) and "bt" in trees:
         snapshot = mind_state.derive_bt(trees["bt"], lines, session=session)
         return snapshot
-    return mind_state.derive_v1([*phases, *lines])
+    return mind_state.derive_v1(lines, session=session)
 
 
 # ── the tree description (robot_bt, from the pinned tree stack) ──────────────────────────────────────────────────────────
@@ -795,9 +795,8 @@ class MindFeed:
             status_fresh = status is not None and state.status_wall is not None and now - state.status_wall < 10.0
         arm = (status or {}).get("arm") or {}
         program = str(arm.get("program") or ("bt" if any(o.source == "tree" for o in lines) else "v1"))
-        session_match = mind_state.SESSION.match(str(arm.get("phase") or ""))
-        session = session_match["n"] if session_match else ""
-        snapshot = derive(program, self.trees, lines, phases, session)
+        # WHY the run folder names the session, not the heartbeat's phase text: one place (the program's records) decides
+        snapshot = derive(program, self.trees, lines, phases, session=folder)
         feed_age = None if last_line is None else now - last_line
         self.mind.publish(snapshot, now_wall=now, feed_age_s=feed_age, stream=stream, run=folder)
         # the event log: each new box line once, in plain words (phases come from box_tap's own arm.phase events)

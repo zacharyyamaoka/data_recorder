@@ -12,20 +12,22 @@
 # robot_dashboards depends on data_recorder (so data_recorder cannot depend back on it). That venv already has data_recorder
 # installed editable from this checkout, Rerun 0.40.0 and robot_msg_viz. In data_recorder's own venv the feed still runs,
 # with Body falling back to the recorder's own joint plots.
-# Once docs/patches/service-live-tabs.patch is applied (the recorder sends the four tabs itself), add --no-blueprint.
+# --no-blueprint: the recorder sends the four tabs itself ([live] layout = "live_tabs" in the rig, 2026-12-07), so two
+# senders never fight over the active blueprint.
 [Unit]
 Description=data_recorder mind feed: Body · Mind · Hardware · System for the live arm view
 After=data-recorder.service
 
 [Service]
-ExecStart=/home/bam/bam_ws/src/core/robot_dashboards/.venv/bin/python -m data_recorder.mind_feed --config /home/bam/data_recorder/rigs/bam_arm.toml
+ExecStart=/home/bam/bam_ws/src/core/robot_dashboards/.venv/bin/python -m data_recorder.mind_feed --config /home/bam/data_recorder/rigs/bam_arm.toml --no-blueprint
 Restart=on-failure
 RestartSec=10
 # WHY these weights: a viewer's side channel; the rig's powered units run at CPUWeight=2000 and always win.
 Nice=15
 CPUWeight=10
 IOWeight=10
-MemoryMax=1G
+# WHY 400M: measured ~190 MB steady after the five-bar moved in-process (the ~1.1 GB bam_cad_descriptions worker is gone)
+MemoryMax=400M
 
 [Install]
 WantedBy=default.target

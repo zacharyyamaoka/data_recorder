@@ -24,6 +24,8 @@ Every path a view names is in `view_entities(...)`, and the tests hold that to w
 from __future__ import annotations
 
 import dataclasses
+import os
+import sys
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -93,11 +95,37 @@ class BodyParts:
     eye: Any = None  # rrb.EyeControls3D framing the whole arm (robot_dashboards' eye helper), else Rerun's own
 
 
+ROBOT_DASHBOARDS_SRC = Path(os.environ.get("ROBOT_DASHBOARDS_SRC", "/home/bam/bam_ws/src/core/robot_dashboards/src"))
+ROBOT_MSG_VIZ_SRC = Path(os.environ.get("ROBOT_MSG_VIZ_SRC", "/home/bam/robot_msg_viz/src"))
+
+
+def robot_viewer() -> tuple[Any, Any]:
+    """robot_dashboards' (layout, tree) modules. WHY the source fallback: robot_dashboards depends on data_recorder, so it can
+    never be data_recorder's dependency, yet the recorder's own venv must compose the same Body tab; robot_viewer.layout and
+    .tree need only rerun and robot_msg_viz's path helper, so they import from their checkouts (env-overridable)."""
+    try:
+        from robot_dashboards.robot_viewer import layout, tree
+    except ImportError:
+        for source in (ROBOT_DASHBOARDS_SRC, ROBOT_MSG_VIZ_SRC):
+            if source.is_dir() and str(source) not in sys.path:
+                sys.path.append(str(source))
+        from robot_dashboards.robot_viewer import layout, tree
+    return layout, tree
+
+
+# The description's groups in plain words with their code id (Zach: plain words, the code id in brackets). bam_fb_v2's URDF
+# branches at the five-bar: J1 pans the whole arm; `l1` is the link J2 drives (upper arm, then wrist and claw); `c1` the crank
+# C1 drives, the five-bar's other input.
+GROUP_WORDS = {"bam_fb_v2": "pan joint J1 [bam_fb_v2]", "l1": "upper arm J2 + wrist W1-W3 + claw [l1]",
+               "c1": "five-bar crank C1 [c1]"}
+
+
 def body_parts(urdf: str | Path | None, driven: Collection[str] = tuple(JOINT_LABELS)) -> BodyParts:
     """robot_viewer's Part tree for this URDF, cut to the `driven` joints (a five-bar's passive hinges have no reading, so a
     view for them would be dead) and each servo renamed to its joint label (J1, J2, C1, W1-W3, claw: Zach's names)."""
     try:
-        from robot_dashboards.robot_viewer.tree import Part, parts_of
+        _, tree_module = robot_viewer()
+        Part, parts_of = tree_module.Part, tree_module.parts_of
     except ImportError as error:
         return BodyParts(reason=f"robot_dashboards not importable here ({error.name}): data_recorder's own joint plots")
     if urdf is None or not Path(urdf).exists():
@@ -122,14 +150,43 @@ def body_parts(urdf: str | Path | None, driven: Collection[str] = tuple(JOINT_LA
 
 
 def _arm_eye(urdf: str | Path) -> Any:
-    """robot_viewer's framing: a camera on every link origin at the zero pose (robot_dashboards' eye helper)."""
+    """A camera on every link origin at the zero pose, robot_dashboards' `eye` rule (front-right, ~29 deg above, 3 radii out).
+    WHY its own few lines: that helper's package imports every dashboard (traj_compare, ...), which the recorder's venv lacks."""
     try:
-        import numpy as np
-        from robot_dashboards.dashboards._motion_state_helpers import eye, forward_kinematics
+        import xml.etree.ElementTree as ElementTree
 
-        poses = forward_kinematics(str(urdf), (), np.zeros((1, 0)))
-        points = np.concatenate([pose[:, :3, 3] for pose in poses.values()])
-        return eye(np.vstack([points, np.zeros((1, 3))]), distance_radii=3.0)
+        import numpy as np
+
+        def transform(origin: Any) -> Any:
+            xyz = [float(v) for v in (origin.get("xyz", "0 0 0") if origin is not None else "0 0 0").split()]
+            r, p, y = [float(v) for v in (origin.get("rpy", "0 0 0") if origin is not None else "0 0 0").split()]
+            rx = np.array([[1, 0, 0], [0, np.cos(r), -np.sin(r)], [0, np.sin(r), np.cos(r)]])
+            ry = np.array([[np.cos(p), 0, np.sin(p)], [0, 1, 0], [-np.sin(p), 0, np.cos(p)]])
+            rz = np.array([[np.cos(y), -np.sin(y), 0], [np.sin(y), np.cos(y), 0], [0, 0, 1]])
+            out = np.eye(4)
+            out[:3, :3], out[:3, 3] = rz @ ry @ rx, xyz
+            return out
+
+        joints = list(ElementTree.parse(str(urdf)).getroot().iter("joint"))
+        children = {j.find("child").get("link") for j in joints}
+        poses = {j.find("parent").get("link"): np.eye(4) for j in joints if j.find("parent").get("link") not in children}
+        pending = joints
+        while pending:
+            ready = [j for j in pending if j.find("parent").get("link") in poses]
+            if not ready:
+                break
+            for joint in ready:
+                poses[joint.find("child").get("link")] = poses[joint.find("parent").get("link")] @ transform(joint.find("origin"))
+            pending = [j for j in pending if j not in ready]
+        points = np.array([pose[:3, 3] for pose in poses.values()] + [[0.0, 0.0, 0.0]])
+        low, high = points.min(axis=0), points.max(axis=0)
+        look = 0.5 * (low + high)
+        radius = max(0.5 * float(np.linalg.norm(high - low)), 0.1)
+        direction = np.array([1.5, -1.9, 0.0]) / np.linalg.norm([1.5, -1.9])
+        direction[2] = 0.55
+        direction /= np.linalg.norm(direction)
+        return rrb.EyeControls3D(kind="Orbital", look_target=look.tolist(), eye_up=[0.0, 0.0, 1.0],
+                                 position=(look + 3.0 * radius * direction).tolist())
     except Exception:  # noqa: BLE001 - Rerun frames the scene itself
         return None
 
@@ -157,10 +214,17 @@ def body_tab(body: BodyParts, *, cameras: Collection[str] = (), joints: Collecti
     three_d = rrb.Spatial3DView(origin=WORLD_ROOT, name="3D · bam_fb_v2 · live joints",
                                 **({"eye_controls": body.eye} if body.eye is not None else {}))
     if body.tree is not None:
-        from robot_dashboards.robot_viewer import layout as robot_layout
-
+        robot_layout, _ = robot_viewer()
         context = robot_layout._Ctx(_LiveData(body.joint_paths, body.has_velocity))
-        tabs = list(robot_layout.compose(body.tree, context))
+        parts = list(robot_layout.compose(body.tree, context))
+        for container in _containers(parts):
+            container.name = GROUP_WORDS.get(str(container.name), container.name)
+        # WHY an overview first: the description nests the joints by branch, so 6 of the 7 sat one click away behind l1 / c1
+        overview = rrb.Grid(*(rrb.TimeSeriesView(origin=robot_signal_path(path, "position").rsplit("/", 1)[0],
+                                                 name=f"{JOINT_LABELS.get(joint, joint)} · position ° [{joint}]",
+                                                 time_ranges=_window(PLOT_WINDOW_S))
+                              for joint, path in body.joint_paths.items()), name="all 7 joints · position °")
+        tabs = [overview, *parts]
         title = "Body"
     else:
         tabs = [rrb.Grid(*(rrb.TimeSeriesView(origin=f"/{JOINT_FIELDS['positions']}/{path_part(joint)}",
@@ -172,6 +236,13 @@ def body_tab(body: BodyParts, *, cameras: Collection[str] = (), joints: Collecti
         tabs.append(rrb.Grid(*views, name="cameras"))
     right = tabs[0] if len(tabs) == 1 else rrb.Tabs(*tabs)
     return rrb.Horizontal(three_d, right, column_shares=[1, 2], name=title)
+
+
+def _containers(items: Sequence[Any]) -> Iterator[Any]:
+    for item in items:
+        if not isinstance(item, rrb.View):
+            yield item
+            yield from _containers(_children(item))
 
 
 # ── Mind ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -268,10 +339,13 @@ def live_tabs_layout(config: Any, urdf: str | Path | None = None) -> Any:
     body = body_parts(urdf or mind_feed.LIGHT_URDF)
     trees, _ = mind_feed.load_trees(mind_feed.newest_tree_stack())
     hardware = ["recorder", *[device.name for device in config.devices], "box_link", "control_loop", "mind_feed"]
+    from data_recorder.cell_state import compose_services
+
+    services = [service.name for service in compose_services(mind_feed.compose_file()[0])]  # the release's own list
 
     def layout(joints: Collection[str], devices: Mapping[str, Collection[str]], cameras: Collection[str], videos: Collection[str],
                names: Mapping[str, str] | None = None) -> rrb.Blueprint:
-        return live_tabs(joints, devices, cameras, videos, names, body=body, trees=trees, hardware=hardware)
+        return live_tabs(joints, devices, cameras, videos, names, body=body, trees=trees, hardware=hardware, services=services)
 
     return layout
 

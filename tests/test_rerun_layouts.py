@@ -133,7 +133,6 @@ def test_zero_dead_views_with_the_fallback_body(trees, program):
 
 @pytest.mark.parametrize("program", ["v1", "bt"])
 def test_zero_dead_views_with_the_composed_robot_layout(trees, program):
-    pytest.importorskip("robot_dashboards.robot_viewer.layout", reason="run in robot_dashboards' venv for the composed Body tab")
     if not LIGHT_URDF.exists():
         pytest.skip(f"no URDF at {LIGHT_URDF}")
     body = rerun_layouts.body_parts(LIGHT_URDF)
@@ -150,8 +149,8 @@ def test_zero_dead_views_with_the_composed_robot_layout(trees, program):
 
 def test_mind_lanes_follow_tree_order(trees):
     lanes = rerun_layouts.mind_lanes({"v1": trees["v1"]})
-    assert lanes[:4] == ["bt.program", "bt.now", "bt.v1.00_plan", "bt.v1.01_hand_over"]
-    assert lanes[-1] == "bt.v1.09_session_end"
+    assert lanes[:4] == ["bt.program", "bt.now", "bt.v1.00_look", "bt.v1.01_choose"]
+    assert lanes[-1] == "bt.v1.06_drop"
 
 
 def test_the_blueprint_serialises(tmp_path, trees):
@@ -167,3 +166,65 @@ def test_the_dead_view_check_can_fail(trees):
     views = list(rerun_layouts.walk_views(blueprint_for(body, trees, "v1")))
     dead = {entity for view in views for entity in rerun_layouts.view_entities(view) if not covered(entity, logged)}
     assert dead and all(entity.startswith("/lanes/hw.") for entity in dead)
+
+
+# ── the recorder sends the four tabs itself ([live] layout = "live_tabs") ──────────────────────────────────────────────
+
+
+def test_the_live_layout_option_is_checked():
+    from data_recorder.config import ConfigError, load_config
+
+    assert load_config(Path(__file__).parents[1] / "rigs" / "bam_arm.toml").live.layout == "live_tabs"
+    import tomllib
+
+    text = (Path(__file__).parents[1] / "rigs" / "bam_arm.toml").read_text().replace('layout = "live_tabs"', 'layout = "fancy"')
+    path = Path(__file__).parent / "fixtures" / "_bad_layout.toml"
+    try:
+        path.write_text(text)
+        with pytest.raises(ConfigError, match=r"\[live\].layout"):
+            load_config(path)
+    finally:
+        path.unlink(missing_ok=True)
+    assert tomllib.loads(text)["live"]["layout"] == "fancy"
+
+
+def test_the_recorder_itself_sends_the_four_tabs(tmp_path):
+    """With layout = "live_tabs" the service's Recorder lays every (re)sent blueprint out as the four tabs: a new series
+    re-sends the SAME layout, so there is no other blueprint left to fight."""
+    from test_acceptance import _config_text, _free_udp_port
+
+    from data_recorder.config import load_config
+    from data_recorder.service import Service
+
+    text = _config_text(tmp_path, joints=tmp_path / "joints.json", udp_port=_free_udp_port())
+    (tmp_path / "rig.toml").write_text(text.replace("[live]\n", '[live]\nlayout = "live_tabs"\n'))
+    service = Service(load_config(tmp_path / "rig.toml"))
+    service.start()
+    try:
+        layout = service.recorder._blueprint_layout
+        sent = layout({"revolute_3"}, {"can_11": {"position_deg"}}, {"obsbot"}, (), names={})
+        assert rerun_layouts.tab_names(sent) == ["Body", "Mind", "Hardware", "System"]
+        grown = layout({"revolute_3", "revolute_6"}, {"can_11": {"position_deg"}, "can_12": {"temp_c"}}, {"obsbot"}, (), names={})
+        assert rerun_layouts.tab_names(grown) == ["Body", "Mind", "Hardware", "System"]
+    finally:
+        service.stop()
+
+
+def test_robot_view_live_mode_sends_the_recorders_tabs():
+    from data_recorder import catalog, robot_view
+
+    blueprint = robot_view._live_tabs(catalog.spec("bam-arm"))
+    assert blueprint is not None and rerun_layouts.tab_names(blueprint) == ["Body", "Mind", "Hardware", "System"]
+
+
+def test_body_names_its_parts_in_plain_words_and_shows_every_joint():
+    if not LIGHT_URDF.exists():
+        pytest.skip(f"no URDF at {LIGHT_URDF}")
+    body = rerun_layouts.body_parts(LIGHT_URDF)
+    assert body.tree is not None, body.reason
+    tabs = rerun_layouts.live_tabs(body=body).root_container.contents[0].contents[1]
+    names = [str(tab.name) for tab in tabs.contents]
+    assert names == ["all 7 joints · position °", "pan joint J1 [bam_fb_v2]", "upper arm J2 + wrist W1-W3 + claw [l1]",
+                     "five-bar crank C1 [c1]"]
+    overview = [str(view.name) for view in rerun_layouts.walk_views(tabs.contents[0])]
+    assert sorted(name.split(" ")[0] for name in overview) == sorted(JOINT_LABELS.values())

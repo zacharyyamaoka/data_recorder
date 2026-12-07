@@ -82,7 +82,12 @@ class Service:
                 robot=lowrate.mcap_robot or config.rig, rig=config.rig, backend=config.domain, rate_hz=lowrate.rate_hz,
                 image_every_s=lowrate.mcap_image_every_s, rotate_s=lowrate.rotate_s)
             sinks.append(self.lowrate_runs)
-        self.recorder = Recorder(domain=config.domain, sinks=sinks, source=config.rig)
+        blueprint: Any = True
+        if config.live.layout == "live_tabs":
+            from data_recorder.rerun_layouts import live_tabs_layout
+
+            blueprint = live_tabs_layout(config)
+        self.recorder = Recorder(domain=config.domain, sinks=sinks, source=config.rig, blueprint=blueprint)
         self.recorder.on_trigger(self.request_dump)
         try:
             for tap in config.taps:
