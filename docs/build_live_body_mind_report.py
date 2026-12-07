@@ -129,7 +129,9 @@ cluster about 60&ndash;68 mm wide (the claw opens 58.4 mm). The belt is off and 
 <li><span class="ok">Fixed earlier</span>: the three bugs from Dec 4&ndash;5 (missing module on the box, &ldquo;no commit&rdquo; refusal, claw hold tolerance). The last tree session on the real arm (Dec 5 05:25Z) ran 10 cycles with no tree errors.</li>
 <li><span class="ok">Done today, off the box</span>: pin <code>next69</code> = the box's current pin + the missing trip-recovery cap, nothing else (bam_ws <code>pin/next69</code> @ <code>24aad255e</code>; cap test red before, green after; 78 + 76 of 78 tests, one of the two fails only under load, one could not run in the sandbox and fails the same way on the current pin).
 A ready build (<code>/archive/datasets/worktrees/provisioning-next69</code>) and an exact rollback build of what the box runs now.</li>
-<li><span class="warn">Not done</span>: nothing is pushed to the box. The first tree flight needs someone at the belt anyway (spread the items), and the new build also changes when the box pauses itself.</li>
+<li><span class="ok">Pushed 22:3xZ</span>: the box runs <code>next69</code>, still on the old pick program (release digest <code>348df3e9acae</code>). Session 1 on it ran as before (6 looks, nothing admissible, back at READY, all 7 boards live). The sim session's independent parity check on the pin came back green, including the test that could not run in my lane's sandbox.</li>
+<li><span class="warn">Not done</span>: the switch to the tree program and its first slow flight (steps 12&ndash;13). They need someone at the belt (spread the items) and someone watching.</li>
+<li>New box behaviour with this build: after 5 sessions in a row that cannot grasp anything, the box pauses itself and says why on its status page, instead of starting a doomed session every 2 minutes. Lift it by renaming <code>runs/PAUSE</code> (step 9 of the sequence).</li>
 <li>The sequence, 16 one-command steps with expected result, undo and risk each: <code>{FLY}</code></li>
 </ul>
 
@@ -146,10 +148,11 @@ A ready build (<code>/archive/datasets/worktrees/provisioning-next69</code>) and
 <li>The recorder's default live layout is now the four tabs. Undo: remove <code>layout = "live_tabs"</code> from <code>rigs/bam_arm.toml</code> and restart the recorder.</li>
 <li>The old pick loop is drawn as look &rarr; choose &rarr; hover &rarr; descend &rarr; close &rarr; lift &rarr; drop, from its own records only; the supervisor's phase text stays on its own lane.</li>
 <li>Pin <code>next69</code> is the minimal one (cap only), not the whole one-program branch. Undo: delete branch <code>pin/next69</code>.</li>
+<li>Pushed pin <code>next69</code> to the box, old program kept (your standing rule for one-command-rollback deploys). Undo: <code>BALENARC_DATA_DIRECTORY=/tmp/claude-1000/-home-bam-bam-ws/bcba2002-b2e8-4cdf-a44c-1a7b8e31781c/scratchpad/balenarc_empty /archive/datasets/worktrees/provisioning-next68-rollback/bin/push-local 192.168.1.67</code> (rebuilds the previous release; run this yourself).</li>
 <li>Skipped the box twin round: the real arm would be held only by its boards, with no joint telemetry and nobody there.</li></ul>
 <p><b>Needs you</b></p><ul>
 <li>At the belt: spread the items apart (each under 58 mm across the jaws). Until then neither program can pick.</li>
-<li>Say go for the box push (steps 2&ndash;4 of the sequence, still the old program) and for the switch + first slow tree flight (steps 12&ndash;13, someone watching). My recommendation: do both while you are at the rig with the Mind tab open.</li></ul>
+<li>The switch + first slow tree flight (steps 12&ndash;13 of the sequence): the first time the real arm moves under the tree program. My recommendation: do it while you are at the rig with the Mind tab open, right after spreading the items.</li></ul>
 <p><b>Not verified</b></p><ul>
 <li>The tree program live in the Mind tab (replay only). <code>robot-view bam-arm</code> with its default all-day span: the history merge was killed for memory on this machine; <code>--span 10m</code> works.</li>
 <li>One whole-suite test run is killed for memory; files were run one by one.</li></ul>
