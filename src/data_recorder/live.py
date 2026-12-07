@@ -350,3 +350,30 @@ class FoxgloveLive(LiveSink):
 
     def close(self) -> None:
         self._server.stop()
+
+
+# ---------------------------------------------------------------- Foxglove credentials
+
+DEVICE_TOKEN_FILE = Path("~/.config/foxglove/device_token")
+
+
+def foxglove_device_token(path: Path | None = None) -> str | None:
+    """The Foxglove device token for Remote Access: `$FOXGLOVE_DEVICE_TOKEN`, else `~/.config/foxglove/device_token`.
+
+    A file readable by group or others is refused with a warning (it is a credential: `chmod 600` it). The token is only ever
+    handed to foxglove.start_gateway; nothing here prints, logs or writes it. None when there is none (Remote Access off)."""
+    token = os.environ.get("FOXGLOVE_DEVICE_TOKEN", "").strip()
+    if token:
+        return token
+    file = (path or DEVICE_TOKEN_FILE).expanduser()
+    try:
+        mode = file.stat().st_mode
+    except OSError:
+        return None
+    if mode & 0o077:
+        warnings.warn(f"{file} is readable by others (mode {mode & 0o777:o}); chmod 600 it. Remote Access stays off.")
+        return None
+    try:
+        return file.read_text().strip() or None
+    except OSError:
+        return None

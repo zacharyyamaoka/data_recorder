@@ -1,4 +1,4 @@
-"""`data-recorder run | runs | dump | status | view | import | overlay | handeye-view`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
+"""`data-recorder run | runs | hub | dump | status | view | import | overlay | handeye-view`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
 
 from __future__ import annotations
 
@@ -80,8 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     runs.add_argument("--tag", nargs=3, metavar=("RUN_ID", "KEY", "VALUE"), default=None, help="set one tag on a run")
     from data_recorder.remote_pull import add_pull_arguments  # stdlib only: no rerun import
     add_pull_arguments(commands.add_parser("pull", help="copy a remote box's recorder files into an archive (remote_pull.py, CONTRACT.md)"))
+    _add_hub_arguments(commands.add_parser("hub", help="the robot's history on Foxglove (hub.py, docs/FOXGLOVE_HUB.md): "
+                                                       "devices, sync, status, foxlet"))
     args = parser.parse_args(argv)
-    return {"pull": _pull, "runs": _runs, "run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
+    return {"hub": _hub, "pull": _pull, "runs": _runs, "run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
             "handeye-view": _handeye_view}[args.command](args)
 
 
@@ -261,3 +263,94 @@ def _status(args: argparse.Namespace) -> int:
     for entry in dumps:
         print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(entry.get('wall', 0)))}  {entry.get('reason')}  -> {entry.get('path')}")
     return 0
+
+
+def _add_hub_arguments(hub: argparse.ArgumentParser) -> None:
+    verbs = hub.add_subparsers(dest="hub_command", required=True)
+    verbs.add_parser("devices", help="the org's Foxglove devices (needs the API key)")
+    sync = verbs.add_parser("sync", help="plan (and with no --dry-run, send) a robot's history to its Foxglove device")
+    sync.add_argument("--device", required=True, help="catalog robot id: bam-arm, sim:bam_fb_v2")
+    sync.add_argument("--since", default="30d", help="how far back: 7d, 12h, an ISO time (default 30d)")
+    sync.add_argument("--via", choices=("foxlet", "api"), default="foxlet",
+                      help="foxlet: stage MCAPs into Foxlet's watched folder (default); api: upload over REST (backfill, sims)")
+    sync.add_argument("--dry-run", action="store_true", help="list what would go up, with sizes; reads only local files")
+    sync.add_argument("--budget-gb", type=float, default=None, help="cap this sync at this many GB (default: Pro's 1 TB)")
+    sync.add_argument("--outbox", default=None, help="Foxlet's watched root (default /archive/datasets/foxglove_outbox)")
+    sync.add_argument("--all", action="store_true", help="list every skipped file, not a summary per reason")
+    status = verbs.add_parser("status", help="what this machine sent (ledger) and, with a key, what Foxglove holds")
+    status.add_argument("--device", required=True)
+    status.add_argument("--since", default="30d")
+    foxlet = verbs.add_parser("foxlet", help="print the Foxlet envfile for a device (token left for you to paste)")
+    foxlet.add_argument("--device", required=True)
+    foxlet.add_argument("--outbox", default=None)
+
+
+def _hub(args: argparse.Namespace) -> int:
+    from data_recorder import catalog, hub
+
+    try:
+        if args.hub_command == "devices":
+            for device in hub.devices(hub.connect()):
+                print(f"{device.name}  {device.id or ''}")
+            return 0
+        if args.hub_command == "foxlet":
+            print(hub.foxlet_env(hub.device_name(args.device), Path(args.outbox) if args.outbox else hub.OUTBOX), end="")
+            return 0
+        since = catalog.parse_time(args.since)
+        name = hub.device_name(args.device)
+        if args.hub_command == "status":
+            rows = hub.ledger(name)
+            sent = sum(int(row.get("bytes") or 0) for row in rows if row.get("kind") in ("staged", "upload"))
+            print(f"device {name}: ledger {hub.ledger_path(name)}: {sum(r.get('kind') == 'staged' for r in rows)} staged, "
+                  f"{sum(r.get('kind') == 'upload' for r in rows)} uploaded ({sent / 1e9:.2f} GB), "
+                  f"{sum(r.get('kind') == 'event' for r in rows)} events posted")
+            key = hub.api_key()
+            if not key:
+                print(hub.no_key_message())
+                return 0
+            spans = hub.coverage(hub.connect(key=key), name, since, time.time())
+            print(f"Foxglove coverage since {catalog.iso(since)}: {len(spans)} span(s)")
+            for span in spans:
+                print(f"  {span.get('start')} -> {span.get('end')}  {span.get('importStatus') or ''}")
+            return 0
+        budget = hub.Budget(**({"storage_bytes": args.budget_gb * 1e9, "monthly_indexing_bytes": args.budget_gb * 1e9}
+                               if args.budget_gb is not None else {}))
+        key = hub.api_key()
+        connection = hub.connect(key=key) if key and not args.dry_run else None
+        if not args.dry_run and args.via == "api" and connection is None:
+            print(hub.no_key_message(), file=sys.stderr)
+            return 2
+        result = hub.sync(args.device, since, budget=budget, via=args.via, dry_run=args.dry_run, hub=connection,
+                          outbox=Path(args.outbox) if args.outbox else hub.OUTBOX)
+    except hub.HubError as error:
+        print(f"data-recorder hub: {error}", file=sys.stderr)
+        return 2
+    _print_sync(result, args.all)
+    if not args.dry_run and connection is None:
+        print(f"events not posted: {hub.no_key_message()}")
+    return 0
+
+
+def _print_sync(result, show_all: bool) -> None:
+    from data_recorder import catalog
+    from data_recorder.hub import worth_full_rate
+
+    plan = result.plan
+    verb = "would upload" if result.dry_run else ("staged for Foxlet" if result.staged or not result.uploaded else "uploaded")
+    print(f"device {result.device}: {verb} {len(plan.uploads)} file(s), {plan.bytes / 1e6:.1f} MB "
+          f"(budget left {plan.budget.remaining_bytes / 1e9:.0f} GB)")
+    for chosen in plan.uploads:
+        recording = chosen.recording
+        print(f"  {catalog.iso(recording.start)[:19]}  {recording.bytes / 1e6:9.2f} MB  {recording.tier:4}  {chosen.reason:28.28}  "
+              f"{recording.path}")
+    reasons: dict[str, list] = {}
+    for skip in plan.skipped:
+        reasons.setdefault(skip.reason, []).append(skip.recording)
+    print(f"skipped {len(plan.skipped)} file(s):")
+    for reason, files in sorted(reasons.items(), key=lambda row: -sum(r.bytes for r in row[1])):
+        print(f"  {reason:30}  {len(files):5} file(s)  {sum(r.bytes for r in files) / 1e9:8.2f} GB")
+        for recording in files if show_all else ():
+            print(f"      {catalog.iso(recording.start)[:19]}  {recording.bytes / 1e6:9.2f} MB  {recording.path}")
+    important = sum(worth_full_rate(event) for event in result.events)
+    print(f"events: {len(result.events)} ({important} worth a full-rate window)"
+          + ("" if result.dry_run else f", {result.events_posted} posted"))

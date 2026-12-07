@@ -822,6 +822,39 @@ def _outcome_words(outcome: str) -> str:
     return words.get(outcome, f"{outcome}  [session.end]")
 
 
+def foxglove_live(discovery: Path | None = None) -> dict[str, Any] | None:
+    """The running recorder's Foxglove backend as its discovery doc publishes it (`url`, `open`, `remote_access`, `channels`),
+    or None when the service is down, stale, or runs without the "foxglove" backend (rig TOML `[live] backends`)."""
+    from data_recorder import live
+
+    try:
+        document = json.loads(Path(discovery or live.DISCOVERY).expanduser().read_text())
+    except (OSError, ValueError):
+        return None
+    if time.time() - float(document.get("updated", 0)) > live.SERVICE_FRESH_S:
+        return None
+    fox = document.get("foxglove")
+    return fox if isinstance(fox, dict) and fox.get("url") else None
+
+
+def _print_foxglove(robot: str | None, *, as_json: bool = False, discovery: Path | None = None) -> int:
+    """`robot-view bam-arm --foxglove`. WHY print, never open: nothing an agent or script starts takes Zach's focus; the link
+    is one click for him (app.foxglove.dev -> this connection, any layout from the layout menu)."""
+    fox = foxglove_live(discovery)
+    if as_json:
+        print(json.dumps({"robot": robot, "foxglove": fox}, indent=1))
+        return 0 if fox else 1
+    if fox is None:
+        print("robot-view: the recorder is not streaming to Foxglove (service down, or rig TOML [live] backends lacks "
+              '"foxglove")', file=sys.stderr)
+        return 1
+    print(f"{robot or 'robot'} live in Foxglove: {fox['url']}")
+    print(f"  open: {fox['open']}")
+    print(f"  remote access: {fox.get('remote_access', 'off')}")
+    print(f"  topics: {', '.join(fox.get('channels') or []) or '(none yet)'}")
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="robot-view", description="A robot, live and its whole history, on one Rerun timeline.")
     parser.add_argument("robot", nargs="?", help="robot id (no robot: list the robots)")
@@ -838,6 +871,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--find", action="store_true", help="print what the window holds (items and moments); open nothing")
     parser.add_argument("--json", action="store_true", help="with --find or no robot: JSON")
     parser.add_argument("--sims", action="store_true", help="list sim robots too")
+    parser.add_argument("--foxglove", action="store_true",
+                        help="print where the running recorder streams this robot to Foxglove (ws:// URL + app link); open nothing")
     return parser
 
 
@@ -868,6 +903,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.today:
         print(today(args.robot or "bam-arm", since=parse_time(args.since) if args.since else None))
         return 0
+    if args.foxglove:
+        return _print_foxglove(args.robot, as_json=args.json)
     try:
         view = _plan_from(args)
     except (LookupError, ValueError) as error:

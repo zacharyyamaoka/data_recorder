@@ -395,3 +395,267 @@ class LowRateSink(Sink):
         if self._writer is not None:
             self._writer.close()
             self._writer = None
+
+
+# ── Foxglove: the second streaming backend of the same recorder front end (added 2026-12-07, adds-only) ──────────────────
+
+# WHY these topics: the run/1 MCAPs (runs.py) already use `/servo/state` (robot_msgs ServoState) for joints and `/events` for
+# events, so a Foxglove layout built on a live robot opens a recorded run unchanged. Everything else keeps the recorder's own
+# entity path (`/devices/obsbot/image/real`), the same name Rerun shows, so both viewers say one thing.
+JOINT_STATE_TOPIC = "/servo/state"
+EVENTS_TOPIC = "/events"
+FOXGLOVE_LOG_LEVELS = {"TRACE": "Debug", "DEBUG": "Debug", "INFO": "Info", "WARN": "Warning", "WARNING": "Warning",
+                       "ERROR": "Error", "CRITICAL": "Fatal", "FATAL": "Fatal"}
+_JOINT_SAMPLE_QUIET_S = 0.02  # a joint sample with no new field for this long is complete and goes out
+
+JOINT_STATE_SCHEMA = {
+    "type": "object",
+    "title": "data_recorder/JointState",
+    "description": "robot_msgs ServoState's shape (SI: rad, rad/s, N·m) plus the same values in degrees for people.",
+    "properties": {
+        "name": {"type": "array", "items": {"type": "string"}},
+        "position": {"type": "array", "items": {"type": ["number", "null"]}},
+        "velocity": {"type": "array", "items": {"type": ["number", "null"]}},
+        "effort": {"type": "array", "items": {"type": ["number", "null"]}},
+        "current": {"type": "array", "items": {"type": ["number", "null"]}},
+        "tracking_error": {"type": "array", "items": {"type": ["number", "null"]}},
+        "position_deg": {"type": "array", "items": {"type": ["number", "null"]}},
+        "velocity_deg_s": {"type": "array", "items": {"type": ["number", "null"]}},
+        "header": {"type": "object", "properties": {"stamp": {"type": "number"}}},
+    },
+}
+_STATE_SCHEMA = {"type": "object", "title": "data_recorder/State", "properties": {"state": {"type": "string"}}}
+_VALUE_SCHEMA = {"type": "object", "title": "data_recorder/Value", "properties": {"value": {"type": "number"}}}
+_FIELDS_SCHEMA = {"type": "object", "title": "data_recorder/DeviceFields",
+                  "description": "One device's latest fields, in the house display units its key names (position_deg ...)."}
+
+
+def _first(batch: Any) -> Any:
+    values = batch.as_arrow_array().to_pylist() if batch is not None else []
+    return values[0] if values else None
+
+
+class FoxgloveSink(Sink):
+    """The recorder's records as Foxglove channels on a WebSocket server (and, given a device token, Remote Access).
+
+    One `foxglove.Context` per sink, so a script's own `record(live="foxglove")` in the same process never shares channels.
+    The mapping, by what the Recorder wrote:
+
+        /positions_deg/<joint>/<series> ... (Scalars)  ->  /servo/state  JSON, one message per joint sample (all joints)
+                                                           /servo/target, /servo/command for the .target/.command series
+        /devices/<camera>/image/<domain> (EncodedImage) ->  same topic, foxglove.CompressedImage (Image panel)
+        TextLog anywhere (coded events, faults)         ->  /events  foxglove.Log (Log panel); `name` = its entity path
+        /devices/<device>/<field>/<series> (Scalars)    ->  /devices/<device>  JSON {field: value} per sample
+        StateChange (stage, flags, lanes)               ->  same topic, JSON {"state": ...}
+        any other Scalars (metrics)                     ->  same topic, JSON {"value": ...}
+
+    Statics, properties and blueprints are Rerun's and are skipped (Foxglove's layouts are the view). Joint values come back
+    to SI here (the Recorder hands Rerun degrees), and the degree copies ride along: Zach reads angles in degrees.
+    """
+
+    def __init__(self, host: str = LOOPBACK, port: int = 8765, *, name: str = "data-recorder",
+                 remote_access: bool = False, device_token: str | None = None, api_url: str | None = None) -> None:
+        import foxglove
+
+        from data_recorder.schema import JOINT_FIELDS
+
+        self._foxglove = foxglove
+        self.context = foxglove.Context()
+        self._field_by_path = {path_name: field for field, path_name in JOINT_FIELDS.items()}
+        self._channels: dict[str, Any] = {}
+        self._lock = threading.RLock()  # WHY re-entrant: a flush sends, and a send may create its channel under the same lock
+        self._pending: dict[str, dict[str, Any]] = {}  # joint topic or device topic -> the sample being gathered
+        self.stats = {"messages": 0, "skipped": 0}
+        self.server = foxglove.start_server(name=name, host=host, port=port, context=self.context)
+        self.port = self.server.port
+        self.url = f"ws://{host if host not in ('0.0.0.0', '') else LOOPBACK}:{self.port}"
+        self.gateway = None
+        self.remote_access = "off"
+        if remote_access:
+            self._start_gateway(name, device_token, api_url)
+        self._stop = threading.Event()
+        self._flusher = threading.Thread(target=self._flush_loop, name="foxglove-flush", daemon=True)
+        self._flusher.start()
+
+    def _start_gateway(self, name: str, device_token: str | None, api_url: str | None) -> None:
+        """Foxglove Remote Access: the SDK's gateway dials out to Foxglove over WebRTC, so app.foxglove.dev reaches this
+        Device with no port forwarding. WHY the stock gateway: it ships in foxglove-sdk 0.31 (`start_gateway`), so nothing
+        is hand-rolled; it is one more sink on the same Context, so it carries exactly the channels the WebSocket does."""
+        if device_token is None:
+            from data_recorder.live import foxglove_device_token
+
+            device_token = foxglove_device_token()
+        if not device_token:
+            self.remote_access = "off: no device token (FOXGLOVE_DEVICE_TOKEN or ~/.config/foxglove/device_token)"
+            return
+        try:
+            options: dict[str, Any] = {"name": name, "device_token": device_token, "context": self.context}
+            if api_url:
+                options.update(foxglove_api_url=api_url, foxglove_api_timeout=5.0)
+            self.gateway = self._foxglove.start_gateway(**options)
+            self.remote_access = "starting"
+        except Exception as error:  # noqa: BLE001 - the local server still serves; never the token in the message
+            self.remote_access = f"off: gateway failed ({type(error).__name__})"
+
+    def status(self) -> dict[str, Any]:
+        remote = self.remote_access
+        if self.gateway is not None:
+            try:
+                remote = str(self.gateway.connection_status()).rsplit(".", 1)[-1]
+            except Exception:  # noqa: BLE001
+                pass
+        return {"url": self.url, "open": open_in_foxglove(self.url), "remote_access": remote,
+                "channels": sorted(self._channels), **self.stats}
+
+    # ── records -> channels ────────────────────────────────────────────────────────────────────────────────────────
+
+    def write(self, record: Record) -> None:
+        if record.kind != "log" or record.static:
+            return
+        archetypes = _as_tuple(record.archetype)
+        for archetype in archetypes:
+            kind = type(archetype).__name__
+            if kind == "Scalars":
+                self._scalar(record, _first(archetype.scalars))
+            elif kind == "EncodedImage":
+                self._image(record, archetype)
+            elif kind == "TextLog":
+                self._text(record, archetype)
+            elif kind == "StateChange":
+                self._send(record.entity, _STATE_SCHEMA, {"state": str(_first(archetype.state))}, record)
+            else:
+                self.stats["skipped"] += 1
+
+    def _scalar(self, record: Record, value: Any) -> None:
+        if value is None:
+            return
+        parts = record.entity.strip("/").split("/")
+        field = self._field_by_path.get(parts[0]) if len(parts) == 3 else None
+        if field is not None:
+            from data_recorder.schema import JOINT_DISPLAY
+
+            joint, series = parts[1], parts[2]
+            kind = series.split(".", 1)[1] if "." in series else "state"
+            scale = JOINT_DISPLAY[field][0]
+            self._gather(f"/servo/{kind}", record, joint, field, float(value) / scale)
+        elif len(parts) == 4 and parts[0] == "devices":
+            device, path_name, series = parts[1], parts[2], parts[3]
+            key = path_name if "." not in series else f"{path_name}.{series.split('.', 1)[1]}"
+            self._gather(f"/devices/{device}", record, key, None, float(value))
+        else:
+            self._send(record.entity, _VALUE_SCHEMA, {"value": float(value)}, record)
+
+    def _gather(self, topic: str, record: Record, key: str, field: str | None, value: float) -> None:
+        """Gather one sample's fields (a tap logs a whole joint document under one stamp) and send it when the stamp moves
+        on, or when nothing new came for _JOINT_SAMPLE_QUIET_S (the flusher thread)."""
+        with self._lock:
+            pending = self._pending.get(topic)
+            if pending is not None and pending["clock"] != record.clock:
+                self._publish(topic, self._pending.pop(topic))
+                pending = None
+            if pending is None:
+                pending = self._pending[topic] = {"clock": record.clock, "wall": record.wall, "values": {}}
+            pending["values"][(key, field)] = value
+            pending["touched"] = time.monotonic()
+
+    def _publish(self, topic: str, pending: dict[str, Any]) -> None:
+        values = pending["values"]
+        stamp = pending["wall"] if pending["wall"] is not None else time.time()
+        if field_names := {field for _key, field in values if field is not None}:
+            from data_recorder.schema import RAD_TO_DEG
+
+            joints = list(dict.fromkeys(key for key, _field in values))
+            message: dict[str, Any] = {"name": joints, "header": {"stamp": stamp}}
+            singular = {"positions": "position", "velocities": "velocity", "efforts": "effort", "currents": "current",
+                        "tracking_errors": "tracking_error"}
+            for field in field_names:
+                message[singular[field]] = [values.get((joint, field)) for joint in joints]
+            # WHY degree copies: the message stays SI (robot_msgs' ServoState), Zach reads angles in degrees
+            for si, shown in (("position", "position_deg"), ("velocity", "velocity_deg_s")):
+                if si in message:
+                    message[shown] = [None if v is None else v * RAD_TO_DEG for v in message[si]]
+            self._send_now(topic, JOINT_STATE_SCHEMA, message, stamp)
+        else:
+            self._send_now(topic, _FIELDS_SCHEMA, {key: value for (key, _f), value in values.items()}, stamp)
+
+    def _flush_loop(self) -> None:
+        while not self._stop.wait(_JOINT_SAMPLE_QUIET_S / 2):
+            self.flush(quiet_s=_JOINT_SAMPLE_QUIET_S)
+
+    def flush(self, quiet_s: float = 0.0) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for topic in [t for t, p in self._pending.items() if now - p["touched"] >= quiet_s]:
+                self._publish(topic, self._pending.pop(topic))
+
+    def _image(self, record: Record, archetype: Any) -> None:
+        from foxglove.messages import CompressedImage, Timestamp
+
+        blob = _first(archetype.blob)
+        media_type = str(_first(archetype.media_type) or "image/jpeg")
+        if blob is None:
+            return
+        stamp = record.wall if record.wall is not None else time.time()
+        channel = self._channel(record.entity, "image")
+        seconds = int(stamp)
+        channel.log(CompressedImage(timestamp=Timestamp(sec=seconds, nsec=int((stamp - seconds) * 1e9)),
+                                    frame_id=record.entity.strip("/").split("/")[1] if record.entity.count("/") > 1 else "",
+                                    data=bytes(blob), format=media_type.split("/")[-1]), log_time=int(stamp * 1e9))
+        self.stats["messages"] += 1
+
+    def _text(self, record: Record, archetype: Any) -> None:
+        from foxglove.messages import Log, LogLevel, Timestamp
+
+        stamp = record.wall if record.wall is not None else time.time()
+        level = FOXGLOVE_LOG_LEVELS.get(str(_first(archetype.level) or "INFO").upper(), "Info")
+        seconds = int(stamp)
+        self._channel(EVENTS_TOPIC, "log").log(
+            Log(timestamp=Timestamp(sec=seconds, nsec=int((stamp - seconds) * 1e9)), level=getattr(LogLevel, level),
+                message=str(_first(archetype.text) or ""), name=record.entity, file="", line=0), log_time=int(stamp * 1e9))
+        self.stats["messages"] += 1
+
+    def _send(self, topic: str, schema: dict, message: dict, record: Record) -> None:
+        self._send_now(topic, schema, message, record.wall if record.wall is not None else time.time())
+
+    def _send_now(self, topic: str, schema: dict, message: dict, stamp: float) -> None:
+        self._channel(topic, schema).log(message, log_time=int(stamp * 1e9))
+        self.stats["messages"] += 1
+
+    def _channel(self, topic: str, schema: Any) -> Any:
+        with self._lock:  # the flusher thread and the taps' threads create channels: one per topic, never two
+            return self._channels.get(topic) or self._new_channel(topic, schema)
+
+    def _new_channel(self, topic: str, schema: Any) -> Any:
+        if schema == "image":
+            from foxglove.channels import CompressedImageChannel
+
+            channel = CompressedImageChannel(topic, context=self.context)
+        elif schema == "log":
+            from foxglove.channels import LogChannel
+
+            channel = LogChannel(topic, context=self.context)
+        else:
+            channel = self._foxglove.Channel(topic, schema=schema, context=self.context)
+        self._channels[topic] = channel
+        return channel
+
+    def close(self) -> None:
+        self._stop.set()
+        self._flusher.join(timeout=2.0)
+        self.flush()
+        if self.gateway is not None:
+            try:
+                self.gateway.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self.server.stop()
+
+
+def open_in_foxglove(websocket_url: str, layout_id: str | None = None) -> str:
+    """The app.foxglove.dev link that opens `websocket_url` (docs.foxglove.dev "Shareable links": `/~/view` is the signed-in
+    org, `ds=foxglove-websocket`, `ds.url` URL-encoded, optional `layoutId`). Opening it is the person's click: nothing here
+    launches a browser."""
+    from urllib.parse import quote
+
+    link = f"https://app.foxglove.dev/~/view?ds=foxglove-websocket&ds.url={quote(websocket_url, safe='')}"
+    return link + (f"&layoutId={quote(layout_id, safe='')}" if layout_id else "")

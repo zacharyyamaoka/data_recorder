@@ -1,0 +1,610 @@
+"""Hub: a robot's history on Foxglove's Data Platform, so clicking the device in Foxglove shows its timeline.
+
+Our domain, Foxglove's nouns (docs/FOXGLOVE_HUB.md):
+
+    Device       a catalog robot id ("bam-arm", "sim:bam_fb_v2") -> one Foxglove device (`device_name`)
+    Recording    one local file that holds part of a device's history: a run/1.x MCAP chunk (uploadable), or a
+                 low-rate / dump .rrd or a pulled box session folder (listed, not uploadable: Foxglove indexes MCAP/bag)
+    HubEvent     a catalog Moment (coded event, dump, run start/end, session outcome) -> a Foxglove Event
+                 (start, end, metadata) on that device
+    Upload       one Recording chosen to go up, and why (`plan_uploads`)
+    Budget       what the Pro plan gives (1 TB stored, 1 TB/month indexed, 100 GB/month egress) and the window pad
+
+Verbs are plain functions over those values:
+
+    recordings("bam-arm", since)              every local Recording of the robot (MCAP chunks, .rrd, sessions)
+    hub_events("bam-arm", since)              its catalog moments as HubEvents
+    plan_uploads(recordings, events, budget)  PURE: which recordings go up (low tier always; full rate only near events
+                                              or in keep runs; never raw camera at full rate; within the budget)
+    stage(plan, outbox)                       hand the plan to Foxlet: hard-link each MCAP into its watched folder
+    upload(hub, recording, device)            the REST path (signed URL): backfill, sims, no Foxlet
+    upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key)
+    devices(hub) / ensure_device(hub, name)   GET/POST /v1/devices (ensure is idempotent)
+    sync(robot, since, ...)                   all of the above for one robot; `dry_run` reads only local files
+
+WHY functions over frozen dataclasses, no Uploader/Replication class (Zach, 2026-12-07): types flow, verbs are module
+functions, and the Foxglove nouns are kept so it maps 1:1 onto their hub.
+
+WHY Foxlet first (stock first): Foxglove's own daemon (formerly "Foxglove Agent") watches a folder, uploads every closed
+MCAP to its device with a device token, retries, dedupes and can auto-delete. It runs on the workstation over the
+pulled /archive folders (the mini PC is balenaOS: nothing installs there). Our part is choosing WHICH files go into its
+folder (the cost policy) and posting events, which Foxlet does not do. The REST upload is kept for what Foxlet does
+not cover: one-off backfill and sim devices (one Foxlet per device token).
+
+Credentials: FOXGLOVE_API_KEY from the environment, else ~/.config/foxglove/api_key (mode 600). The key is never
+printed, logged or written. Stdlib only (urllib).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+API_URL = os.environ.get("FOXGLOVE_API_URL", "https://api.foxglove.dev")
+KEY_FILE = Path("~/.config/foxglove/api_key").expanduser()
+LEDGER_DIR = Path(os.environ.get("DATA_RECORDER_HUB_STATE", "~/.local/state/data-recorder/hub")).expanduser()
+# WHY on /archive: one ZFS filesystem with the runs, so staging is a hard link (no copy, no second GB on disk)
+OUTBOX = Path(os.environ.get("DATA_RECORDER_HUB_OUTBOX", "/archive/datasets/foxglove_outbox"))
+
+UPLOADABLE = (".mcap", ".bag")  # what Foxglove indexes (docs: Foxlet WATCH_INCLUDE_SUFFIXES, data/upload filename)
+# a topic that carries pictures, and the byte rate above which a chunk with one counts as RAW camera (cost policy).
+# WHY a byte rate, not the topic name alone: the sppm runs carry /camera/look (a look's result, ~11 kB/s) beside the
+# joints; the name rule alone dropped 910 of their chunks. 50 kB/s is ~4.3 GB/day, a 640x480 JPEG at ~1 Hz.
+CAMERA_TOPIC = re.compile(r"camera|image|jpe?g|rgb|depth|video|frame|cloud|obsbot|d4[0-9]5", re.IGNORECASE)
+RAW_CAMERA_BYTES_PER_S = 50_000
+GB = 1e9
+TB = 1e12
+
+
+def no_key_message() -> str:
+    """The one line a missing key prints: where to put it."""
+    return (f"no Foxglove API key: put it in {KEY_FILE} (chmod 600) or export FOXGLOVE_API_KEY "
+            "(create one at app.foxglove.dev > Settings > API keys)")
+
+# Foxglove Pro, 2026-12-07 (foxglove.dev/pricing, docs.foxglove.dev/docs/pricing): first overage tier, $ per TB
+PRO_STORAGE_INCLUDED = 1 * TB  # average hourly stored bytes over the month
+PRO_INDEXING_INCLUDED = 1 * TB  # per month: every uploaded byte
+PRO_EGRESS_INCLUDED = 100 * GB  # per month: every byte streamed or downloaded OUT of Foxglove (viewing), not uploads
+PRO_DEVICES_INCLUDED = 5  # monthly ACTIVE devices
+STORAGE_PER_TB_MONTH = 50.0
+INDEXING_PER_TB = 35.0
+EGRESS_PER_TB = 150.0
+DEVICE_PER_MONTH = 20.0
+
+
+# ---------------------------------------------------------------- types
+
+
+@dataclasses.dataclass(frozen=True)
+class Hub:
+    """Where the API is and the key to it. `repr` never shows the key."""
+
+    url: str = API_URL
+    key: str = dataclasses.field(default="", repr=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class Device:
+    name: str
+    id: str | None = None
+    robot: str = ""  # the catalog robot id it stands for
+    properties: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class Recording:
+    """One local file (or folder) holding part of a robot's history, and the facts the cost policy needs."""
+
+    robot: str
+    path: Path
+    key: str  # stable across machines and re-runs: "<run_id>/<file>"; Foxglove dedupes uploads by it
+    start: float  # epoch s
+    end: float
+    bytes: int
+    tier: str  # "full" | "low" (run/1.x fidelity tier, or the recorder's low-rate log)
+    kind: str  # "run" | "lowrate" | "dump" | "session"
+    format: str  # "mcap" | "rrd" | "session"
+    keep: bool = False  # run.json keep: always goes up
+    topics: Mapping[str, int] = dataclasses.field(default_factory=dict)
+
+    @property
+    def uploadable(self) -> bool:
+        return self.path.suffix in UPLOADABLE
+
+    @property
+    def has_camera(self) -> bool:
+        """A picture topic AND a picture-sized byte rate: raw camera, not a look's result."""
+        seconds = max(self.end - self.start, 1.0)
+        return any(CAMERA_TOPIC.search(topic) for topic in self.topics) and self.bytes / seconds > RAW_CAMERA_BYTES_PER_S
+
+
+@dataclasses.dataclass(frozen=True)
+class HubEvent:
+    """A Foxglove Event: [start, end] on a device with string metadata. `key` makes posting it idempotent."""
+
+    device: str
+    start: float
+    end: float
+    metadata: Mapping[str, str]
+    key: str
+
+    def body(self, device_id: str | None = None) -> dict[str, Any]:
+        """The POST /v1/events body (foxglove-client create_event): deviceId or deviceName, RFC3339 start/end."""
+        target = {"deviceId": device_id} if device_id else {"deviceName": self.device}
+        return {**target, "start": rfc3339(self.start), "end": rfc3339(self.end), "metadata": dict(self.metadata)}
+
+
+@dataclasses.dataclass(frozen=True)
+class Budget:
+    """What one sync may add. `stored_bytes` is what the org already holds (coverage, or the ledger's sum)."""
+
+    storage_bytes: float = PRO_STORAGE_INCLUDED
+    stored_bytes: float = 0.0
+    monthly_indexing_bytes: float = PRO_INDEXING_INCLUDED
+    indexed_this_month_bytes: float = 0.0
+    pad_s: float = 30.0  # full-rate data kept on each side of an event worth it
+
+    @property
+    def remaining_bytes(self) -> float:
+        return max(0.0, min(self.storage_bytes - self.stored_bytes, self.monthly_indexing_bytes - self.indexed_this_month_bytes))
+
+
+@dataclasses.dataclass(frozen=True)
+class Upload:
+    recording: Recording
+    reason: str  # "low tier" | "keep run" | "near <event text>"
+
+
+@dataclasses.dataclass(frozen=True)
+class Skip:
+    recording: Recording
+    reason: str  # "not MCAP (.rrd)" | "raw camera at full rate" | "full rate, no event near" | "over budget" | "already up"
+
+
+@dataclasses.dataclass(frozen=True)
+class Plan:
+    uploads: tuple[Upload, ...]
+    skipped: tuple[Skip, ...]
+    budget: Budget
+
+    @property
+    def bytes(self) -> int:
+        return sum(upload.recording.bytes for upload in self.uploads)
+
+
+class HubError(RuntimeError):
+    pass
+
+
+class MissingKey(HubError):
+    def __init__(self) -> None:
+        super().__init__(no_key_message())
+
+
+# ---------------------------------------------------------------- naming, time, credentials
+
+
+def device_name(robot: str) -> str:
+    """The Foxglove device for a catalog robot id. WHY one-to-one and readable: clicking "bam-arm" in Foxglove is the
+    same robot as `robot-view bam-arm`. A sim keeps its robot in the name ("sim:bam_fb_v2" -> "sim-bam_fb_v2"): ':'
+    is a separator in Foxglove's search syntax, so it is avoided."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", robot).strip("-") or "unknown"
+
+
+def rfc3339(epoch: float) -> str:
+    """RFC3339 UTC with nanoseconds, the API's timestamp format."""
+    seconds = int(epoch // 1)
+    nanos = int(round((epoch - seconds) * 1e9))
+    if nanos >= 1_000_000_000:
+        seconds, nanos = seconds + 1, nanos - 1_000_000_000
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{nanos:09d}Z"
+
+
+def api_key(environ: Mapping[str, str] | None = None, key_file: Path | None = None) -> str | None:
+    """The key from FOXGLOVE_API_KEY, else the key file. A key file others can read is refused (it would leak)."""
+    environ = os.environ if environ is None else environ
+    if environ.get("FOXGLOVE_API_KEY", "").strip():
+        return environ["FOXGLOVE_API_KEY"].strip()
+    key_file = KEY_FILE if key_file is None else key_file
+    try:
+        mode = key_file.stat().st_mode
+    except OSError:
+        return None
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise HubError(f"{key_file} is readable by others: chmod 600 {key_file}")
+    text = key_file.read_text().strip()
+    return text or None
+
+
+def connect(url: str | None = None, key: str | None = None) -> Hub:
+    """A Hub for the API, or MissingKey with the one line that says where the key goes."""
+    key = key if key is not None else api_key()
+    if not key:
+        raise MissingKey()
+    return Hub(url or API_URL, key)
+
+
+# ---------------------------------------------------------------- HTTP
+
+
+def request(hub: Hub, method: str, path: str, body: Any = None, params: Mapping[str, Any] | None = None) -> Any:
+    """One JSON call. Errors carry the API's own `error` text, never the key."""
+    query = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v is not None})
+    url = hub.url.rstrip("/") + path + (f"?{query}" if query else "")
+    data = None if body is None else json.dumps(body).encode()
+    call = urllib.request.Request(url, data=data, method=method,
+                                  headers={"Authorization": f"Bearer {hub.key}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(call, timeout=60) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as error:
+        try:
+            message = json.loads(error.read() or b"{}").get("error", "")
+        except ValueError:
+            message = ""
+        raise HubHTTPError(error.code, f"{method} {path}: HTTP {error.code} {message}".rstrip()) from None
+    return json.loads(raw) if raw else None
+
+
+class HubHTTPError(HubError):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _device(row: Mapping[str, Any], robot: str = "") -> Device:
+    return Device(row["name"], row.get("id"), robot, row.get("properties") or {})
+
+
+def devices(hub: Hub) -> list[Device]:
+    """GET /v1/devices."""
+    return [_device(row) for row in request(hub, "GET", "/v1/devices") or []]
+
+
+def ensure_device(hub: Hub, name: str, properties: Mapping[str, Any] | None = None) -> Device:
+    """The device named `name`, created on first use. Idempotent: GET /v1/devices/{name}, POST /v1/devices on 404."""
+    try:
+        return _device(request(hub, "GET", f"/v1/devices/{urllib.parse.quote(name, safe='')}"))
+    except HubHTTPError as error:
+        if error.code != 404:
+            raise
+    body = {"name": name, **({"properties": dict(properties)} if properties else {})}
+    return _device(request(hub, "POST", "/v1/devices", body))
+
+
+def upload(hub: Hub, recording: Recording, device: Device) -> dict[str, Any]:
+    """The signed-URL upload: POST /v1/data/upload {deviceId|deviceName, filename, key} -> {link}; PUT the bytes to
+    `link` (no Authorization header: the link is pre-signed for the storage bucket). `key` dedupes re-uploads."""
+    target = {"deviceId": device.id} if device.id else {"deviceName": device.name}
+    filename = recording.key.replace("/", "__")  # Foxglove infers the format from the extension; the key keeps it unique
+    answer = request(hub, "POST", "/v1/data/upload", {**target, "filename": filename, "key": recording.key})
+    link = answer["link"]
+    with open(recording.path, "rb") as handle:
+        put = urllib.request.Request(link, data=handle, method="PUT",
+                                     headers={"Content-Type": "application/octet-stream",
+                                              "Content-Length": str(recording.bytes)})
+        try:
+            with urllib.request.urlopen(put, timeout=600) as response:
+                code = response.status
+        except urllib.error.HTTPError as error:
+            raise HubHTTPError(error.code, f"PUT signed link for {recording.key}: HTTP {error.code}") from None
+    return {"key": recording.key, "request_id": answer.get("requestId"), "code": code, "bytes": recording.bytes}
+
+
+def coverage(hub: Hub, device: str, start: float, end: float) -> list[dict[str, Any]]:
+    """GET /v1/data/coverage: the spans Foxglove holds for the device (what its timeline shows)."""
+    return request(hub, "GET", "/v1/data/coverage", params={"deviceName": device, "start": rfc3339(start), "end": rfc3339(end)}) or []
+
+
+# ---------------------------------------------------------------- ledger (what already went up, from here)
+
+
+def ledger_path(device: str, directory: Path | None = None) -> Path:
+    return (LEDGER_DIR if directory is None else directory) / f"{device}.jsonl"
+
+
+def ledger(device: str, directory: Path | None = None) -> list[dict[str, Any]]:
+    try:
+        lines = ledger_path(device, directory).read_text().splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def done_keys(device: str, directory: Path | None = None) -> frozenset[str]:
+    return frozenset(row["key"] for row in ledger(device, directory) if row.get("key"))
+
+
+def _note(device: str, row: Mapping[str, Any], directory: Path | None = None) -> None:
+    path = ledger_path(device, directory)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        handle.write(json.dumps({"wall": time.time(), **row}) + "\n")
+
+
+# ---------------------------------------------------------------- events
+
+
+def event_of(moment: Any, device: str) -> HubEvent:
+    """A catalog Moment as a Foxglove Event. Metadata values are strings (the API's type); a coded event's args
+    become `arg.<name>`. `key` is a stable hash of robot + time + text, so the same moment posts once."""
+    end = moment.end if moment.end is not None and moment.end >= moment.t else moment.t
+    metadata = {"text": str(moment.text)[:1000], "level": str(moment.level), "robot": str(moment.robot), "source": "data_recorder"}
+    if moment.code:
+        metadata["code"] = str(moment.code)
+    if moment.ref:
+        metadata["ref"] = str(moment.ref)
+    for name, value in (moment.args or {}).items():
+        metadata[f"arg.{name}"] = value if isinstance(value, str) else json.dumps(value)
+    key = hashlib.sha1(f"{moment.robot}|{moment.t:.6f}|{moment.text}".encode()).hexdigest()[:20]
+    metadata["key"] = key
+    return HubEvent(device, float(moment.t), float(end), metadata, key)
+
+
+def hub_events(robot: str, since: float, until: float | None = None) -> list[HubEvent]:
+    """The robot's catalog moments in [since, until] as HubEvents on its device."""
+    from data_recorder import catalog
+
+    until = time.time() if until is None else until
+    name = device_name(robot)
+    return [event_of(moment, name) for moment in catalog.events(robot, since, until)]
+
+
+def upload_events(hub: Hub, events: Iterable[HubEvent], device: Device, directory: Path | None = None) -> list[dict[str, Any]]:
+    """POST /v1/events for each event the ledger has not seen; each success is noted, so a re-run posts nothing."""
+    seen = done_keys(device.name, directory)
+    posted = []
+    for event in events:
+        if f"event:{event.key}" in seen:
+            continue
+        answer = request(hub, "POST", "/v1/events", event.body(device.id))
+        _note(device.name, {"kind": "event", "key": f"event:{event.key}", "id": (answer or {}).get("id")}, directory)
+        posted.append(answer)
+    return posted
+
+
+def worth_full_rate(event: HubEvent) -> bool:
+    """An event whose surroundings are kept at full rate: a fault or warning, a dump, a pick or a session outcome.
+    WHY these (Zach, 2026-12-07): "full-rate only for windows around events (faults, picks)"; the rest is low tier."""
+    level = event.metadata.get("level", "INFO")
+    code = event.metadata.get("code", "")
+    text = event.metadata.get("text", "").lower()
+    return (level in ("WARN", "WARNING", "ERROR", "FATAL") or code.split(".")[0] in ("pick", "fault", "session")
+            or text.startswith(("dump:", "pick", "fault")))
+
+
+# ---------------------------------------------------------------- local recordings
+
+
+def recordings(robot: str, since: float = float("-inf"), until: float = float("inf")) -> list[Recording]:
+    """Every local file holding part of the robot's history in [since, until]: each run/1.x MCAP chunk (uploadable),
+    each low-rate log and dump (.rrd) and each pulled box session (listed so the gap shows, not uploadable)."""
+    from data_recorder import catalog, runs
+
+    found: list[Recording] = []
+    for item in catalog.timeline(robot, since, until):
+        if item.kind == "run" and item.path is not None:
+            try:
+                manifest = json.loads((item.path / "run.json").read_text())
+                chunk_list = runs.chunks(item.path)
+            except (OSError, ValueError, KeyError):
+                continue
+            sizes = {entry["path"]: entry.get("bytes") for entry in manifest.get("files", [])}
+            for chunk in chunk_list:
+                size = sizes.get(chunk.path.name) or _size(chunk.path)
+                found.append(Recording(robot, chunk.path, f"{item.id}/{chunk.path.name}", chunk.t_start, chunk.t_end, int(size),
+                                       chunk.tier, "run", "mcap", bool(manifest.get("keep")), dict(chunk.topics or {})))
+        elif item.kind in ("lowrate", "dump") and item.path is not None:
+            found.append(Recording(robot, item.path, f"{item.source}/{item.path.name}", item.start, item.end, _size(item.path),
+                                   "low" if item.kind == "lowrate" else "full", item.kind, item.path.suffix.lstrip(".")))
+        elif item.kind == "session" and item.path is not None:
+            found.append(Recording(robot, item.path, f"{item.source}/{item.id}", item.start, item.end, _tree_size(item.path),
+                                   "full", "session", "session"))
+    return sorted(found, key=lambda recording: recording.start)
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _tree_size(path: Path) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            total += _size(Path(root) / name)
+    return total
+
+
+# ---------------------------------------------------------------- the cost policy (pure)
+
+
+def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], budget: Budget = Budget(),
+                 already: Iterable[str] = ()) -> Plan:
+    """Which recordings go up, in priority order, within the budget. Pure: same inputs, same plan.
+
+    1. never what Foxglove cannot index (.rrd, session folders) or what is already up (`already` keys);
+    2. never raw camera at full rate (a full-tier chunk with a camera topic);
+    3. the low tier, always (newest first);
+    4. runs marked keep, and sim runs whole (a sim device shows nothing otherwise; they are small);
+    5. full rate only when the chunk overlaps an event worth it, padded by `budget.pad_s`;
+    then greedily, in that order, while it fits `budget.remaining_bytes`; the rest is "over budget".
+
+    WHY (Zach, 2026-12-07, storage costs): the low tier makes the device's timeline continuous for little; full rate
+    is paid for only where something happened; cameras at full rate would dominate everything (measured: images are
+    ~97 % of the 2 Hz low-rate log even at 0.2 Hz)."""
+    already = frozenset(already)
+    windows = [(event.start - budget.pad_s, event.end + budget.pad_s, event) for event in events if worth_full_rate(event)]
+    windows.sort(key=lambda window: window[0])
+    wanted: list[tuple[int, float, Upload]] = []
+    skipped: list[Skip] = []
+    for recording in recordings:
+        if recording.key in already:
+            skipped.append(Skip(recording, "already up"))
+        elif not recording.uploadable:
+            skipped.append(Skip(recording, f"not MCAP ({recording.format})"))
+        elif recording.tier == "low" and not recording.has_camera:
+            wanted.append((0, -recording.start, Upload(recording, "low tier")))
+        elif recording.has_camera and not recording.tier == "low":
+            skipped.append(Skip(recording, "raw camera at full rate"))
+        elif recording.tier == "low":  # a low tier with pictures: only when something happened near it
+            near = _near(recording, windows)
+            if near is None:
+                skipped.append(Skip(recording, "low-tier camera, no event near"))
+            else:
+                wanted.append((2, -recording.start, Upload(recording, f"near {near.metadata.get('text', '')[:60]}")))
+        elif recording.keep:
+            wanted.append((1, -recording.start, Upload(recording, "keep run")))
+        elif recording.robot.startswith("sim:"):
+            # WHY whole sim runs (Zach, 2026-12-07: "as the robots are working in simulation I can see what they are doing
+            # ... all in one unified platform"): a sim device is only worth having if its runs are there, and they are
+            # small (all 93 sim:bam_fb_v2 chunks on /archive are 10 MB). Raw camera is still never sent (rule 2).
+            wanted.append((1, -recording.start, Upload(recording, "sim run")))
+        else:
+            near = _near(recording, windows)
+            if near is None:
+                skipped.append(Skip(recording, "full rate, no event near"))
+            else:
+                wanted.append((2, -recording.start, Upload(recording, f"near {near.metadata.get('text', '')[:60]}")))
+    wanted.sort(key=lambda row: (row[0], row[1]))
+    room = budget.remaining_bytes
+    chosen: list[Upload] = []
+    for _, _, candidate in wanted:
+        if candidate.recording.bytes <= room:
+            chosen.append(candidate)
+            room -= candidate.recording.bytes
+        else:
+            skipped.append(Skip(candidate.recording, "over budget"))
+    chosen.sort(key=lambda upload_: upload_.recording.start)
+    return Plan(tuple(chosen), tuple(skipped), budget)
+
+
+def _near(recording: Recording, windows: Sequence[tuple[float, float, HubEvent]]) -> HubEvent | None:
+    for start, end, event in windows:
+        if start <= recording.end and end >= recording.start:
+            return event
+    return None
+
+
+# ---------------------------------------------------------------- sizing and cost
+
+
+def daily_bytes(recordings: Sequence[Recording]) -> dict[str, dict[str, int]]:
+    """Bytes per UTC day per kind ("run", "lowrate", "dump", "session"): what the robot writes."""
+    days: dict[str, dict[str, int]] = {}
+    for recording in recordings:
+        day = datetime.fromtimestamp(recording.start, timezone.utc).strftime("%Y-%m-%d")
+        days.setdefault(day, {})
+        days[day][recording.kind] = days[day].get(recording.kind, 0) + recording.bytes
+    return dict(sorted(days.items()))
+
+
+def monthly_cost(stored_bytes: float, indexed_bytes: float, egress_bytes: float, active_devices: int) -> dict[str, float]:
+    """Pro plan $/month over the base: each line's overage at the first tier (docs.foxglove.dev/docs/pricing, 2026-12-07)."""
+    storage = max(0.0, stored_bytes - PRO_STORAGE_INCLUDED) / TB * STORAGE_PER_TB_MONTH
+    indexing = max(0.0, indexed_bytes - PRO_INDEXING_INCLUDED) / TB * INDEXING_PER_TB
+    egress = max(0.0, egress_bytes - PRO_EGRESS_INCLUDED) / TB * EGRESS_PER_TB
+    device_cost = max(0, active_devices - PRO_DEVICES_INCLUDED) * DEVICE_PER_MONTH
+    return {"storage": round(storage, 2), "indexing": round(indexing, 2), "egress": round(egress, 2),
+            "devices": round(device_cost, 2), "total": round(storage + indexing + egress + device_cost, 2)}
+
+
+# ---------------------------------------------------------------- Foxlet (stock uploader) and sync
+
+
+def stage(plan: Plan, outbox: Path, device: str) -> list[Path]:
+    """Hand the plan to Foxlet: each upload hard-linked (copied across filesystems) to <outbox>/<device>/<key>.
+    Foxlet watches <outbox>/<device> and uploads every closed MCAP there; its recording name keeps the subfolder."""
+    staged = []
+    for chosen in plan.uploads:
+        target = outbox / device / chosen.recording.key
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(target.name + ".active")  # Foxlet ignores *.active until the rename
+        try:
+            os.link(chosen.recording.path, temporary)
+        except OSError:
+            shutil.copyfile(chosen.recording.path, temporary)
+        os.replace(temporary, target)
+        staged.append(target)
+    return staged
+
+
+def foxlet_env(device: str, outbox: Path = OUTBOX) -> str:
+    """The Foxlet envfile for one device, token left for Zach to paste (/etc/foxglove/agent/envfile)."""
+    return "\n".join((
+        "# Foxlet (Foxglove Agent) for one device; docs.foxglove.dev/docs/fleet/foxlet/installation",
+        "FOXGLOVE_DEVICE_TOKEN=<paste the device token for " + device + " here>",
+        f"STORAGE_ROOT={outbox / device}",
+        "WATCH_INCLUDE_SUFFIXES=.mcap",
+        "WATCH_AUTO_IMPORT_PATTERN=**/*.mcap",
+        "FOXGLOVE_LOG_OUTPUT=journald",
+        "",
+    ))
+
+
+@dataclasses.dataclass(frozen=True)
+class SyncResult:
+    device: str
+    plan: Plan
+    events: tuple[HubEvent, ...]
+    staged: tuple[Path, ...] = ()
+    uploaded: tuple[Mapping[str, Any], ...] = ()
+    events_posted: int = 0
+    dry_run: bool = True
+
+
+def sync(robot: str, since: float, *, until: float | None = None, budget: Budget = Budget(), via: str = "foxlet",
+         dry_run: bool = True, hub: Hub | None = None, outbox: Path = OUTBOX, ledger_dir: Path | None = None) -> SyncResult:
+    """One robot's history to its device: plan from local files, then (not dry_run) stage MCAPs for Foxlet or upload
+    them over REST (`via="api"`), and post its events. A dry run reads only local files and needs no key."""
+    if via not in ("foxlet", "api"):
+        raise ValueError(f"via must be foxlet or api, not {via!r}")
+    name = device_name(robot)
+    until = time.time() if until is None else until
+    local = recordings(robot, since, until)
+    events = hub_events(robot, since, until)
+    plan = plan_uploads(local, events, budget, done_keys(name, ledger_dir))
+    if dry_run:
+        return SyncResult(name, plan, tuple(events))
+    if hub is None and via == "api":
+        hub = connect()
+    staged: list[Path] = []
+    uploaded: list[Mapping[str, Any]] = []
+    if via == "foxlet":
+        staged = stage(plan, outbox, name)
+        for chosen in plan.uploads:
+            _note(name, {"kind": "staged", "key": chosen.recording.key, "bytes": chosen.recording.bytes}, ledger_dir)
+    posted = 0
+    if hub is not None:
+        device = ensure_device(hub, name, None)
+        if via == "api":
+            for chosen in plan.uploads:
+                result = upload(hub, chosen.recording, device)
+                _note(name, {"kind": "upload", "key": chosen.recording.key, "bytes": chosen.recording.bytes,
+                             "request_id": result.get("request_id")}, ledger_dir)
+                uploaded.append(result)
+        posted = len(upload_events(hub, events, device, ledger_dir))
+    return SyncResult(name, plan, tuple(events), tuple(staged), tuple(uploaded), posted, False)

@@ -24,6 +24,9 @@ REMOTE_HEARTBEAT = "/var/lib/docker/volumes/1_bam-state/_data/arm.json"  # the r
 REMOTE_HOMED = ARM_VOLUME + "/root/archive/datasets/bam_rig/full_arm/homed/latest.json"
 
 
+LIVE_BACKENDS = ("rerun", "foxglove")
+
+
 class ConfigError(ValueError):
     """The config file is wrong; the message names the key."""
 
@@ -36,6 +39,18 @@ class LiveConfig:
     grpc_port: int = 9877
     web_port: int = 9090
     memory_limit: str = "2GiB"
+    # Streaming backends of the one recorder front end (added 2026-12-07, adds-only). WHY a list in the rig TOML: Zach, 12-07:
+    # "could I stream to both? I guess its just about enabling a different streaming backend... our data recorder front end is
+    # the same". "rerun" is the web viewer above; "foxglove" a Foxglove WebSocket server (sinks.FoxgloveSink). Default rerun
+    # only, so a rig that says nothing keeps what it had.
+    backends: tuple[str, ...] = ("rerun",)
+    # WHY 8765: the port Foxglove's "Open connection -> Foxglove WebSocket" dialog prefills, so the live cell is the default
+    # answer. A script's record(live="foxglove") takes the next free port when the service holds it (live.FoxgloveLive).
+    foxglove_host: str = "127.0.0.1"
+    foxglove_port: int = 8765
+    # Foxglove Remote Access (Pro: 300 min per device per month): on only when a device token exists
+    # (FOXGLOVE_DEVICE_TOKEN or ~/.config/foxglove/device_token, mode 600); false keeps it off even then.
+    foxglove_remote_access: bool = True
 
 
 @dataclass(frozen=True)
@@ -169,6 +184,23 @@ def _section(raw: dict[str, Any], name: str, cls: type) -> Any:
     return cls(**values)
 
 
+def _live(raw: dict[str, Any]) -> LiveConfig:
+    """`[live]`: the scalar keys as every section, plus `backends`, a list of LIVE_BACKENDS names."""
+    section = dict(_table(raw.get("live", {}), "[live]", set(LiveConfig.__dataclass_fields__)))
+    backends = section.pop("backends", None)
+    live = _section({"live": section}, "live", LiveConfig)
+    if backends is None:
+        return live
+    if not isinstance(backends, list) or not all(isinstance(name, str) for name in backends):
+        raise ConfigError(f"[live].backends: expected a list of names, got {backends!r}")
+    unknown = [name for name in backends if name not in LIVE_BACKENDS]
+    if unknown:
+        raise ConfigError(f"[live].backends: unknown {unknown} (allowed: {', '.join(LIVE_BACKENDS)})")
+    from dataclasses import replace
+
+    return replace(live, backends=tuple(dict.fromkeys(backends)))
+
+
 def _tap(raw: Any, index: int) -> TapConfig:
     where = f"[[tap]] #{index + 1}"
     if not isinstance(raw, dict) or "kind" not in raw:
@@ -235,7 +267,7 @@ def load_config(path: str | Path) -> Config:
     return Config(
         domain=str(raw.get("domain", "real")),
         rig=str(raw.get("rig", "rig")),
-        live=_section(raw, "live", LiveConfig),
+        live=_live(raw),
         ring=_section(raw, "ring", RingConfig),
         lowrate=_section(raw, "lowrate", LowRateConfig),
         output=OutputConfig(dir=_path(output.get("dir", DEFAULT_OUTPUT_DIR)), discovery=_path(output.get("discovery", DEFAULT_DISCOVERY))),

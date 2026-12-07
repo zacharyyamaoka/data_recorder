@@ -8,6 +8,13 @@ enabled = true
 grpc_port = 9877   # NOT Rerun's default 9876: a bare `rerun file.rrd` would stream into the live server (Zach, 21:00Z)
 web_port = 9090
 memory_limit = "1GiB"
+# One recorder front end, two streaming backends (2026-12-07): Rerun's web viewer on :9090 and a Foxglove WebSocket server on
+# ws://127.0.0.1:8765 (app.foxglove.dev: Open connection -> Foxglove WebSocket). Topics: /servo/state (joints, SI + _deg copies),
+# /devices/<camera>/image/real (CompressedImage), /events (Log). Drop "foxglove" to turn it off.
+backends = ["rerun", "foxglove"]
+foxglove_port = 8765
+# Foxglove Remote Access: starts only when a device token exists (FOXGLOVE_DEVICE_TOKEN or ~/.config/foxglove/device_token, 600)
+foxglove_remote_access = true
 
 [ring]
 seconds = 300

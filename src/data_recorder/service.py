@@ -13,7 +13,7 @@ from typing import Any
 from data_recorder.config import Config
 from data_recorder.discovery import WRITE_PERIOD_S, build_discovery, write_discovery
 from data_recorder.recorder import Recorder
-from data_recorder.sinks import LiveSink, LowRateSink, RingSink
+from data_recorder.sinks import FoxgloveSink, LiveSink, LowRateSink, RingSink
 from data_recorder.tap import level_name
 from data_recorder.taps import JointStateFileTap, JpegFileTap, UdpTap
 from data_recorder.triggers import Event, first_match, trigger_reason
@@ -29,6 +29,7 @@ class Service:
         self.recorder: Recorder | None = None
         self.ring: RingSink | None = None
         self.live: LiveSink | None = None
+        self.foxglove: FoxgloveSink | None = None
         self.stats = {"dumps": 0, "dump_errors": 0, "discovery_errors": 0}
         self.last_error = ""
         self._taps: list[Any] = []
@@ -46,13 +47,25 @@ class Service:
         config = self.config
         self.ring = RingSink(config.ring.seconds)
         sinks: list[Any] = []
-        if config.live.enabled:
+        if config.live.enabled and "rerun" in config.live.backends:
             try:
                 self.live = LiveSink(config.live.grpc_port, config.live.web_port, config.live.memory_limit)
                 sinks.append(self.live)
             except Exception as error:  # noqa: BLE001
                 # WHY carry on: a port clash on the live view must not cost the flight recorder, which is the point.
                 self.last_error = f"live viewer unavailable: {error}"
+                print(f"data-recorder: {self.last_error}", file=sys.stderr)
+        # WHY a second sink on the same Recorder, not a second recorder: one front end, swappable backends (Zach, 12-07:
+        # "its just about enabling a different streaming backend... our data recorder front end is the same").
+        if config.live.enabled and "foxglove" in config.live.backends:
+            try:
+                self.foxglove = FoxgloveSink(config.live.foxglove_host, config.live.foxglove_port, name=config.rig,
+                                             remote_access=config.live.foxglove_remote_access)
+                sinks.append(self.foxglove)
+                print(f"data-recorder: Foxglove live on {self.foxglove.url} (remote access: {self.foxglove.remote_access})",
+                      file=sys.stderr)
+            except Exception as error:  # noqa: BLE001 - same reasoning as the Rerun view
+                self.last_error = f"foxglove live unavailable: {type(error).__name__}: {error}"
                 print(f"data-recorder: {self.last_error}", file=sys.stderr)
         sinks.append(self.ring)
         if config.lowrate.enabled:
@@ -209,9 +222,11 @@ class Service:
                 if hasattr(tap, "devices_seen"):
                     sources.update({device: tap.source for device in tap.devices_seen})
                     links.append(tap.status())
-            write_discovery(build_discovery(self.config, self.recorder.last_seen, time.time(),
-                                            getattr(self.live, "recording_id", None), sources=sources, links=links),
-                            self.config.output.discovery)
+            document = build_discovery(self.config, self.recorder.last_seen, time.time(),
+                                       getattr(self.live, "recording_id", None), sources=sources, links=links)
+            if self.foxglove is not None:  # robot-view --foxglove prints this; app.foxglove.dev opens `open`
+                document["foxglove"] = self.foxglove.status()
+            write_discovery(document, self.config.output.discovery)
         except Exception as error:  # noqa: BLE001
             self.stats["discovery_errors"] += 1
             self.last_error = f"discovery: {type(error).__name__}: {error}"
