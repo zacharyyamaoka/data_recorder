@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -146,63 +145,6 @@ def test_plans_pick_the_window_and_the_cursor(world):
     assert run.cursor == T0 + 900 and [i.id for i in run.runs] == ["R1"]
     at = robot_view.plan("arm", at=str(T0 + 4000), span="10m", live=False, specs=(spec,), runs=runs)
     assert (at.start, at.end, at.cursor) == (T0 + 3700, T0 + 4300, T0 + 4000)
-
-
-def test_route_targets_one_recording_and_the_viewer_reads_it_from_stdin(world, tmp_path):
-    spec, runs, _ = world
-    view = robot_view.plan("arm", last_fault=True, live=False, specs=(spec,), runs=runs)
-    live = catalog.LiveEndpoint("arm", "bench", "rerun+http://127.0.0.1:9877/proxy", "", 0.0, "LIVE-ID")
-    route, viewer = robot_view.commands(view, "LIVE-ID", [tmp_path / "a.rrd"], tmp_path / "l.rbl", "rerun", tmp_path / "h.rrd")
-    assert route[route.index("--recording-id") + 1] == "LIVE-ID" and route[-2:] == ["-o", str(tmp_path / "h.rrd")]
-    assert viewer[viewer.index("--bind") + 1] == "127.0.0.1" and "-" in viewer and viewer[-1] == str(tmp_path / "l.rbl")
-    with_live = robot_view.ViewPlan(**{**view.__dict__, "live": live})
-    assert robot_view.commands(with_live, "LIVE-ID", [], tmp_path / "l.rbl", "rerun", tmp_path / "h.rrd")[1][-1] == live.url
-
-
-def _rerun() -> str:
-    from data_recorder.viewer import rerun_binary
-
-    return rerun_binary()
-
-
-def _recorder_like_rrd(path: Path) -> None:
-    """A file shaped like a dump: a blueprint store (views) beside a recording store with data on `t` and `wall`."""
-    import rerun as rr
-    import rerun.blueprint as rrb
-
-    stream = rr.RecordingStream("data_recorder", recording_id="orig")
-    memory = stream.memory_recording()
-    stream.send_blueprint(rrb.Blueprint(rrb.TimeSeriesView(origin="/positions_deg", name="joints")))
-    for i in range(50):
-        stream.set_time("t", duration=i * 0.1)
-        stream.set_time("wall", timestamp=T0 + i * 0.1)
-        stream.log(f"/positions_deg/j{i % 5}/real", rr.Scalars(float(i)))
-    stream.flush()
-    path.write_bytes(memory.drain_as_bytes())
-
-
-def test_cleaned_files_route_into_one_recording_with_every_data_chunk(tmp_path, monkeypatch):
-    """The blueprint store is what made `rrd route --recording-id` panic and drop the tail chunks; cleaned, it exits 0."""
-    monkeypatch.setattr(catalog, "CACHE", tmp_path / "cache")
-    binary = _rerun()
-    sources = [tmp_path / "a.rrd", tmp_path / "b.rrd"]
-    for source in sources:
-        _recorder_like_rrd(source)
-        os.utime(source, (T0, T0))  # closed: its clean copy is cached
-    cleaned = [robot_view.clean(source, binary, tmp_path) for source in sources]
-    assert all(p.parent == tmp_path / "cache" / "clean" for p in cleaned)
-    out = tmp_path / "routed.rrd"
-    result = subprocess.run([binary, "rrd", "route", "--recording-id", "LIVE", *map(str, cleaned), "-o", str(out)], capture_output=True)
-    assert result.returncode == 0
-    printed = subprocess.run([binary, "rrd", "print", "-vv", str(out)], capture_output=True, text=True).stdout
-    data = [line for line in printed.splitlines() if line.startswith("Chunk(") and "/positions_deg/" in line]
-    view = [line for line in printed.splitlines() if line.startswith("Chunk(") and " - /view" in line]
-    assert data and not view
-    assert '"LIVE"' in printed and '"orig"' not in printed
-    assert "index_name: wall" in printed and "index_name: t\n" not in printed + "\n"
-    source_data = sum(1 for line in subprocess.run([binary, "rrd", "print", str(sources[0])], capture_output=True, text=True).stdout.splitlines()
-                      if line.startswith("Chunk(") and "/positions_deg/" in line)
-    assert len(data) == 2 * source_data
 
 
 ARCHIVE = Path("/archive/datasets/bam_rig/recorder/dumps/index.jsonl")

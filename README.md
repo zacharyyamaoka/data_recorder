@@ -81,12 +81,14 @@ scroll left into history, the cursor's right end is live. `robot-view` alone lis
   one box core) onto the same entity paths the local CAN taps used, so live lines up with the Dec 3/4 history. `data-recorder status`
   says `via box cell-3lf70284` per board and prints the link (`live` / `joints stale` / `link down`). Arm phases arrive as coded events
   `arm.phase`, `session.start`, `session.end`. Off: `enabled = false` in that tap's table.
-- **How the one timeline works** (`data_recorder/robot_view.py` says why each step): the window's files have their blueprint and
-  per-file `t` stripped, then `rerun rrd route --recording-id <the live recording's id>` and `rrd merge` make them one store, which the
-  viewer reads on stdin while it also connects to the live proxy. Same recording id = Rerun merges them. Then the view's layout (the
-  recorder's cell layout + a `run` tab, plots that follow the cursor) is made active and the cursor is put on the moment.
-- A busy low-rate hour (~400 MB, mostly camera frames) streams into the viewer at ~30 s of data per second; the hour nearest the
-  cursor is loaded first. Long idle segments are cut into hours once and cached under `~/.cache/robot-view/clean` (12 GiB cap).
+- **How the one timeline works** (`data_recorder/robot_view.py` says why each step): the viewer opens FIRST (on live, with the view's
+  layout, in ~2 s); then each kept file's byte slices that the window meets (64 MB of whole messages, plus the 2 MB head with the
+  series' names) are compacted with `rerun rrd optimize`, cut to the window on `wall`, stripped of `t`/`log_time`, and streamed over
+  the viewer's own gRPC server into the live recording's id. Same recording id = Rerun merges them. A progress line at least every 5 s;
+  past a 1.5 GiB compaction budget or the free memory, the files farthest from the cursor are skipped with the reason.
+  `--no-history` opens live only. In live mode history joints are filed under the Body tab's `/robot/...` paths.
+- Compacted slices are cached for good under `~/.cache/robot-view/compact` (12 GiB cap; files only grow, so a slice never changes).
+  A low-rate log writes one chunk per sample (~0.5 GB per hour, ~16 MB once compacted), which is why compaction comes first.
 
 ## Record a run (run/1.1: one folder per run)
 

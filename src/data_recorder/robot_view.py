@@ -2,6 +2,7 @@
 
     robot-view                                 the robots the catalog knows (live? history from/to, dumps, runs, last fault)
     robot-view bam-arm                         live, with the last hour of kept history under it (same recording, `wall`)
+    robot-view bam-arm --no-history            live only, nothing loaded from the archive (the fastest way to see the arm)
     robot-view bam-arm --at "2026-12-04 08:00" ±15 min of history around that moment, live attached after it
     robot-view bam-arm --last-fault            the newest fault dump, ±2 min of low-rate log around it, live attached
     robot-view bam-arm --run 20261203T0459     a script run (its MCAP replayed on wall time) with everything kept around it
@@ -11,16 +12,19 @@
 
 How (Zach, 2026-12-07: "in the same timeline you can go live, or just go back to the previous history"):
   1. `catalog` picks the kept files for the window: low-rate segments, dumps, runs (Find).
-  2. `rerun rrd filter --drop-timeline t | rerun rrd route --recording-id <live id>` rewrites them, without decoding, into the
-     LIVE recording's id. Rerun's viewer merges everything with one recording id into one store, so the files and the live
-     gRPC stream become one recording: one `wall` timeline, history on the left, live growing on the right. `t` is dropped
-     because each file's `t` restarts at its own zero; `wall` is epoch everywhere (run/1.2's absolute time, the recorder's
-     wall).
+  2. The native viewer opens FIRST, bound to loopback on a free port (viewer.py WHY), detached, on the live proxy when the
+     recorder runs, with this view's layout (step 4). Then, in the foreground of `robot-view` with a progress line at least
+     every 5 s, each kept file is compacted (`rerun rrd optimize`, cached for closed files), cut to the window on `wall` and
+     streamed over the viewer's own gRPC server into the LIVE recording's id. Rerun's viewer merges everything with one
+     recording id into one store, so history and the live stream become one recording: one `wall` timeline, history on the
+     left, live growing on the right. `t` is dropped because each file's `t` restarts at its own zero; `wall` is epoch
+     everywhere (run/1.2's absolute time, the recorder's wall). `--no-history` skips this step.
   3. An overlay recording adds what only the catalog knows: a `run` and a `dump` lane under /stage, one event line per dump,
      run start/end and run event (/events/catalog), and each run's MCAP topics under /run/<topic> on wall time.
   4. The layout is data_recorder's cell blueprint (the live view's own: joints | devices | cameras, stage lanes, events), with
      a `run` tab when the window holds runs and the time panel on `wall`, saved as a .rbl beside the stream.
-  5. The native viewer opens bound to loopback on a free port (viewer.py WHY), detached, reading the routed stream on stdin.
+  5. Past a byte budget, or when compacting a file would not fit in free memory, the files farthest from the cursor are
+     skipped with a printed reason: a long span degrades to a shorter history, never to an OOM kill.
 
 WHY no viewer of our own: the brief and the house rule are off-the-shelf first. Rerun already merges sources by recording id
 and already has a live/following time panel; this module only chooses files and ids.
@@ -35,12 +39,14 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +62,6 @@ AFTERMATH_S = 5.0  # rigs/bam_arm.toml [ring] after_s: a fault dump is written t
 RUN_PAD_S = 60.0
 MAX_SESSIONS = 6  # box sessions converted into a view (nearest the cursor first); the rest stay lanes and moments
 BOX_STATUS_URL = "http://192.168.1.67/api/status"
-WARN_BYTES = 2 * 1024**3
 KEEP_VIEWS_S = 6 * 3600.0
 VIEWER_MEMORY = "16GB"  # WHY explicit: history + the live proxy replay (1 GiB) must both stay in the viewer
 SCOPE_BEFORE_S, SCOPE_AFTER_S = 240.0, 60.0  # each plot shows the cursor's last 4 min and next 1 min
@@ -97,9 +102,10 @@ class ViewPlan:
 
 def plan(robot: str, *, live: bool | None = None, at: str | None = None, run: str | None = None, last_fault: bool = False,
          between: Sequence[str] | None = None, span: str | None = None, now: float | None = None,
-         specs: Sequence[catalog.RobotSpec] = catalog.ROBOTS, runs: Sequence[dict] | None = None) -> ViewPlan:
+         specs: Sequence[catalog.RobotSpec] = catalog.ROBOTS, runs: Sequence[dict] | None = None, history: bool = True) -> ViewPlan:
     """Which window to show and which kept items fill it. Live is attached whenever the robot's recorder is running (the
-    timeline is one: an old window scrolls forward into live), unless `live=False`."""
+    timeline is one: an old window scrolls forward into live), unless `live=False`. `history=False` (live only) skips the
+    catalog: the plan carries no items."""
     now = time.time() if now is None else now
     endpoint = catalog.live(robot, specs) if live is not False else None
     if run:
@@ -133,7 +139,7 @@ def plan(robot: str, *, live: bool | None = None, at: str | None = None, run: st
         start, end = now - parse_span(span or DEFAULT_SPAN), now
         focus, mode, title = (start, end), "live", "live" if endpoint else "latest (recorder not running)"
         cursor = None if endpoint else end
-    items = catalog.timeline(robot, start, end, specs=specs, runs=runs)
+    items = catalog.timeline(robot, start, end, specs=specs, runs=runs) if history else []
     return ViewPlan(robot, mode, start, end, focus, tuple(items), endpoint, f"{robot} · {title}", cursor)
 
 
@@ -287,6 +293,30 @@ def _live_tabs(spec: catalog.RobotSpec) -> Any:
     return live_tabs_layout(config)(tuple(JOINT_LABELS), {device.name: () for device in config.devices}, cameras, ())
 
 
+def body_renames(view: ViewPlan) -> dict[str, str]:
+    """Low-rate joint paths -> the four tabs' Body paths, in live mode with the recorder's `live_tabs` layout; else {}.
+
+    WHY: the Body tab plots `/robot/<part path>/position|velocity/real`, which mind_feed.py logs from the LIVE joints only;
+    the low-rate log keeps the same joints, in the same degrees, under `/positions_deg/<joint>/real`. Filed under the Body's
+    paths, history shows in the Body plots instead of under entities no tab draws (seen 2026-12-07: empty Body plots)."""
+    spec = catalog.spec(view.robot)
+    if view.mode != "live" or spec.rig is None or not Path(spec.rig).exists():
+        return {}
+    from data_recorder.config import load_config
+
+    if load_config(spec.rig).live.layout != "live_tabs":
+        return {}
+    from data_recorder import mind_feed, rerun_layouts
+    from data_recorder.schema import JOINT_FIELDS, path_part
+
+    body = rerun_layouts.body_parts(mind_feed.LIGHT_URDF)
+    renames = {}
+    for joint, part in body.joint_paths.items():
+        renames[f"/{JOINT_FIELDS['positions']}/{path_part(joint)}/{rerun_layouts.DOMAIN}"] = rerun_layouts.robot_signal_path(part, "position")
+        renames[f"/{JOINT_FIELDS['velocities']}/{path_part(joint)}/{rerun_layouts.DOMAIN}"] = rerun_layouts.robot_signal_path(part, "velocity")
+    return renames
+
+
 def blueprint(view: ViewPlan, spec: catalog.RobotSpec) -> Any:
     """data_recorder's cell layout (the live view's own) for this robot's joints, devices and cameras, plus a `run` tab and
     the lanes the overlay adds, with the time panel on `wall`: following live, or paused on the focus span."""
@@ -344,99 +374,366 @@ def _rig_layout(spec: catalog.RobotSpec) -> tuple[list[str], list[str]]:
     return devices, cameras
 
 
-# ---------------------------------------------------------------- opening it
+# ---------------------------------------------------------------- opening it: live first, history streamed in after
+#
+# WHY live first (Zach, 2026-12-07 16:25: "nothing comes up"): the viewer used to open only after the window's kept files were
+# cleaned, routed and merged (`rrd merge` at 3.7 GB RSS for a 10 min span, 1.5-5 min of silence on a 5 GB-free machine, OOM
+# killed for the default span). Now the window opens on the live recording (or empty, in a history mode) within seconds, and
+# history follows into the SAME recording id over the viewer's own gRPC server, file by file, with a progress line each.
+
+COMPACT_CACHE_BYTES = 12 * 1024**3
+HISTORY_BUDGET_BYTES = int(1.5 * 1024**3)  # raw bytes one view may compact; the slices farthest from the cursor past it are skipped
+MEMORY_RESERVE_BYTES = int(1.5 * 1024**3)  # left free for the viewer and the peers while compacting
+# WHY 0.8: `rerun rrd optimize` peak RSS measured 2026-12-07: 206 MB on a 482 MB low-rate log (scalars only), 326 MB on a
+# 446 MB one with camera frames; 0.8 x the input covers both with margin
+COMPACT_RSS_PER_BYTE = 0.8
+SLICE_BYTES = 64 * 2**20  # a kept file is compacted in byte slices of whole messages, only those the window needs
+HEAD_BYTES = 2 * 2**20  # the first slice: the series' static names and colours are logged when they first appear
+SLICE_MARGIN_S = 120.0  # a slice's time range is estimated from its first timed chunk; this much slack either side
+DROP_TIMELINES = ("t", "log_time")  # `t` restarts at each file's zero; `log_time` made the viewer show "529 s latency"
+DROP_ENTITY_ROOTS = ("/__properties",)  # a file's recording properties must not overwrite the live recording's
+PROGRESS_S = 5.0  # never silent for longer than this while history is prepared
+MAX_COMPACTIONS = 3  # rrd optimize processes at once (each <= ~0.1 GB on a slice), fewer when free memory says so
+RRD_HEADER = 12  # "RRF2" + version + options; then messages framed as (kind: u64, length: u64, payload)
+_FRAME = struct.Struct("<QQ")
+_MESSAGE_KINDS = (1, 2, 3)  # SetStoreInfo, ArrowMsg, BlueprintActivationCommand; anything else is the end (footer)
 
 
 @dataclasses.dataclass
 class Opened:
     viewer: subprocess.Popen
-    pipeline: list[subprocess.Popen]
+    pipeline: list[subprocess.Popen]  # kept for callers that stop it (always empty since history is streamed)
     server: str
-    recording_id: str
+    recording_id: str | None
     log: Path
+    history: HistoryResult | None = None
 
 
-def build(view: ViewPlan, workdir: Path) -> tuple[str, Path, Path]:
-    """The recording id, the overlay .rrd and the blueprint .rbl for `view`, written into `workdir`."""
-    workdir.mkdir(parents=True, exist_ok=True)
-    rid = recording_id(view)
-    overlay = write_overlay(view, workdir / "overlay.rrd")
-    layout = workdir / "layout.rbl"
-    blueprint(view, catalog.spec(view.robot)).save(APPLICATION_ID, str(layout))
-    return rid, overlay, layout
+@dataclasses.dataclass(frozen=True)
+class Slice:
+    """Whole messages [start, end) of a kept .rrd, with the wall time of its first timed chunk (None: not known)."""
+
+    path: Path
+    start: int
+    end: int
+    first_wall: float | None = None
+    head: bool = False
+
+    @property
+    def bytes(self) -> int:
+        return self.end - self.start
+
+    @property
+    def target(self) -> Path:
+        return _slice_folder(self.path) / f"{self.start}-{self.end}.rrd"
+
+    @property
+    def cached(self) -> bool:
+        return self.target.exists()
 
 
-# where a blueprint store keeps its views and panels (never data paths). WHY the panels (2026-12-07): the four-tab live layout
-# sets the blueprint, selection and time panels; a lowrate segment holding it kept those chunks through clean() and
-# `rrd route` panicked on it (exit 102), so robot-view could not open live.
-BLUEPRINT_ROOTS = ("/view", "/container", "/viewport", "/time_panel", "/selection_panel", "/blueprint_panel", "/top_panel")
-CLEAN_CACHE_BYTES = 12 * 1024**3
+@dataclasses.dataclass(frozen=True)
+class HistoryPlan:
+    """What one view loads: kept files (nearest the cursor first) with the slices of each that the window needs, box
+    sessions, and what it skips, with why."""
+
+    files: tuple[Item, ...]
+    slices: tuple[tuple[Slice, ...], ...]
+    sessions: tuple[Item, ...]
+    skipped: tuple[tuple[Item, str], ...]
+
+    @property
+    def bytes(self) -> int:
+        return sum(piece.bytes for pieces in self.slices for piece in pieces)
+
+    @property
+    def to_compact(self) -> list[Slice]:
+        return [piece for pieces in self.slices for piece in pieces if not piece.cached]
 
 
-def blueprint_entities(path: Path, binary: str) -> list[str]:
-    """The blueprint entity paths in an .rrd (its views, containers, viewport), read with `rerun rrd print`."""
-    result = subprocess.run([binary, "rrd", "print", str(path)], capture_output=True, text=True)
-    found = set()
-    for line in result.stdout.splitlines():
-        if line.startswith("Chunk(") and " - /" in line:
-            entity = line.split(" - ", 1)[1].split(" ", 1)[0]
-            if entity.startswith(BLUEPRINT_ROOTS):
-                found.add(entity)
-    return sorted(found)
+@dataclasses.dataclass
+class HistoryResult:
+    loaded: list[Item]
+    skipped: list[tuple[Item, str]]
+    covered_s: float
+    window_s: float
+    seconds: float
 
 
-def clean(path: Path, binary: str, workdir: Path) -> Path:
-    """`path` without its blueprint and its per-file `t` timeline, ready to route. A closed file's clean copy is cached
-    (by name, size and mtime) so the next view of the same hour is instant; one still being written goes to `workdir`.
+def _distance(item: Item, focus: float) -> float:
+    return 0.0 if item.start <= focus <= item.end else min(abs(item.start - focus), abs(item.end - focus))
 
-    WHY strip the blueprint: `rrd route --recording-id` also renames each file's BLUEPRINT store to that id, and Rerun 0.40's
-    writer then panics while closing the stream (`assertion left == right ... chunk_.. != chunk_..`), dropping the last
-    chunks it held: a dump lost its final three (aftermath) chunks, a lowrate + dump route lost more (measured 2026-12-07).
-    Without blueprint stores the route exits 0 and every data chunk arrives. Our own layout is sent separately anyway."""
-    stat = path.stat()
-    closed = time.time() - stat.st_mtime > 120
-    folder = catalog.CACHE / "clean" if closed else workdir / "clean"
+
+def _mem_available() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 4 * 1024**3
+
+
+def _slice_folder(path: Path) -> Path:
+    """One cache folder per kept file. WHY keyed by name and first bytes, not size/mtime: kept files only ever grow (the
+    recorder appends), so a slice of whole messages already written never changes and stays valid while the file grows."""
+    with path.open("rb") as handle:
+        identity = hashlib.sha1(handle.read(4096)).hexdigest()[:10]
+    return catalog.CACHE / "compact" / f"{path.stem}-{identity}"
+
+
+def _scan(path: Path) -> dict[str, Any]:
+    """The file's message index, extended from where the last view stopped: the slice cuts, the end of the last whole
+    message, and the store-info messages (the prelude every slice needs to decode on its own)."""
+    folder = _slice_folder(path)
+    index_path = folder / "index.json"
+    try:
+        index = json.loads(index_path.read_text())
+    except (OSError, ValueError):
+        index = {"cuts": [RRD_HEADER], "scanned": RRD_HEADER, "prelude": "", "walls": {}}
+    if index["scanned"] > path.stat().st_size:
+        index = {"cuts": [RRD_HEADER], "scanned": RRD_HEADER, "prelude": "", "walls": {}}  # rewritten, not appended
+    prelude = bytearray.fromhex(index["prelude"])
+    cuts, offset, size = index["cuts"], index["scanned"], path.stat().st_size
+    # WHY buffered blocks, not mmap or a read per message: only the 16-byte frames are needed, and an mmap of a 0.6 GB file
+    # counted its pages in this process's RSS (629 MB peak, measured 2026-12-07)
+    with path.open("rb", buffering=0) as handle:
+        block, base = b"", offset
+        while True:
+            at = offset - base
+            if at + _FRAME.size > len(block):
+                if offset + _FRAME.size > size:
+                    break
+                handle.seek(offset)
+                block, base, at = handle.read(8 * 2**20), offset, 0
+                if len(block) < _FRAME.size:
+                    break
+            kind, length = _FRAME.unpack_from(block, at)
+            if kind not in _MESSAGE_KINDS or offset + _FRAME.size + length > size:
+                break  # the footer of a closed file, or the message the recorder is writing right now
+            if kind == 1:
+                handle.seek(offset)
+                prelude += handle.read(_FRAME.size + length)
+                block, base = b"", offset  # the handle moved: refill at the next frame
+            if offset - cuts[-1] >= (HEAD_BYTES if len(cuts) == 1 else SLICE_BYTES):
+                cuts.append(offset)
+            offset += _FRAME.size + length
+    index.update(cuts=cuts, scanned=offset, prelude=prelude.hex())
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"{path.stem}-{stat.st_size}-{int(stat.st_mtime)}.rrd"
+    temp = index_path.with_suffix(".tmp")
+    temp.write_text(json.dumps(index))
+    os.replace(temp, index_path)
+    return index
+
+
+def _slice_bytes(path: Path, prelude: bytes, start: int, end: int) -> bytes:
+    """A stand-alone .rrd of messages [start, end): the file's header, its store infos, then those messages."""
+    with path.open("rb") as handle:
+        header = handle.read(RRD_HEADER)
+        handle.seek(start)
+        return header + prelude + handle.read(end - start)
+
+
+def _first_wall(path: Path, prelude: bytes, start: int, end: int) -> float | None:
+    """The wall time of the first timed chunk in [start, end), read from its first ~256 KB only."""
+    import warnings
+
+    from rerun.chunk import RrdReader
+
+    with path.open("rb") as handle:
+        handle.seek(start)
+        block = handle.read(min(end - start, 256 * 1024))
+    whole, offset = bytearray(), 0
+    while offset + _FRAME.size <= len(block):
+        _kind, length = _FRAME.unpack_from(block, offset)
+        if offset + _FRAME.size + length > len(block):
+            break
+        whole += block[offset:offset + _FRAME.size + length]
+        offset += _FRAME.size + length
+    with tempfile.NamedTemporaryFile(suffix=".rrd") as probe:
+        probe.write(_slice_bytes(path, prelude, 0, 0) + bytes(whole))
+        probe.flush()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for chunk in RrdReader(probe.name).stream():
+                    if not chunk.is_static and "wall" in chunk.timeline_names:
+                        walls = chunk.to_record_batch().column("wall").cast("int64").to_pylist()
+                        found = [w for w in walls if w is not None]
+                        if found:
+                            return min(found) / 1e9
+        except Exception:  # noqa: BLE001 - unknown: the slice is taken (conservative)
+            return None
+    return None
+
+
+def window_slices(path: Path, start: float, end: float) -> tuple[Slice, ...]:
+    """The slices of `path` the window [start, end] needs: the head (static names and colours) and every slice whose time
+    range, estimated from first timed chunks (the recorder appends in time order), meets the window +- SLICE_MARGIN_S.
+
+    WHY slices (2026-12-07): a 10 min window of a 50 min, 480 MB low-rate log needs ~1/5 of its bytes; compacting the whole
+    file took 12-24 s, compacting only the slices the window meets takes a few seconds, and each slice is cached for good."""
+    index = _scan(path)
+    prelude = bytes.fromhex(index["prelude"])
+    bounds = [*index["cuts"], index["scanned"]]
+    pieces = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1) if bounds[i + 1] > bounds[i]]
+    walls: dict[str, float | None] = index.setdefault("walls", {})
+    firsts = []
+    for low, high in pieces:
+        key = str(low)
+        if key not in walls or walls[key] is None:
+            walls[key] = _first_wall(path, prelude, low, high)
+        firsts.append(walls[key])
+    folder = _slice_folder(path)
+    (folder / "index.json").write_text(json.dumps(index))
+    taken = []
+    for i, (low, high) in enumerate(pieces):
+        first = firsts[i]
+        following = next((w for w in firsts[i + 1:] if w is not None), None)
+        head = i == 0
+        meets = first is None or (first <= end + SLICE_MARGIN_S and (following is None or following >= start - SLICE_MARGIN_S))
+        if head or meets:
+            taken.append(Slice(path, low, high, first, head))
+    return tuple(taken)
+
+
+def history_plan(view: ViewPlan, *, budget: int = HISTORY_BUDGET_BYTES, available: int | None = None,
+                 slicer: Any = None) -> HistoryPlan:
+    """The kept files that overlap the window, nearest the cursor first, each with only the slices the window needs, within
+    a byte budget of slices still to compact and the free memory; the rest skipped with a reason, so a long span degrades
+    to a shorter history instead of being OOM-killed."""
+    slicer = slicer or window_slices
+    focus = view.cursor if view.cursor is not None else view.end
+    files = sorted((item for item in view.items if item.kind in ("lowrate", "dump") and item.path and item.path.exists()
+                    and item.overlaps(view.start, view.end)), key=lambda item: _distance(item, focus))
+    available = _mem_available() if available is None else available
+    take: list[Item] = []
+    slices: list[tuple[Slice, ...]] = []
+    skipped: list[tuple[Item, str]] = []
+    total = 0
+    for item in files:
+        try:
+            pieces = tuple(slicer(item.path, view.start, view.end))
+        except Exception as error:  # noqa: BLE001 - an unreadable file is skipped, the rest still load
+            skipped.append((item, f"cannot index it: {type(error).__name__}: {error}"))
+            continue
+        fresh = [piece for piece in pieces if not piece.cached]
+        cost = sum(piece.bytes for piece in fresh)
+        need = int(max((piece.bytes for piece in fresh), default=0) * COMPACT_RSS_PER_BYTE)
+        if cost and total + cost > budget:
+            done = covered(take, view.start, view.end)
+            skipped.append((item, f"over the {budget / 2**30:.1f} GiB history budget ({cost / 2**20:.0f} MB to compact; "
+                                  f"{_minutes(done)} nearer the cursor already taken)"))
+        elif need > available - MEMORY_RESERVE_BYTES:
+            skipped.append((item, f"compacting a {max(piece.bytes for piece in fresh) / 2**20:.0f} MB slice needs ~{need / 2**20:.0f} MB, "
+                                  f"only {max(0, available - MEMORY_RESERVE_BYTES) / 2**20:.0f} MB can be spared"))
+        else:
+            take.append(item)
+            slices.append(pieces)
+            total += cost
+    near = sorted(view.sessions, key=lambda item: _distance(item, focus))
+    return HistoryPlan(tuple(take), tuple(slices), tuple(near[:MAX_SESSIONS]), tuple(skipped))
+
+
+def covered(items: Sequence[Item], start: float, end: float) -> float:
+    """Seconds of [start, end] that `items` cover together (overlaps counted once)."""
+    spans = sorted((max(item.start, start), min(item.end, end)) for item in items if item.overlaps(start, end))
+    total, reach = 0.0, start
+    for low, high in spans:
+        low = max(low, reach)
+        if high > low:
+            total += high - low
+            reach = high
+    return total
+
+
+def _minutes(seconds: float) -> str:
+    return f"{seconds / 60:.0f} min" if seconds < 5400 else f"{seconds / 3600:.1f} h"
+
+
+def compact(piece: Slice, binary: str) -> Path:
+    """One slice compacted with `rerun rrd optimize` (stdin -> cache), once for good.
+
+    WHY: the low-rate log writes one chunk per sample (352 k chunks of ~1.2 KiB for 50 min, 1.6 KiB of each Arrow schema), so a
+    482 MB file holds ~16 MB once compacted (measured 2026-12-07); the old clean -> route -> merge of whole files took
+    minutes and 3.7 GB."""
+    target = piece.target
     if target.exists():
         os.utime(target)
         return target
-    drops = [arg for entity in blueprint_entities(path, binary) for arg in ("--drop-entity", entity)]
-    temp = target.with_suffix(".tmp")
-    result = subprocess.run([binary, "rrd", "filter", "--drop-timeline", "t", *drops, str(path), "-o", str(temp)],
-                            capture_output=True, text=True)
-    if result.returncode != 0:
-        temp.unlink(missing_ok=True)
-        raise RuntimeError(f"rerun rrd filter {path}: exit {result.returncode}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    prelude = bytes.fromhex(json.loads((target.parent / "index.json").read_text())["prelude"])
+    temp = target.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen([binary, "rrd", "optimize", "--continue-on-error", "-o", str(temp)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=errors)
+        try:
+            # WHY streamed in blocks: a slice held whole in this process cost 64 MB per running compaction
+            with piece.path.open("rb") as source:
+                process.stdin.write(_slice_bytes(piece.path, prelude, 0, 0))
+                source.seek(piece.start)
+                left = piece.bytes
+                while left > 0:
+                    block = source.read(min(left, 4 * 2**20))
+                    if not block:
+                        break
+                    process.stdin.write(block)
+                    left -= len(block)
+        except BrokenPipeError:
+            pass
+        finally:
+            process.stdin.close()
+            code = process.wait()
+        if code != 0:
+            temp.unlink(missing_ok=True)
+            errors.seek(0)
+            tail = re.sub(r"\x1b\[[0-9;]*m", "", errors.read().decode(errors="replace")).strip().splitlines()[-1:]
+            raise RuntimeError(f"rerun rrd optimize exited {code}: {tail}")
     os.replace(temp, target)
-    if closed:
-        _evict(folder)
+    _evict(catalog.CACHE / "compact")
     return target
 
 
-def hours(cleaned: Path, binary: str, start: float, end: float) -> list[tuple[float, float, Path]]:
-    """A cleaned, closed segment cut on `wall` at every whole hour, cached beside it: [(start, end, piece)].
+def window_chunks(path: Path, start: float, end: float, renames: Mapping[str, str] | None = None) -> Any:
+    """`path`'s recording store cut to [start, end] on `wall`, without `t`/`log_time` and recording properties, as a lazy
+    chunk stream. Only the first recording store is read, so a file's blueprint never reaches the viewer (it used to win the
+    layout fight, and it made `rrd route` panic)."""
+    import warnings
 
-    WHY: a low-rate segment stays open while the recorder idles, so one file can span days (lowrate_20261204T202720Z: 3 days,
-    407 MB, all but 250 KB of it in its first hour). Loading it whole for "the last hour" fed the viewer 400 MB it never
-    showed and took minutes on its stdin (measured 2026-12-07). `rrd split` cuts once; every later window takes its hours."""
-    folder = cleaned.with_suffix(".hours")
-    manifest = folder / "pieces.json"
-    if not manifest.exists():
-        folder.mkdir(parents=True, exist_ok=True)
-        first = math.floor(start / 3600.0) * 3600.0 + 3600.0
-        cuts = [first + 3600.0 * i for i in range(max(0, math.ceil((end - first) / 3600.0)))]
-        result = subprocess.run([binary, "rrd", "split", "-o", str(folder), "--timeline", "wall",
-                                 *[arg for cut in cuts for arg in ("-t", str(int(cut * 1e9)))], str(cleaned)],
-                                capture_output=True, text=True)
-        produced = sorted(folder.glob("*.rrd"))
-        if result.returncode != 0 or len(produced) != len(cuts) + 1:
-            return [(start, end, cleaned)]  # not cut: the whole cleaned file still answers the window
-        bounds = [start, *cuts, end]
-        rows = [{"start": bounds[i], "end": bounds[i + 1], "file": produced[i].name} for i in range(len(produced))]
-        manifest.write_text(json.dumps(rows))
-    rows = json.loads(manifest.read_text())
-    return [(row["start"], row["end"], folder / row["file"]) for row in rows]
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from rerun.chunk import Chunk, RrdReader
+
+    low, high = int(start * 1e9), int(end * 1e9)
+
+    renames = renames or {}
+
+    def keep(chunk: Any) -> list[Any]:
+        entity = str(chunk.entity_path)
+        if entity.startswith(DROP_ENTITY_ROOTS):
+            return []
+        if chunk.is_static:
+            return [] if entity in renames else [chunk]  # the renamed series keep the live feed's own names and colours
+        if "wall" not in chunk.timeline_names:
+            return []
+        batch = chunk.to_record_batch()
+        wall = batch.column("wall").cast(pa.int64())
+        inside = pc.and_(pc.greater_equal(wall, low), pc.less_equal(wall, high))
+        kept = pc.sum(inside).as_py() or 0
+        if kept == 0:
+            return []
+        if kept < batch.num_rows:
+            batch = batch.filter(inside)
+        dropped = [name for name in batch.schema.names if name in DROP_TIMELINES]
+        if dropped:
+            batch = batch.drop_columns(dropped)
+        chunks = Chunk.from_record_batch(batch)
+        return [piece.with_entity_path(renames[entity]) for piece in chunks] if entity in renames else chunks
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "RRD file has no footer": the recorder's still-open file; stream() reads it fine
+        reader = RrdReader(str(path))
+    return reader.stream().flat_map(keep)
 
 
 def session_recording(item: Item, cache: Path | None = None) -> Path | None:
@@ -459,102 +756,34 @@ def session_recording(item: Item, cache: Path | None = None) -> Path | None:
     return target
 
 
-def history_inputs(view: ViewPlan, binary: str, workdir: Path) -> list[Path]:
-    """The files to route for `view`: each kept file cleaned; a long closed low-rate segment only its hours in the window; the
-    MAX_SESSIONS box sessions nearest the cursor as their converted recordings."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    items = [item for item in view.items if item.kind in ("lowrate", "dump") and item.path and item.path.exists()]
-    focus = view.cursor if view.cursor is not None else view.end
-    near = sorted(view.sessions, key=lambda item: 0.0 if item.start <= focus <= item.end else min(abs(item.start - focus), abs(item.end - focus)))
-    for item in near[:MAX_SESSIONS]:
-        try:
-            recording = session_recording(item)
-        except Exception as error:  # noqa: BLE001 - one unreadable session must not cost the view
-            print(f"robot-view: session {item.id}: {type(error).__name__}: {error}", file=sys.stderr)
-            continue
-        if recording is not None:
-            items.append(dataclasses.replace(item, kind="session-recording", path=recording))
-
-    def one(item: Item) -> list[tuple[float, float, Path]]:
-        cleaned = clean(item.path, binary, workdir)
-        if item.kind != "lowrate" or cleaned.parent != catalog.CACHE / "clean" or item.end - item.start <= 5400.0:
-            return [(item.start, item.end, cleaned)]
-        return [(start, end, piece) for start, end, piece in hours(cleaned, binary, item.start, item.end)
-                if start <= view.end and end >= view.start]
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        pieces = [piece for found in pool.map(one, items) for piece in found]
-    # WHY nearest the cursor first: the viewer ingests a busy low-rate hour (camera frames) at ~30 s of data per second
-    # (measured 2026-12-07, the same from stdin or a gRPC proxy), so the moment asked for must not wait behind the rest
-    pieces.sort(key=lambda piece: 0.0 if piece[0] <= focus <= piece[1] else min(abs(piece[0] - focus), abs(piece[1] - focus)))
-    return [piece[2] for piece in pieces]
-
-
 def _evict(folder: Path) -> None:
-    """Keep the clean cache under CLEAN_CACHE_BYTES, newest use first; a cleaned file goes with its hours."""
-    files = sorted(folder.glob("*.rrd"), key=lambda f: f.stat().st_mtime, reverse=True)
+    """Keep the compacted cache under COMPACT_CACHE_BYTES, newest use first."""
     total = 0
-    for file in files:
-        pieces = file.with_suffix(".hours")
-        parts = list(pieces.iterdir()) if pieces.is_dir() else []
-        total += file.stat().st_size + sum(part.stat().st_size for part in parts)
-        if total > CLEAN_CACHE_BYTES:
-            for part in parts:
-                part.unlink(missing_ok=True)
-            if parts or pieces.is_dir():
-                pieces.rmdir()
+    for file in sorted(folder.rglob("*.rrd"), key=lambda f: f.stat().st_mtime, reverse=True):
+        total += file.stat().st_size
+        if total > COMPACT_CACHE_BYTES:
             file.unlink(missing_ok=True)
 
 
-def commands(view: ViewPlan, rid: str, inputs: Sequence[Path], layout: Path, binary: str, history: Path) -> tuple[list[str], list[str]]:
-    """(route, viewer) argv. Route merges the cleaned files and the overlay into ONE stream with every store set to `rid`
-    and writes `history`; the viewer opens it, the layout and the live proxy.
-
-    Open_view then runs `rrd merge` over the routed file: route keeps one store header per input file, and a viewer that
-    already holds the live recording took only the FIRST input's data and dropped the rest (the overlay, a second
-    low-rate hour); merged, the history is one store and all of it arrives (measured 2026-12-07).
-
-    WHY a file on the viewer's stdin, not a pipe and not a path: reading a pipe it stopped after the first input's data,
-    and a path argument goes through the viewer's catalog, which files the recording under a new application id, so it
-    no longer merged with the live recording (both measured 2026-12-07). The same file on stdin does both right."""
-    route = [binary, "rrd", "route", "--recording-id", rid, "--application-id", APPLICATION_ID, *map(str, inputs), "-o", str(history)]
-    viewer = [binary, "--bind", "127.0.0.1", "--port", "auto", "--memory-limit", VIEWER_MEMORY, "-", str(layout)]  # stdin: `history`
+def viewer_argv(view: ViewPlan, layout: Path, binary: str) -> list[str]:
+    """The native viewer: loopback, a free port, our layout, and the live proxy when live is attached. No history on its
+    stdin: history is streamed into its own server once the window is up (open_view)."""
+    argv = [binary, "--bind", "127.0.0.1", "--port", "auto", "--memory-limit", VIEWER_MEMORY, str(layout)]
     if view.live is not None:
-        viewer.append(view.live.url)
-    return route, viewer
+        argv.append(view.live.url)
+    return argv
 
 
-def open_view(view: ViewPlan, *, workdir: Path | None = None, binary: str | None = None, confirm_s: float = 15.0,
-              extra_args: Sequence[str] = (), settle_s: float = 4.0) -> Opened:
-    """Write the routed history, start a NEW native viewer on it (+ live), detached (own session), confirm it listens,
-    then make this view's layout active and put the time cursor on the moment."""
-    from data_recorder.viewer import rerun_binary
-
-    binary = binary or rerun_binary()
-    workdir = workdir or _workdir(view)
-    rid, overlay, layout = build(view, workdir)
-    history = workdir / "history.rrd"
-    cleaned = history_inputs(view, binary, workdir)
-    route, viewer = commands(view, rid, [*cleaned, overlay], layout, binary, history)
-    merge = [binary, "rrd", "merge", route[route.index("-o") + 1], "-o", str(history)]
-    route[route.index("-o") + 1] = str(workdir / "routed.rrd")
-    merge[3] = str(workdir / "routed.rrd")
-    for argv in (route, merge):
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        if result.returncode != 0:
-            tail = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr).strip().splitlines()[-1:]
-            raise RuntimeError(f"rerun rrd {argv[2]} exited {result.returncode}: {tail}")
-    (workdir / "routed.rrd").unlink(missing_ok=True)
+def launch_viewer(view: ViewPlan, workdir: Path, binary: str, *, extra_args: Sequence[str] = (),
+                  confirm_s: float = 15.0) -> tuple[subprocess.Popen, str, Path]:
+    """Write the layout, start a NEW native viewer (detached, own session) and wait until its server listens."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    layout = workdir / "layout.rbl"
+    blueprint(view, catalog.spec(view.robot)).save(APPLICATION_ID, str(layout))
     log = workdir / "viewer.log"
-    with log.open("w") as handle, history.open("rb") as source:
-        process = subprocess.Popen([*viewer, *extra_args], stdin=source, stdout=handle, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
-    # WHY unlink now: the viewer holds the file open on its stdin, so its bytes live until it has read them; nothing else
-    # needs this copy (as big as the window's kept files), and the cache does not fill up with them
-    history.unlink(missing_ok=True)
-    for scratch in (workdir / "clean").glob("*.rrd"):
-        scratch.unlink(missing_ok=True)
+    with log.open("w") as handle:
+        process = subprocess.Popen([*viewer_argv(view, layout, binary), *extra_args], stdin=subprocess.DEVNULL, stdout=handle,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
     deadline = time.monotonic() + confirm_s
     server = "unconfirmed (still starting)"
     while time.monotonic() < deadline:
@@ -566,30 +795,147 @@ def open_view(view: ViewPlan, *, workdir: Path | None = None, binary: str | None
         if process.poll() is not None:
             raise RuntimeError(f"the viewer exited with {process.returncode} (log: {log})")
         time.sleep(0.1)
-    if server.startswith("127.0.0.1:"):
-        time.sleep(settle_s)
+    return process, server, log
+
+
+def load_history(view: ViewPlan, rid: str, server: str, *, binary: str, workdir: Path, say: Any = print,
+                 plan_: HistoryPlan | None = None) -> HistoryResult:
+    """Compact the slices the window needs (up to MAX_COMPACTIONS at once), cut each to the window and stream it into the
+    viewer's recording `rid` as soon as it is ready, with a line at least every PROGRESS_S."""
+    import rerun as rr
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    began = time.monotonic()
+    if plan_ is None:
+        files = [item for item in view.items if item.kind in ("lowrate", "dump") and item.path and item.path.exists()]
+        say(f"history: finding the slices of {len(files)} kept file{'s' if len(files) != 1 else ''} the window needs ...")
+        plan_ = history_plan(view)
+    skipped = list(plan_.skipped)
+    for item, reason in plan_.skipped:
+        say(f"history: skipping {item.path.name if item.path else item.id}: {reason}")
+    fresh = plan_.to_compact
+    jobs = len(plan_.files) + len(plan_.sessions)
+    say(f"history: preparing {len(plan_.files)} file{'s' if len(plan_.files) != 1 else ''}"
+        + (f" + {len(plan_.sessions)} box sessions" if plan_.sessions else "")
+        + f": {plan_.bytes / 2**20:.0f} MB of them meet the window, {sum(p.bytes for p in fresh) / 2**20:.0f} MB to compact "
+          f"({len(fresh)} slices; the rest cached) ...")
+    try:
+        renames = body_renames(view)
+    except Exception as error:  # noqa: BLE001 - history still loads, under its own paths
+        renames = {}
+        say(f"history: joints stay under /positions_deg (Body paths unknown: {type(error).__name__}: {error})")
+    stream = rr.RecordingStream(APPLICATION_ID, recording_id=rid, send_properties=False)
+    stream.connect_grpc(f"rerun+http://{server}/proxy")
+    loaded: list[Item] = []
+    try:
+        overlay = write_overlay(view, workdir / "overlay.rrd")
+        stream.send_chunks(window_chunks(overlay, view.start, view.end))
+        # WHY biggest first: the wait is the longest compaction, so it starts first; the memory gate counts every compaction
+        # that may run together
+        order = sorted(((item, piece) for item, pieces in zip(plan_.files, plan_.slices) for piece in pieces),
+                       key=lambda pair: (pair[1].cached, -pair[1].bytes))
+        needs = sorted((piece.bytes * COMPACT_RSS_PER_BYTE for piece in fresh), reverse=True)
+        spare = _mem_available() - MEMORY_RESERVE_BYTES
+        workers = max([1, *(k for k in range(1, MAX_COMPACTIONS + 1) if sum(needs[:k]) <= spare)])
+        left = {item.id: len(pieces) for item, pieces in zip(plan_.files, plan_.slices)}
+        failed: set[str] = set()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(compact, piece, binary): item for item, piece in order}
+            futures |= {pool.submit(session_recording, item): item for item in plan_.sessions}
+            pending = set(futures)
+            last_said = time.monotonic()
+            while pending:
+                done, pending = wait(pending, timeout=PROGRESS_S, return_when=FIRST_COMPLETED)
+                if time.monotonic() - last_said >= PROGRESS_S:
+                    say(f"history: still compacting ({time.monotonic() - began:.0f} s, {len(futures) - len(pending)} of "
+                        f"{len(futures)} pieces sent)")
+                    last_said = time.monotonic()
+                for future in done:
+                    item = futures[future]
+                    name = item.path.name if item.kind != "session" and item.path else f"session {item.id}"
+                    try:
+                        path = future.result()
+                        if path is not None:
+                            stream.send_chunks(window_chunks(path, view.start, view.end, renames))
+                    except Exception as error:  # noqa: BLE001 - one unreadable piece must not cost the rest
+                        if item.id not in failed:
+                            failed.add(item.id)
+                            skipped.append((item, f"{type(error).__name__}: {error}"))
+                            say(f"history: skipping {name}: {type(error).__name__}: {error}")
+                        continue
+                    if item.kind == "session":
+                        loaded.append(item)
+                        continue
+                    left[item.id] -= 1
+                    if left[item.id] == 0 and item.id not in failed:
+                        loaded.append(item)
+                        span = min(item.end, view.end) - max(item.start, view.start)
+                        say(f"history: {name}: {_minutes(span)} in the window, sent ({time.monotonic() - began:.0f} s)")
+                        last_said = time.monotonic()
+        stream.flush(timeout_sec=60.0)
+    finally:
+        stream.disconnect()
+    window = view.end - view.start
+    result = HistoryResult(loaded, skipped, covered([i for i in loaded if i.kind != "session"], view.start, view.end),
+                           window, time.monotonic() - began)
+    if loaded:
+        say(f"history: loaded {_minutes(result.covered_s)} of the {_minutes(window)} window ({len(loaded)} of {jobs} items) "
+            f"in {result.seconds:.0f} s" + (f"; skipped {len(skipped)} (above)" if skipped else ""))
+    else:
+        reason = "; ".join(sorted({r for _i, r in skipped})) or "nothing kept in the window"
+        say(f"history: skipped: {reason}")
+    return result
+
+
+def open_view(view: ViewPlan, *, workdir: Path | None = None, binary: str | None = None, confirm_s: float = 15.0,
+              extra_args: Sequence[str] = (), history: bool = True, say: Any = print) -> Opened:
+    """Open the viewer FIRST (on live when attached, with this view's layout), then stream the window's history into the
+    same recording, then place the time cursor (a history mode) or keep following live."""
+    from data_recorder.viewer import rerun_binary
+
+    began = time.monotonic()
+    binary = binary or rerun_binary()
+    workdir = workdir or _workdir(view)
+    process, server, log = launch_viewer(view, workdir, binary, extra_args=extra_args, confirm_s=confirm_s)
+    local = server.startswith("127.0.0.1:")
+    say(f"viewer open ({'live' if view.live else view.mode}) in {time.monotonic() - began:.1f} s: pid {process.pid}, server {server}")
+    rid = recording_id(view) if (history or view.live is not None) else None
+    if local and rid:
         send_layout(view, rid, server)
-    return Opened(process, [], server, rid, log)
+    if view.live is not None and local:
+        place_cursor(view, server)  # follow live now; history arriving later does not move it
+    opened = Opened(process, [], server, rid, log)
+    if history and local and rid:
+        opened.history = load_history(view, rid, server, binary=binary, workdir=workdir, say=say)
+        # WHY again in live mode: the cursor placed at open lands inside what the live proxy's replay held then and plays at
+        # 1x from there; with history in, "now" is put back under it (measured 2026-12-07: 10 min behind without this)
+        place_cursor(view, server)
+    elif history and not local:
+        say(f"history: skipped: the viewer's server did not confirm within {confirm_s:.0f} s (log: {log})")
+    return opened
 
 
 def send_layout(view: ViewPlan, rid: str, server: str) -> None:
-    """Make this view's layout the active one, sent to the viewer's own server AFTER the files and the live proxy had their
-    turn. WHY: every dump, low-rate segment and the live recorder carry the recorder's blueprint and activate it; whichever
-    arrives last wins, and the proxy's arrives last. Sent once here, ours wins until the live recorder re-sends its own
-    (it does when a new series appears)."""
+    """Make this view's layout the active one on the viewer's own server. WHY: the live recorder sends its blueprint through
+    the proxy and activates it; ours, sent after the viewer is up, wins until the recorder re-sends its own (it does when a
+    new series appears). History files' blueprints are never sent (window_chunks reads only the recording store)."""
     import rerun as rr
 
-    stream = rr.RecordingStream(APPLICATION_ID, recording_id=rid)
+    stream = rr.RecordingStream(APPLICATION_ID, recording_id=rid, send_properties=False)
     try:
         stream.connect_grpc(f"rerun+http://{server}/proxy")
         stream.send_blueprint(blueprint(view, catalog.spec(view.robot)), make_active=True, make_default=True)
         stream.flush(timeout_sec=5.0)
     finally:
         stream.disconnect()
+
+
+def place_cursor(view: ViewPlan, server: str, tries: int = 40) -> None:
+    """Follow live (cursor None) or put the time cursor on the view's moment."""
     from rerun.experimental import ViewerClient
 
     error: Exception | None = None
-    for _ in range(40):  # the history may still be loading: a recording with no timelines yet refuses a cursor
+    for _ in range(tries):  # a recording with no timelines yet refuses a cursor
         try:
             client = ViewerClient.connect(f"rerun+http://{server}/proxy")
             if view.cursor is None:
@@ -604,16 +950,15 @@ def send_layout(view: ViewPlan, rid: str, server: str) -> None:
 
 
 def _workdir(view: ViewPlan) -> Path:
-    """Under the cache, one folder per view. Views older than KEEP_VIEWS_S are removed first: each holds a copy of its
-    history (history.rrd, as big as the kept files it routed), which the viewer has read by then."""
+    """Under the cache, one folder per view (its layout, overlay, viewer log). Views older than KEEP_VIEWS_S are removed."""
+    import shutil
+
     root = catalog.CACHE / "views"
     root.mkdir(parents=True, exist_ok=True)
     for old in root.iterdir():
         try:
             if time.time() - old.stat().st_mtime > KEEP_VIEWS_S:
-                for child in old.iterdir():
-                    child.unlink()
-                old.rmdir()
+                shutil.rmtree(old)
         except OSError:
             pass
     key = hashlib.sha1(f"{view.robot}{view.start}{view.end}{time.time()}".encode()).hexdigest()[:8]
@@ -919,6 +1264,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--since", metavar="TIME", help="with --today: count from this moment instead of local midnight")
     parser.add_argument("--span", help=f"history length (--live: default {DEFAULT_SPAN}; --at: whole window, default {AROUND_SPAN})")
     parser.add_argument("--no-live", action="store_true", help="history only, even when the recorder is running")
+    parser.add_argument("--no-history", action="store_true", help="live only: open the viewer on the live recording, load no history")
     parser.add_argument("--find", action="store_true", help="print what the window holds (items and moments); open nothing")
     parser.add_argument("--json", action="store_true", help="with --find or no robot: JSON")
     parser.add_argument("--sims", action="store_true", help="list sim robots too")
@@ -931,7 +1277,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _plan_from(args: argparse.Namespace) -> ViewPlan:
     return plan(args.robot or "", live=False if args.no_live else None, at=args.at, run=args.run,
-                last_fault=args.last_fault, between=args.between, span=args.span)
+                last_fault=args.last_fault, between=args.between, span=args.span,
+                history=not getattr(args, "no_history", False))
 
 
 def argparse_view(argv: Sequence[str]) -> ViewPlan:
@@ -974,19 +1321,20 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(describe(view))
         return 0
+    if args.no_history and view.live is None:
+        print(f"robot-view: {view.robot}: --no-history needs the live recorder, and it is not running", file=sys.stderr)
+        return 1
     if not view.files and not view.runs and not view.sessions and view.live is None:
         print(f"robot-view: {view.robot}: nothing kept between {iso(view.start)} and {iso(view.end)}, and not live", file=sys.stderr)
         return 1
-    if view.bytes > WARN_BYTES:
-        print(f"robot-view: loading {view.bytes / 2**30:.1f} GiB of history (narrow it with --span)", file=sys.stderr)
-    print(describe(view, moments=False))
+    print(describe(view, moments=False), flush=True)
     try:
-        opened = open_view(view)
+        opened = open_view(view, history=not args.no_history, say=lambda text: print(text, flush=True))
     except RuntimeError as error:
         print(f"robot-view: {error}", file=sys.stderr)
         return 1
-    print(f"viewer opened: pid {opened.viewer.pid}, its own server on {opened.server}, recording {opened.recording_id}"
-          f"{' (history + live)' if view.live else ''}; log {opened.log}")
+    print(f"viewer: pid {opened.viewer.pid}, its own server on {opened.server}, recording {opened.recording_id}"
+          f"{' (live' + (' + history)' if opened.history and opened.history.loaded else ')') if view.live else ''}; log {opened.log}")
     return 0
 
 
