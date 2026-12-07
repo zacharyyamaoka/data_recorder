@@ -1,0 +1,31 @@
+# The live view's "mind" sidecar beside data-recorder.service: what the arm's program is doing (Mind tab), whether every
+# sensor and actuator streams (Hardware), who talks to whom (System), and the composed robot layout on live joints (Body).
+# NOT enabled by default. Install (once):
+#   ln -sf /home/bam/data_recorder/systemd/data-recorder-mind.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user enable --now data-recorder-mind.service
+# Stop / disable: systemctl --user disable --now data-recorder-mind.service
+#
+# Read-only on the box: one SSH session (nice 19, idle I/O) tailing the newest run folder and joints.json (<= 5 Hz), and
+# GET /api/status at 0.5 Hz. It writes only to this machine's recorder (UDP 127.0.0.1:47800) and live Rerun recording.
+#
+# WHY robot_dashboards' venv: the Body tab IS robot_dashboards' composed robot layout (robot_viewer.layout.compose), and
+# robot_dashboards depends on data_recorder (so data_recorder cannot depend back on it). That venv already has data_recorder
+# installed editable from this checkout, Rerun 0.40.0 and robot_msg_viz. In data_recorder's own venv the feed still runs,
+# with Body falling back to the recorder's own joint plots.
+# Once docs/patches/service-live-tabs.patch is applied (the recorder sends the four tabs itself), add --no-blueprint.
+[Unit]
+Description=data_recorder mind feed: Body · Mind · Hardware · System for the live arm view
+After=data-recorder.service
+
+[Service]
+ExecStart=/home/bam/bam_ws/src/core/robot_dashboards/.venv/bin/python -m data_recorder.mind_feed --config /home/bam/data_recorder/rigs/bam_arm.toml
+Restart=on-failure
+RestartSec=10
+# WHY these weights: a viewer's side channel; the rig's powered units run at CPUWeight=2000 and always win.
+Nice=15
+CPUWeight=10
+IOWeight=10
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target

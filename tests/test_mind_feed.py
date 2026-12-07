@@ -1,0 +1,418 @@
+"""The mind feed: tree status derivation replayed over REAL run folders, the box loop run locally, the health and system
+models' truthfulness, and the replay path end to end.
+
+Fixtures (tests/fixtures/mind, copied unchanged from the rig):
+- pick_loop_full_arm_repick_real_20261205T052530Z/tree_events.jsonl: a real bt session (PickLoopSequential, python engine,
+  10 cycles, 0 picks, every attempt missed), from /home/bam/bam_rig_runs/box.
+- pick_loop_full_arm_repick_real_20261207T175311Z/attempts.jsonl: a real v1 session (looks refused NOTHING ADMISSIBLE, one
+  attempt that missed at the close), from /archive/datasets/bam_rig/minipc/runs.
+- PickLoopSequential.describe.json: robot_bt's describe() of the tree from the armhold-next69 pin (robot_skills f0118e8).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from data_recorder import cell_state, mind_feed, mind_state
+from data_recorder.mind_state import FAILURE, IDLE, RUNNING, SUCCESS, Observation
+
+FIXTURES = Path(__file__).parent / "fixtures" / "mind"
+BT_FOLDER = FIXTURES / "pick_loop_full_arm_repick_real_20261205T052530Z"
+V1_FOLDER = FIXTURES / "pick_loop_full_arm_repick_real_20261207T175311Z"
+
+
+@pytest.fixture(scope="module")
+def bt_tree() -> mind_state.TreeNode:
+    return mind_state.tree_from_description(json.loads((FIXTURES / "PickLoopSequential.describe.json").read_text()))
+
+
+@pytest.fixture(scope="module")
+def bt_observations() -> list[Observation]:
+    return mind_feed.folder_observations(BT_FOLDER)
+
+
+def by_label(snapshot: mind_state.MindSnapshot) -> dict[str, str]:
+    """Lane node label -> status (the labels are unique among the lane nodes of both trees)."""
+    return {node.label: snapshot.statuses[node.node_id] for _, node in mind_state.lane_nodes(snapshot.tree)}
+
+
+def first_index(observations: list[Observation], predicate) -> int:
+    return next(i for i, o in enumerate(observations) if predicate(o.record))
+
+
+# ── the bt tree ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_the_real_tree_collapses_to_a_readable_size(bt_tree):
+    nodes = list(bt_tree.walk())
+    assert bt_tree.label == "PickLoopSequential"
+    assert 60 <= len(nodes) <= 120  # 511 expanded
+    lanes = [node.label for _, node in mind_state.lane_nodes(bt_tree)]
+    assert lanes[:5] == ["GetGrasp", "GoToReady", "RefreshProposals", "SearchBelt", "ChooseGrasp"]
+    assert {"PlanGraspMotion", "BuildWaypoints", "GenerateJointTrajectory", "PlanContingencies", "ExecuteGraspMotion",
+            "Recover", "WindDown"} <= set(lanes)
+    refresh = next(node for _, node in mind_state.lane_nodes(bt_tree) if node.label == "RefreshProposals")
+    assert "DetectGrasps" in refresh.hidden  # a collapsed subtree answers to the leaves below it
+
+
+def test_bt_statuses_replayed_over_the_real_052530Z_session(bt_tree, bt_observations):
+    events = bt_observations
+    contingencies = first_index(events, lambda r: (r.get("fields") or {}).get("leaf") == "PlanContingencies")
+    snapshot = mind_feed.derive("bt", {"bt": bt_tree}, events[: contingencies + 1], [])
+    status = by_label(snapshot)
+    # every leaf that reported is done, their subtrees too; what has not run yet is idle, never green
+    assert status["GoToReady"] == status["RefreshProposals"] == status["ChooseGrasp"] == SUCCESS
+    assert status["BuildWaypoints"] == status["GenerateJointTrajectory"] == status["PlanContingencies"] == SUCCESS
+    assert status["GetGrasp"] == SUCCESS and status["PlanGraspMotion"] == RUNNING
+    assert status["ExecuteGraspMotion"] == status["Recover"] == status["WindDown"] == status["SearchBelt"] == IDLE
+    assert snapshot.statuses[bt_tree.node_id] == RUNNING  # the root runs while any leaf reports
+    assert snapshot.label(snapshot.next_id) == "ExecuteGraspMotion" and not snapshot.now_running
+    assert "next in the tree: ExecuteGraspMotion" in mind_state.headline(snapshot, snapshot.since_wall + 3)
+
+    activated = first_index(events, lambda r: r.get("kind") == "jtc" and str(r.get("name")).startswith("pick")
+                            and r.get("event") == "activated")
+    snapshot = mind_feed.derive("bt", {"bt": bt_tree}, events[: activated + 1], [])
+    assert by_label(snapshot)["ExecuteGraspMotion"] == RUNNING and snapshot.now_running
+    assert by_label(snapshot)["PlanGraspMotion"] == SUCCESS  # the tree moved past it
+
+    missed = first_index(events, lambda r: r.get("kind") == "decision" and r.get("result") == "fail")
+    snapshot = mind_feed.derive("bt", {"bt": bt_tree}, events[: missed + 1], [])
+    assert by_label(snapshot)["ExecuteGraspMotion"] == FAILURE
+    assert "decision fail" in snapshot.reason and "pick 182-look1" in snapshot.reason
+
+    # cycle 2: the loop comes round to PlanReady; everything after it in tree order is idle again
+    second_ready = [i for i, o in enumerate(events) if (o.record.get("fields") or {}).get("leaf") == "PlanReady"][1]
+    snapshot = mind_feed.derive("bt", {"bt": bt_tree}, events[: second_ready + 1], [])
+    status = by_label(snapshot)
+    assert status["GoToReady"] == SUCCESS and snapshot.cycle == 2
+    for later in ("ChooseGrasp", "PlanGraspMotion", "BuildWaypoints", "PlanContingencies", "ExecuteGraspMotion"):
+        assert status[later] == IDLE, later
+
+
+def test_bt_whole_session_ends_as_the_loop_reported(bt_tree, bt_observations):
+    snapshot = mind_feed.derive("bt", {"bt": bt_tree}, bt_observations, [])
+    assert snapshot.cycle == 10  # tree_route.json: 10 attempts
+    assert snapshot.statuses[bt_tree.node_id] == FAILURE  # ended by a stop ("10 cycles") with 0 picks: not SUCCESS
+    assert snapshot.reason == "loop finished: 10 cycles, 0 picks"
+    assert RUNNING not in by_label(snapshot).values()  # a finished loop leaves nothing running
+    assert by_label(snapshot)["Recover"] == IDLE  # no fault in this session: Recover never ran
+
+
+def test_a_node_is_never_green_before_its_own_event(bt_tree, bt_observations):
+    """Replay line by line: a lane node is SUCCESS only once an event named it (or a leaf below it) at or before then."""
+    lanes = {node.node_id: node for _, node in mind_state.lane_nodes(bt_tree)}
+    named: set[str] = set()
+    for index, observation in enumerate(bt_observations):
+        record = observation.record
+        named |= {str((record.get("fields") or {}).get("leaf") or ""), str(record.get("name") or "").split("-")[0]}
+        snapshot = mind_feed.derive("bt", {"bt": bt_tree}, bt_observations[: index + 1], [])
+        for node_id, node in lanes.items():
+            if snapshot.statuses[node_id] == SUCCESS:
+                below = {n.tag for n in node.walk()} | {n.label for n in node.walk()} | set(node.hidden)
+                plays = {"ready": "GoToReady", "pick": "ExecuteGraspMotion"}
+                assert below & ({*named} | {plays[p] for p in named if p in plays}), (index, node.label)
+
+
+def test_no_lines_means_nothing_reported(bt_tree):
+    snapshot = mind_feed.derive("bt", {"bt": bt_tree}, [], [])
+    assert set(snapshot.statuses.values()) == {IDLE} and snapshot.now_id is None
+    assert "no step reported yet" in mind_state.headline(snapshot, time.time())
+
+
+# ── v1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def v1_observations() -> list[Observation]:
+    lines = mind_feed.folder_observations(V1_FOLDER)
+    start = lines[0].wall
+    phases = [Observation(start - 60, "phase", {"phase": "session 480: planning"}),
+              Observation(start - 30, "phase", {"phase": "session 480: seed -0.18,0.03 (graspable belt_items_unknown)"}),
+              Observation(start - 20, "phase", {"phase": "session 480: hand-over hold -> pick (rated25)"})]
+    return phases + lines
+
+
+def test_v1_steps_replayed_over_a_real_session():
+    observations = v1_observations()
+    snapshot = mind_state.derive_v1(observations[:3])
+    assert snapshot.statuses["plan"] == SUCCESS and snapshot.statuses["hand_over"] == SUCCESS
+    assert snapshot.statuses["look"] == IDLE and snapshot.session == "480"
+
+    first_look = 4  # three phases, then the first j1_tracking (stage look)
+    snapshot = mind_state.derive_v1(observations[:first_look])
+    assert snapshot.statuses["look"] == RUNNING and snapshot.now_running and snapshot.cycle == 1
+
+    refused = mind_state.derive_v1(observations[: first_look + 1])
+    assert refused.statuses["look"] == SUCCESS and refused.statuses["choose"] == FAILURE
+    assert refused.reason.startswith("nothing admissible: ") and refused.reason.endswith("]")
+    assert "choose a grasp: failed" in mind_state.headline(refused, refused.since_wall + 2)
+
+    attempt = next(i for i, o in enumerate(observations) if "stage_failed" in o.record)
+    snapshot = mind_state.derive_v1(observations[: attempt + 1])
+    assert observations[attempt].record["stage_failed"] == "close"
+    assert [snapshot.statuses[s] for s in ("choose", "hover", "descend", "close", "lift", "drop")] == \
+        [SUCCESS, SUCCESS, SUCCESS, FAILURE, IDLE, IDLE]
+    assert snapshot.reason.startswith("missed at close the claw: full close") and "[stage_failed=close]" in snapshot.reason
+
+    whole = mind_state.derive_v1(observations)
+    assert whole.cycle == sum(1 for o in observations if o.record.get("event") == "j1_tracking")
+    ended = mind_state.derive_v1([*observations, Observation(observations[-1].wall + 5, "phase",
+                                                              {"phase": "session 480: rc 1 (/home/bam/bam_rig_runs/x)"})])
+    assert ended.statuses["session_end"] == FAILURE and ended.statuses["session"] == FAILURE
+
+
+def test_a_new_session_resets_the_cycle():
+    observations = v1_observations()
+    later = observations[-1].wall + 10
+    snapshot = mind_state.derive_v1([*observations, Observation(later, "phase", {"phase": "session 481: planning"})])
+    assert snapshot.session == "481" and snapshot.cycle == 0
+    assert snapshot.statuses["plan"] == RUNNING
+    assert all(snapshot.statuses[s] == IDLE for s in ("look", "choose", "close", "session_end"))
+
+
+def test_refusals_in_plain_words():
+    wide = ("NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2094 cells, 23.8 mm) at (+0.014, -0.080): NOTHING "
+            "ADMISSIBLE: 0 planned, 13 refused before planning; #1 at (-0.068, -0.118): the sighting: TOO_WIDE: the sighting "
+            "is 67.7 mm wide across the jaws, over 58.4 ; #2")
+    assert mind_state.refusal_in_words(wide) == ("nothing admissible: the item is wider than the claw opens (67.7 mm across, "
+                                                 "the claw opens 58.4 mm) [TOO_WIDE]")
+    tall = "NOTHING ADMISSIBLE: 4 planned; #1 at (-0.069, -0.117): the sighting: TOP_OUT_OF_REACH: it lies 60.2 mm tall: its"
+    assert mind_state.refusal_in_words(tall).endswith("out of the claw's reach (it stands 60.2 mm tall) [TOP_OUT_OF_REACH]")
+    assert mind_state.refusal_in_words("no item") == "nothing in view (no item)"
+    assert "[IK]" in mind_state.refusal_in_words("NOTHING ADMISSIBLE: #4 at (-0.03, -0.02): no yaw / family solves: 74.6 deg")
+
+
+def test_record_walls_use_the_records_own_clock():
+    records = [json.loads(line) for line in (V1_FOLDER / "attempts.jsonl").read_text().splitlines()]
+    walls = mind_state.record_walls(records, mind_state.folder_start(V1_FOLDER.name))
+    unclump = next(i for i, r in enumerate(records) if r.get("event") == "unclump")
+    empty = unclump - 1
+    # the look's `empty` (plant clock only) lands within a second of the `unclump` the loop stamped in UTC right after it
+    assert abs(walls[empty] - walls[unclump]) < 1.5
+    attempt = next(i for i, r in enumerate(records) if "stage_failed" in r)
+    assert walls[attempt] == records[attempt]["wall_end"]
+
+
+def test_now_card_says_stale_and_no_data_plainly():
+    snapshot = mind_state.derive_v1(v1_observations()[:5])
+    now = snapshot.since_wall + 100
+    assert "MIND FEED: NO DATA" in mind_state.now_card(snapshot, now_wall=now, feed_age_s=None)
+    stale = mind_state.now_card(snapshot, now_wall=now, feed_age_s=95.0)
+    assert "MIND FEED STALE: last line from the box 95 s ago" in stale
+    assert "mind feed live" in mind_state.now_card(snapshot, now_wall=now, feed_age_s=0.4)
+
+
+# ── the box loop, run locally on a fake box ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_the_remote_loop_never_writes():
+    script = mind_feed.remote_loop("/runs", "/j.json", "/h.json")
+    allowed = ("2>/dev/null", "exec 3<> <(:)")
+    reads_only = script
+    for text in allowed:
+        reads_only = reads_only.replace(text, "")
+    assert ">" not in reads_only  # every other redirection reads (<, <&4, <&-)
+    for word in ("rm ", "mv ", "touch ", "tee ", "mkdir", "mkfifo", "docker", "balena", "kill", "cp ", "truncate"):
+        assert word not in script, word
+    assert mind_feed.ssh_argv("h", script)[-1].startswith("exec nice -n 19 ionice -c3 bash -c ")
+
+
+def test_the_remote_loop_tails_whole_lines_of_the_newest_folder(tmp_path: Path):
+    runs = tmp_path / "runs"
+    old = runs / "pick_loop_full_arm_repick_real_20261207T100000Z"
+    new = runs / "pick_loop_full_arm_repick_real_20261207T110000Z"
+    plan = runs / "pick_loop_full_arm_repick_plan_20261207T120000Z"  # newer, but not a real session: never followed
+    for folder in (old, new, plan):
+        folder.mkdir(parents=True)
+    (old / "attempts.jsonl").write_text('{"event": "old"}\n')
+    (new / "attempts.jsonl").write_text('{"event": "a"}\n{"event": "b"}\n{"event": "half')  # the last line half-written
+    joints = tmp_path / "joints.json"
+    joints.write_text(json.dumps({"schema": "bam-joint-state/1", "boards": {}}))
+    script = mind_feed.remote_loop(str(runs), str(joints), str(tmp_path / "missing_homed.json"), joints_hz=10.0)
+    process = subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE, text=True)
+    try:
+        time.sleep(0.8)
+        with (new / "attempts.jsonl").open("a") as handle:
+            handle.write('-done"}\n')
+        (new / "tree_events.jsonl").write_text('{"kind": "event", "fields": {"leaf": "DetectGrasps"}}\n')
+        time.sleep(0.8)
+    finally:
+        process.terminate()
+        output, _ = process.communicate(timeout=5)
+    lines = output.splitlines()
+    assert lines[0].startswith(f"V {mind_feed.PROTOCOL} ")
+    assert [line for line in lines if line.startswith("F ")] == [f"F {new.name}"]
+    tails = [line for line in lines if line.startswith("T ")]
+    assert tails == ['T attempts {"event": "a"}', 'T attempts {"event": "b"}', 'T attempts {"event": "half-done"}',
+                     'T tree {"kind": "event", "fields": {"leaf": "DetectGrasps"}}']
+    assert sum(1 for line in lines if line.startswith("J ")) == 1  # unchanged joints are sent once
+    assert any(line.startswith("K ") for line in lines)
+
+
+def test_handle_line_turns_box_lines_into_observations(tmp_path: Path):
+    feed = mind_feed.MindFeed.__new__(mind_feed.MindFeed)  # the line handler alone, no threads, no network
+    feed.state, feed.lock = mind_feed.FeedState(), __import__("threading").Lock()
+    feed._stream_lock, feed._stream = __import__("threading").Lock(), None
+    feed.joints = mind_feed._JointCapture()
+    from data_recorder.taps import JointStateFileTap
+
+    feed._joint_tap, feed._latest = JointStateFileTap("t", feed.joints, homed=None), {}
+    feed.handle_line(f"F {V1_FOLDER.name}")
+    for line in (V1_FOLDER / "attempts.jsonl").read_text().splitlines()[:5]:
+        feed.handle_line(f"T attempts {line}")
+    feed.handle_line("T attempts {not json")
+    assert feed.state.folder == V1_FOLDER.name and len(feed.state.lines) == 5
+    assert feed.state.stats["malformed"] == 1 and feed.state.link_state == "live"
+    assert all(o.wall <= time.time() for o in feed.state.lines)
+
+
+# ── replay: the same path into an .rrd ──────────────────────────────────────────────────────────────────────────────────
+
+
+def test_replay_writes_the_bt_mind_tab(tmp_path: Path, bt_tree, monkeypatch):
+    monkeypatch.setattr(mind_feed, "load_trees", lambda *_a, **_k: ({"v1": mind_state.V1_TREE, "bt": bt_tree}, "fixture"))
+    out = mind_feed.replay(BT_FOLDER, tmp_path / "bt.rrd")
+    assert out.stat().st_size > 10_000
+    from data_recorder.viewer import rerun_binary
+
+    printed = subprocess.run([rerun_binary(), "rrd", "print", str(out)], capture_output=True, text=True).stdout
+    for entity in ("/mind/tree", "/mind/log", "/notes/bt.now/real", "/lanes/bt.now/real", "/lanes/bt.bt.04_ChooseGrasp/real",
+                   "/lanes/bt.bt.10_ExecuteGraspMotion/real", "/events/real"):
+        assert entity in printed, entity
+
+
+# ── hardware and system: truthful states ────────────────────────────────────────────────────────────────────────────────
+
+
+def discovery(now: float) -> dict:
+    return {"updated": now - 0.5, "start_cmd": "data-recorder run", "recording_id": "r",
+            "devices": [{"key": "moteus:X/can:11", "label": "CAN 11", "entity_root": "/devices/can_11", "live": True, "last_t": now - 0.2,
+                         "source": "box cell (ssh h)"},
+                        {"key": "moteus:X/can:12", "label": "CAN 12", "entity_root": "/devices/can_12", "live": False, "last_t": now - 40,
+                         "source": "box cell (ssh h)"},
+                        {"key": "usb:8086:0b07:042222070792", "label": "D435 overhead", "entity_root": "/devices/overhead_d435",
+                         "live": False, "last_t": None, "source": None},
+                        {"key": "usb:3564:fef4@1-2", "label": "OBSBOT", "entity_root": "/devices/obsbot", "live": True, "last_t": now - 0.1,
+                         "source": None}],
+            "links": [{"name": "box cell", "host": "h", "state": "joints stale", "joints_age_s": 40.0, "last_error": ""}]}
+
+
+def test_no_data_is_never_live_and_stale_says_its_age():
+    now = 1_000_000.0
+    rows = {row.name: row for row in cell_state.hardware_health(discovery(now), now, box_status={"arm": {"devices": {"d435": "042222070792"}}})}
+    assert rows["can_11"].state == cell_state.LIVE
+    assert rows["can_12"].state == cell_state.STALE and rows["can_12"].age_s == pytest.approx(40.0)
+    assert cell_state.JOINTS_GAP_NOTE in rows["can_12"].note
+    assert rows["overhead_d435"].state == cell_state.NO_DATA and "mini PC" in rows["overhead_d435"].note
+    assert rows["box_link"].state == cell_state.STALE
+    table = cell_state.hardware_markdown(list(rows.values()), now)
+    assert "| CAN 12 (can_12) | **STALE** | 40.0 s ago |" in table and "| D435 overhead (overhead_d435) | no data | never |" in table
+    assert rows["overhead_d435"].lane == "waiting (no data)" and rows["can_12"].lane == "stale (warn)"
+
+
+def test_a_recorder_that_stopped_reads_down_and_none_reads_no_data():
+    now = 1_000_000.0
+    stopped = cell_state.hardware_health(discovery(now - 60), now)
+    assert stopped[0].name == "recorder" and stopped[0].state == cell_state.DOWN
+    assert all(row.state != cell_state.LIVE for row in stopped)  # a minute-old doc proves nothing live
+    missing = cell_state.hardware_health(None, now)
+    assert [(row.name, row.state) for row in missing] == [("recorder", cell_state.NO_DATA)]
+
+
+def test_lane_words_colour_as_their_state():
+    from data_recorder.recorder import lane_colour
+
+    assert lane_colour(cell_state.LANE_WORDS[cell_state.NO_DATA], 0) == (150, 155, 165)  # grey
+    assert lane_colour(cell_state.LANE_WORDS[cell_state.STALE], 0) == (230, 160, 40)  # amber
+    assert lane_colour(cell_state.LANE_WORDS[cell_state.DOWN], 0) == (215, 60, 60)  # red
+    assert lane_colour(mind_state.FAILURE, 0) == (215, 60, 60) and lane_colour(mind_state.IDLE, 0) == (150, 155, 165)
+
+
+STATUS = {"name": "cell-x", "supervisor": {"services": [
+    {"app": "bam-cell", "service": "arm", "status": "Downloaded", "release_id": 9},
+    {"app": "amd64-supervisor", "service": "core", "status": "Running", "release_id": 4},
+    {"app": "localapp", "service": "arm", "status": "Running", "release_id": 1},
+    {"app": "localapp", "service": "status", "status": "Running", "release_id": 1},
+    {"app": "localapp", "service": "recorder", "status": "Running", "release_id": 1},
+    {"app": "localapp", "service": "namer", "status": "exited", "release_id": 1}]},
+    "arm": {"program": "v1", "mode": "run", "phase": "session 5: planning", "devices": {"d435": "042222070792"}}}
+RIG = {"live": {"grpc_port": 9877, "web_port": 9090, "backends": ["rerun", "foxglove"], "foxglove_port": 8765},
+       "tap": [{"kind": "box-joint-state", "host": "192.168.1.67"}, {"kind": "udp", "port": 47800},
+               {"kind": "udp", "host": "0.0.0.0", "port": 47801}, {"kind": "jpeg-file", "camera": "obsbot", "path": "/run/x.jpg"}]}
+
+
+def test_the_system_graph_is_built_from_what_runs():
+    now = 1_000_000.0
+    health = cell_state.hardware_health(discovery(now), now)
+    graph = cell_state.system_graph(STATUS, discovery(now), RIG, now=now, listening={9877, 9090}, processes={"obsbot tap": True},
+                                    mind_feed=(now - 1, "ssh"), health=health)
+    ids = {node.node_id for node in graph.nodes}
+    assert all(edge.source in ids and edge.target in ids for edge in graph.edges)  # no edge to nowhere
+    labels = {node.node_id: (node.label, node.state) for node in graph.nodes}
+    assert labels["box:arm"] == ("arm (Running · v1 run)", cell_state.LIVE)
+    assert labels["box:namer"][1] == cell_state.NO_DATA
+    assert labels["box:app:bam-cell"] == ("release bam-cell #9: downloaded, not running", cell_state.NO_DATA)
+    assert "box:core" not in ids  # the supervisor's own app is not the cell's
+    assert labels["ws:foxglove"][1] == cell_state.DOWN and "not listening" in labels["ws:foxglove"][0]
+    assert labels["ws:tap:box"][1] == cell_state.STALE  # the box link says joints stale
+    assert ("ws:mind", "ws:tap:udp47800") in {(e.source, e.target) for e in graph.edges}
+    no_box = cell_state.system_graph(None, None, RIG, now=now)
+    assert ("box", "arm mini PC: /api/status unreachable", cell_state.DOWN, 0) in \
+        {(n.node_id, n.label, n.state, n.column) for n in no_box.nodes}
+
+
+COMPOSE = """version: '2.4'
+volumes:
+  bam-state: {}   # comment
+services:
+  status:
+    build: ./status
+    restart: always
+    ports:
+      - "80:80"
+  arm:
+    build:
+      context: .
+    privileged: true
+    network_mode: host
+    cpu_shares: 262144
+    environment:
+      - ARM_MODE=off
+      - ARM_BELT=step     # in-line comment
+  recorder:
+    network_mode: host
+    environment:
+      RECORDER_WORKSTATION_TAP: "192.168.1.65:47801"
+"""
+
+
+def test_compose_services_reads_the_launch_file():
+    services = {s.name: s for s in cell_state.compose_services(COMPOSE)}
+    assert list(services) == ["status", "arm", "recorder"]
+    assert services["status"].settings["ports"] == "80:80"
+    assert services["arm"].settings["network_mode"] == "host" and services["arm"].environment == ("ARM_MODE=off", "ARM_BELT=step")
+    assert services["recorder"].environment == ("RECORDER_WORKSTATION_TAP=192.168.1.65:47801",)
+    text = cell_state.launched_markdown(STATUS, RIG, tuple(services.values()), "repo@abc:release/docker-compose.yml",
+                                        discovery(1.0), mind_command="python -m data_recorder.mind_feed")
+    assert "| arm | Running | 1 |" in text and "bam-cell #9 (downloaded)" in text
+    assert "`arm` environment: `ARM_MODE=off` · `ARM_BELT=step`" in text and "tap **box-joint-state**: 192.168.1.67" in text
+
+
+def test_tree_events_share_the_attempt_records_clock(tmp_path: Path):
+    """tree_events' t_s runs from the loop's start; aligned on the pick plays, each play ends when its attempt record says."""
+    folder = tmp_path / BT_FOLDER.name
+    folder.mkdir()
+    (folder / "tree_events.jsonl").write_text((BT_FOLDER / "tree_events.jsonl").read_text())
+    plays = [json.loads(line) for line in (BT_FOLDER / "tree_events.jsonl").read_text().splitlines()]
+    finished = [r["t_s"] for r in plays if r.get("kind") == "jtc" and r.get("event") == "finished" and r["name"].startswith("pick")]
+    ends = [1_796_500_000.0 + t + 3.0 for t in finished]  # attempt records 3 s of clock offset away
+    (folder / "attempts.jsonl").write_text("".join(json.dumps({"cycle": i, "stage_failed": "close", "outcome": "missed",
+                                                                "wall_end": end}) + "\n" for i, end in enumerate(ends)))
+    observations = mind_feed.folder_observations(folder)
+    tree_finish = [o.wall for o in observations if o.source == "tree" and o.record.get("kind") == "jtc"
+                   and o.record.get("event") == "finished" and o.record["name"].startswith("pick")]
+    assert tree_finish == pytest.approx(ends)
