@@ -102,11 +102,16 @@ class JointStateFileTap(_PollingTap):
         document = self._read_json(self.path)
         if document is None:
             return 0
+        self._load_homed()
+        return self.log_document(document)
+
+    def log_document(self, document: Any) -> int:
+        """Log one `bam-joint-state/1` document, however it arrived (this file, or a box's stream: box_tap.py); return how
+        many boards had a new stamp."""
         boards = document.get("boards") if isinstance(document, dict) and document.get("schema") == JOINT_STATE_SCHEMA else None
         if not isinstance(boards, dict):
             self.stats["invalid"] += 1
             return 0
-        self._load_homed()
         logged = 0
         for can_id, board in boards.items():
             if not isinstance(board, dict):
@@ -166,7 +171,10 @@ class JointStateFileTap(_PollingTap):
         if key == self._homed_key:
             return
         self._homed_key = key
-        document = self._read_json(self.homed)
+        self.set_homed(self._read_json(self.homed))
+
+    def set_homed(self, document: Any) -> None:
+        """Use a `bam-homed/1` document for the URDF joints (anything else clears them)."""
         by_can: dict[int, list[tuple[str, float, float, float]]] = {}
         entries = document.get("joints") if isinstance(document, dict) and document.get("schema") == HOMED_SCHEMA else None
         for joint, entry in (entries or {}).items():

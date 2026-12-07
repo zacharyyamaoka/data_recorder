@@ -198,6 +198,19 @@ appended to `<output.dir>/events.jsonl` (`{"wall", "code", "level", "text", "sou
 - `udp`: binds `127.0.0.1:<port>` (default 47800) and receives wire `data-recorder-tap/1` (below).
 - `jpeg-file`: polls a latest-frame file (`path`, written atomically by its producer). When its mtime changes it logs
   `image(camera, bytes)`.
+- `box-joint-state` (box_tap.py, 2026-12-07): the arm's mini PC streams the same `bam-joint-state/1` document over ONE
+  read-only SSH session (`host`, `ssh_port` 22222, `ssh_key`): a bash loop on the box's host OS at `nice -n 19 ionice -c3`
+  reads the arm container's joints.json (`remote_joints`) at most `rate_hz` (default 10, max 20) times a second and prints it
+  when it changed, plus the supervisor heartbeat (`remote_heartbeat`, 1 Hz) and the homed map (`remote_homed`, 0.1 Hz). It
+  forks nothing in steady state, writes nothing, never touches the arm container (measured: 0.25 % of one box core, ~12 KB/s).
+  Each document goes through the `bam-joint-state` parser above, so it lands on the SAME entity paths at the box's own
+  `stamp_utc`. Lane `/lanes/box_link/real`: `live`, `joints stale` (no new sample for `stale_after_s`, default 3; nothing
+  is repeated to fill a gap) or `link down`; a link silent for `link_timeout_s` (10) is killed and reconnected with backoff
+  1 s -> 60 s. Heartbeat phase changes are coded events through the service's event path: `arm.phase` (args phase, session;
+  also lane `/lanes/arm_phase/real`), `session.start` (not for the session it joined mid-way), `session.end` (session, rc,
+  folder; WARN when rc != 0, never ERROR, so the stock rules do not dump on every failed session); `box.link_up` /
+  `box.link_down`. The discovery doc names each fed device's `source` ("box cell-3lf70284 (ssh 192.168.1.67)") and lists
+  the link under `links`; `data-recorder status` prints both. `enabled = false` turns it off in one line.
 
 ### Wire `data-recorder-tap/1` (producer → recorder, one JSON object per UDP datagram)
 
@@ -267,6 +280,7 @@ rig = "bam-arm"                       # the discovery doc's rig:<name>
 [[tap]]   kind = "bam-joint-state", path = "~/.local/state/bam_viewer/joints.json", homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
 [[tap]]   kind = "udp", port = 47800
 [[tap]]   kind = "jpeg-file", camera = "obsbot", path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
+[[tap]]   kind = "box-joint-state", box = "cell-3lf70284", host = "192.168.1.67", ssh_port = 22222, ssh_key = "~/.ssh/id_ed25519_cell", rate_hz = 10.0, stale_after_s = 3.0, link_timeout_s = 10.0, enabled = true
 [[device]] name = "can_17", key = "moteus:FDA81D29/can:17", label = "claw (CAN 17)"
 ```
 

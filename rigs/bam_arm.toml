@@ -27,10 +27,26 @@ dir = "/archive/datasets/bam_rig/recorder"
 discovery = "~/.cache/data-recorder/rerun.json"
 
 # Passive inputs: files the rig already writes, and datagrams producers fire and forget.
+
+# The real arm, from its mini PC (box_tap.py, 2026-12-07): ONE read-only SSH session to the box's host OS streams the arm
+# container's joints.json (10 Hz cap, nice 19 + idle I/O there, ~0.25 % of one box core) onto the entity paths below used to
+# fill, plus arm phases as coded events. Off: `enabled = false`. When the on-box recorder (release service `recorder`, :8077) is
+# deployed this tap stays: that one keeps the box's own ring and files (pulled into /archive/datasets/bam_rig/minipc), this one
+# is the workstation's LIVE view, and both only read joints.json.
 [[tap]]
-kind = "bam-joint-state"
-path = "~/.local/state/bam_viewer/joints.json"
-homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
+kind = "box-joint-state"
+box = "cell-3lf70284"
+host = "192.168.1.67"
+ssh_key = "~/.ssh/id_ed25519_cell"
+rate_hz = 10.0
+stale_after_s = 3.0
+
+# The workstation's own joints.json: silent since the arm moved to the mini PC (12-04). Off, so one entity path has one source;
+# if the arm comes back to this machine, swap this table for the box one above.
+# [[tap]]
+# kind = "bam-joint-state"
+# path = "~/.local/state/bam_viewer/joints.json"
+# homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
 
 [[tap]]
 kind = "udp"

@@ -17,6 +17,11 @@ DEFAULT_JOINTS_FILE = "~/.local/state/bam_viewer/joints.json"
 DEFAULT_HOMED_FILE = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
 DEFAULT_DISCOVERY = "~/.cache/data-recorder/rerun.json"
 DEFAULT_OUTPUT_DIR = "/archive/datasets/bam_rig/recorder"
+# box-joint-state defaults: files on the arm mini PC's host OS (balenaOS), read over SSH by box_tap.py
+ARM_VOLUME = "/var/lib/docker/volumes/1_arm-data/_data"  # the arm container's /data; its /home/bam is root/home/bam there
+REMOTE_JOINTS = ARM_VOLUME + "/root/home/bam/.local/state/bam_viewer/joints.json"
+REMOTE_HEARTBEAT = "/var/lib/docker/volumes/1_bam-state/_data/arm.json"  # the release's supervisor heartbeat
+REMOTE_HOMED = ARM_VOLUME + "/root/archive/datasets/bam_rig/full_arm/homed/latest.json"
 
 
 class ConfigError(ValueError):
@@ -70,6 +75,17 @@ class TapConfig:
     # udp: the address it binds (added 2026-12-07, adds-only; the parser defaults it to "127.0.0.1"). WHY: the workstation's LAN
     # door ("0.0.0.0") takes the arm box's `box.dump` events; the stock door stays loopback-only. box-joint-state: the box's address.
     host: str = ""
+    # box-joint-state (box_tap.py): the arm's mini PC streams its joints over one read-only SSH session
+    box: str = ""
+    ssh_port: int = 22222
+    ssh_key: Path | None = None
+    rate_hz: float = 10.0
+    stale_after_s: float = 3.0
+    link_timeout_s: float = 10.0
+    remote_joints: str = ""
+    remote_heartbeat: str = ""
+    remote_homed: str = ""
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -149,7 +165,30 @@ def _tap(raw: Any, index: int) -> TapConfig:
             raise ConfigError(f"{where}: jpeg-file needs 'camera'")
         camera = str(table["camera"])
         return TapConfig(kind, camera=camera, path=_path(table.get("path", f"~/.local/state/data-recorder/cameras/{camera}.jpg")))
-    raise ConfigError(f"{where}: unknown tap kind {kind!r} (bam-joint-state, udp, jpeg-file)")
+    if kind == "box-joint-state":
+        return _box_tap(raw, where)
+    raise ConfigError(f"{where}: unknown tap kind {kind!r} (bam-joint-state, udp, jpeg-file, box-joint-state)")
+
+
+def _box_tap(raw: dict[str, Any], where: str) -> TapConfig:
+    table = _table(raw, where, {"kind", "box", "host", "ssh_port", "ssh_key", "rate_hz", "stale_after_s", "link_timeout_s",
+                                "remote_joints", "remote_heartbeat", "remote_homed", "enabled"})
+    if not table.get("host"):
+        raise ConfigError(f"{where}: box-joint-state needs 'host'")
+    rate_hz = _typed(table, "rate_hz", float, where, 10.0)
+    # WHY a cap: the box's joints.json changes at ~16 Hz; past 20 Hz the loop only re-reads the same file (box CPU for nothing)
+    if not 0.2 <= rate_hz <= 20.0:
+        raise ConfigError(f"{where}.rate_hz: {rate_hz} is outside 0.2-20 Hz")
+    host = str(table["host"])
+    return TapConfig("box-joint-state", box=str(table.get("box", host)), host=host,
+                     ssh_port=_typed(table, "ssh_port", int, where, 22222),
+                     ssh_key=_path(table.get("ssh_key", "~/.ssh/id_ed25519_cell")), rate_hz=rate_hz,
+                     stale_after_s=_typed(table, "stale_after_s", float, where, 3.0),
+                     link_timeout_s=_typed(table, "link_timeout_s", float, where, 10.0),
+                     remote_joints=str(table.get("remote_joints", REMOTE_JOINTS)),
+                     remote_heartbeat=str(table.get("remote_heartbeat", REMOTE_HEARTBEAT)),
+                     remote_homed=str(table.get("remote_homed", REMOTE_HOMED)),
+                     enabled=_typed(table, "enabled", bool, where, True))
 
 
 def _device(raw: Any, index: int) -> DeviceConfig:

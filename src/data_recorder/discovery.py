@@ -17,10 +17,12 @@ LIVE_WITHIN_S = 2.0
 WRITE_PERIOD_S = 2.0
 
 
-def build_discovery(config: Config, last_seen: dict[str, float], now: float, recording_id: str | None = None) -> dict[str, Any]:
+def build_discovery(config: Config, last_seen: dict[str, float], now: float, recording_id: str | None = None, *,
+                    sources: dict[str, str] | None = None, links: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """`last_seen` maps a device name to the unix time of its newest sample; `live` is a sample within LIVE_WITHIN_S of `now`.
     `recording_id` is the live recording's id (added 2026-12-07, adds-only): `robot-view` routes kept history into it so
-    history and live share one timeline in one recording."""
+    history and live share one timeline in one recording. `sources` (device name -> where its samples come from, e.g.
+    "box cell-3lf70284 (ssh 192.168.1.67)") and `links` (each remote tap's status) were added 2026-12-07, adds-only."""
     cell_url = viewer_url(config.live.grpc_port, config.live.web_port)
     config_arg = config.source_path or "<config.toml>"
     devices = []
@@ -34,6 +36,7 @@ def build_discovery(config: Config, last_seen: dict[str, float], now: float, rec
             "url": cell_url,
             "live": last is not None and now - last <= LIVE_WITHIN_S,
             "last_t": last,
+            "source": (sources or {}).get(device.name),
         })
     return {
         "schema": "rerun-discovery/1",
@@ -48,6 +51,7 @@ def build_discovery(config: Config, last_seen: dict[str, float], now: float, rec
         "view_cmd": f"{Path(sys.executable).with_name('data-recorder')} view --url rerun+http://127.0.0.1:{config.live.grpc_port}/proxy",
         "devices": devices,
         "recording_id": recording_id,
+        "links": list(links or []),
     }
 
 

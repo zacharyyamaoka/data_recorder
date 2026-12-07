@@ -67,6 +67,11 @@ scroll left into history, the cursor's right end is live. `robot-view` alone lis
   `lowrate/lowrate_<UTC>.rrd`, its live proxy (discovery doc), and run/1.x folders whose run.json names the robot. One robot id (`bam-arm`)
   covers the workstation recorder (to Dec 4), the mini PC recorder's pulls (`/archive/datasets/bam_rig/minipc`) and real script runs;
   sim runs are listed as `sim:<robot>`. `catalog.robots()`, `timeline(robot, t0, t1)`, `events(...)`, `last_fault(robot)`.
+- **The real arm, live, from its mini PC** (`box_tap.py`, rig tap `box-joint-state`, on by default): the workstation recorder holds
+  ONE read-only SSH session to `cell-3lf70284` and streams the arm's joints.json (10 Hz cap, nice 19 + idle I/O on the box, ~0.25 % of
+  one box core) onto the same entity paths the local CAN taps used, so live lines up with the Dec 3/4 history. `data-recorder status`
+  says `via box cell-3lf70284` per board and prints the link (`live` / `joints stale` / `link down`). Arm phases arrive as coded events
+  `arm.phase`, `session.start`, `session.end`. Off: `enabled = false` in that tap's table.
 - **How the one timeline works** (`data_recorder/robot_view.py` says why each step): the window's files have their blueprint and
   per-file `t` stripped, then `rerun rrd route --recording-id <the live recording's id>` and `rrd merge` make them one store, which the
   viewer reads on stdin while it also connects to the live proxy. Same recording id = Rerun merges them. Then the view's layout (the

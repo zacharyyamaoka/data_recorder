@@ -69,6 +69,14 @@ class Service:
                                               host=tap.host or "127.0.0.1", on_event=self._on_event))
                 elif tap.kind == "jpeg-file":
                     self._taps.append(JpegFileTap(tap.path, tap.camera, self.recorder))
+                elif tap.kind == "box-joint-state" and tap.enabled:
+                    from data_recorder.box_tap import BoxJointTap, remote_loop, ssh_argv
+
+                    script = remote_loop(tap.remote_joints, tap.remote_heartbeat, tap.remote_homed, tap.rate_hz)
+                    self._taps.append(BoxJointTap(
+                        self.recorder, argv=ssh_argv(tap.host, script, port=tap.ssh_port, key=tap.ssh_key and str(tap.ssh_key)),
+                        box=tap.box, host=tap.host, stale_after_s=tap.stale_after_s, link_timeout_s=tap.link_timeout_s,
+                        on_event=self._on_event))
             for tap in self._taps:
                 tap.start()
         except BaseException:
@@ -194,8 +202,16 @@ class Service:
     def _write_discovery(self) -> None:
         assert self.recorder is not None
         try:
+            # WHY sources + links: a board fed from the box must say so, and a box link that is down must read as down, not
+            # as a board that went "silent 66 h" (the workstation's own CAN taps have had nothing since the arm moved, 12-04)
+            sources, links = {}, []
+            for tap in list(self._taps):
+                if hasattr(tap, "devices_seen"):
+                    sources.update({device: tap.source for device in tap.devices_seen})
+                    links.append(tap.status())
             write_discovery(build_discovery(self.config, self.recorder.last_seen, time.time(),
-                                            getattr(self.live, "recording_id", None)), self.config.output.discovery)
+                                            getattr(self.live, "recording_id", None), sources=sources, links=links),
+                            self.config.output.discovery)
         except Exception as error:  # noqa: BLE001
             self.stats["discovery_errors"] += 1
             self.last_error = f"discovery: {type(error).__name__}: {error}"

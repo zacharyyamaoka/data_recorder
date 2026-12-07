@@ -42,7 +42,7 @@ def test_the_real_rig_config_loads():
 
     config = load_config(ROOT / "rigs" / "bam_arm.toml")
     assert config.rig == "bam-arm" and config.live.web_port == 9090 and config.ring.after_s == 5.0
-    assert [tap.kind for tap in config.taps] == ["bam-joint-state", "udp", "udp", "jpeg-file", "jpeg-file", "jpeg-file"]
+    assert [tap.kind for tap in config.taps] == ["box-joint-state", "udp", "udp", "jpeg-file", "jpeg-file", "jpeg-file"]
     assert [tap.camera for tap in config.taps if tap.kind == "jpeg-file"] == ["side_d435", "overhead_d435", "obsbot"]
     assert {d.name for d in config.devices} >= {"can_11", "can_13", "can_17", "overhead_d435", "side_d435", "wrist_d405", "obsbot"}
     assert all("UNKNOWN" not in d.key for d in config.devices)

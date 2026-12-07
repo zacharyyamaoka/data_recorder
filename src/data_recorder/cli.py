@@ -246,7 +246,14 @@ def _status(args: argparse.Namespace) -> int:
     for device in doc.get("devices", []):
         last = device.get("last_t")
         seen = "never" if last is None else f"{time.time() - last:.1f} s ago"
-        print(f"  {'live' if device.get('live') else 'idle':4}  {device.get('label')}  [{device.get('key')}]  last sample {seen}")
+        via = f"  via {device['source']}" if device.get("source") else ""
+        print(f"  {'live' if device.get('live') else 'idle':4}  {device.get('label')}  [{device.get('key')}]  last sample {seen}{via}")
+    for link in doc.get("links") or []:
+        age = link.get("joints_age_s")
+        print(f"link:      {link.get('name')} {link.get('host', '')}  {link.get('state')}  "
+              f"joints {'never' if age is None else f'{age:.1f} s ago'}  connects {link.get('connects')}  "
+              f"samples {link.get('samples')}  malformed {link.get('malformed')}  box clock {link.get('box_clock_skew_s')} s"
+              + (f"  last error: {link['last_error']}" if link.get("last_error") else ""))
     from data_recorder.service import dumps_index
 
     dumps = dumps_index(Path(doc.get("rrd_dir", "")))
