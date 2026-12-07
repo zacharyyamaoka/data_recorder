@@ -321,6 +321,51 @@ class ArmDrawer:
         pass
 
 
+class LaneColours:
+    """Fixed colours for lanes this feed publishes, by state (robot_bt's for node status, health colours for devices).
+
+    WHY: the recorder colours a lane's states in the order they first appear (recorder.lane_colour), so "success" or "live"
+    was green on one lane and blue or purple on the next. Its static StateConfiguration goes out (over UDP) when a state first
+    appears; ours goes out on the NEXT apply (a second later), so it lands after the recorder's and wins. `now`: everything
+    pending at once (the end of a replay, where the order is ours)."""
+
+    def __init__(self, colour_of: Any) -> None:
+        self.colour_of = colour_of
+        self.reset()
+
+    def reset(self) -> None:
+        self._seen: dict[str, list[str]] = {}
+        self._coloured: dict[str, int] = {}
+        self._due: dict[str, int] = {}
+
+    def note(self, component: str, state: str) -> None:
+        seen = self._seen.setdefault(component, [])
+        if state not in seen:
+            seen.append(state)
+
+    def apply(self, stream: Any, *, now: bool = False) -> None:
+        import rerun as rr
+
+        due = dict(self._due)
+        if now:
+            due.update({c: len(seen) for c, seen in self._seen.items() if self._coloured.get(c, 0) < len(seen)})
+        for component, count in due.items():
+            states = self._seen[component]
+            stream.log(lane_path(component, "real"),
+                       rr.StateConfiguration(values=states, colors=[tuple(self.colour_of(state))[:3] for state in states]), static=True)
+            self._coloured[component] = max(self._coloured.get(component, 0), count)
+        self._due = {c: len(seen) for c, seen in self._seen.items() if self._coloured.get(c, 0) < len(seen)}
+
+
+def health_colour(words: str) -> tuple[int, ...]:
+    state = next((state for state, lane in cell_state.LANE_WORDS.items() if lane == words), cell_state.NO_DATA)
+    return cell_state.HEALTH_COLOURS[state]
+
+
+def service_colour(words: str) -> tuple[int, ...]:
+    return cell_state.HEALTH_COLOURS[cell_state.LIVE if words == "running" else cell_state.NO_DATA]
+
+
 # ── the mind publisher (used live and in replay) ─────────────────────────────────────────────────────────────────────────
 
 
@@ -331,9 +376,7 @@ class MindPublisher:
         self.outlet = outlet
         self.trees = dict(trees)
         self._lanes: dict[str, str] = {}
-        self._coloured: dict[str, int] = {}  # status lane -> how many states it had when its colours were last set
-        self._seen: dict[str, list[str]] = {}
-        self._due: dict[str, int] = {}
+        self.colours = LaneColours(lambda status: mind_state.STATUS_COLOURS.get(status, mind_state.STATUS_COLOURS[mind_state.IDLE]))
         self._drawn: tuple[str, tuple[tuple[str, str], ...]] | None = None
         self._edges_for: str | None = None
         self._card = ""
@@ -341,9 +384,7 @@ class MindPublisher:
     def reset(self) -> None:
         """A new recording: everything is published again."""
         self._lanes.clear()
-        self._coloured.clear()
-        self._seen.clear()
-        self._due.clear()
+        self.colours.reset()
         self._drawn = None
         self._edges_for = None
         self._card = ""
@@ -364,11 +405,9 @@ class MindPublisher:
         for lane, node in mind_state.lane_nodes(snapshot.tree):
             component, status = rerun_layouts.program_lane(program, lane), snapshot.statuses.get(node.node_id, mind_state.IDLE)
             self._lane(component, status, wall)
-            seen = self._seen.setdefault(component, [])
-            if status not in seen:
-                seen.append(status)
+            self.colours.note(component, status)
         if stream is not None:
-            self._colour_lanes(stream)
+            self.colours.apply(stream)
         now_label = snapshot.label(snapshot.now_id) or "waiting"
         self._lane(rerun_layouts.NOW_LANE, now_label if snapshot.now_running or not snapshot.now_id
                    else f"{now_label} ({snapshot.statuses.get(snapshot.now_id)})", wall)
@@ -382,24 +421,6 @@ class MindPublisher:
                 self._drawn = key
                 draw_tree(stream, snapshot.tree, snapshot.statuses, wall, edges=self._edges_for != program)
                 self._edges_for = program
-
-
-    def _colour_lanes(self, stream: Any, *, now: bool = False) -> None:
-        """Status lanes in robot_bt's colours (blue running, green done, red failed, grey idle). WHY: the recorder colours a
-        lane's states in the order they first appear, so "success" was green on one lane and purple on the next. Its static
-        StateConfiguration goes out (over UDP) when a state first appears; ours for that state goes out on the NEXT publish,
-        so it lands after it and wins. `now`: colour everything pending (the end of a replay, where order is ours)."""
-        import rerun as rr
-
-        config = rr.StateConfiguration(values=list(mind_state.STATUSES),
-                                       colors=[mind_state.STATUS_COLOURS[status][:3] for status in mind_state.STATUSES])
-        due = dict(self._due)
-        if now:
-            due.update({c: len(seen) for c, seen in self._seen.items() if self._coloured.get(c, 0) < len(seen)})
-        for component, count in due.items():
-            stream.log(lane_path(component, "real"), config, static=True)
-            self._coloured[component] = max(self._coloured.get(component, 0), count)
-        self._due = {c: len(seen) for c, seen in self._seen.items() if self._coloured.get(c, 0) < len(seen)}
 
 
 def derive(program: str, trees: Mapping[str, TreeNode], lines: Sequence[Observation], phases: Sequence[Observation],
@@ -564,6 +585,7 @@ class MindFeed:
         self._stream_lock = threading.Lock()
         self._recording_id: str | None = None
         self._hardware: dict[str, str] = {}
+        self.hardware_colours, self.service_colours = LaneColours(health_colour), LaneColours(service_colour)
         self._services: dict[str, str] = {}
         self._launched = ("", 0.0)
         self._reassert_at: list[float] = []
@@ -765,6 +787,8 @@ class MindFeed:
             self._stream, self._recording_id = stream, recording
             self.mind.reset()
             self._hardware.clear()
+            self.hardware_colours.reset()
+            self.service_colours.reset()
             self._services.clear()
             self._launched = ("", 0.0)
             self._blueprint_key = None
@@ -818,6 +842,7 @@ class MindFeed:
             if self._hardware.get(row.name) != row.lane:
                 self._hardware[row.name] = row.lane
                 self.outlet.lane(rerun_layouts.hardware_lane(row.name), row.lane, now)
+                self.hardware_colours.note(rerun_layouts.hardware_lane(row.name), row.lane)
         self.outlet.note(rerun_layouts.HARDWARE_NOTE, cell_state.hardware_markdown(rows, now), now)
         # system
         found = processes()
@@ -834,6 +859,7 @@ class MindFeed:
                         self.outlet.event(f"box service {name}: {self._services[name]} -> {words}", "WARN" if words != "running" else "INFO", now)
                     self._services[name] = words
                     self.outlet.lane(rerun_layouts.system_lane(name), words, now)
+                    self.service_colours.note(rerun_layouts.system_lane(name), words)
         graph = cell_state.system_graph(status if status_fresh else None, discovery, self.rig, now=now, listening=listening(),
                                         processes=helpers, mind_feed=(last_line, "ssh tail"), health=rows)
         compose_text, compose_source = compose_file()
@@ -847,6 +873,8 @@ class MindFeed:
         if stream is not None:
             with self._stream_lock:
                 draw_system(stream, graph, now)
+                self.hardware_colours.apply(stream)
+                self.service_colours.apply(stream)
         # the blueprint: on a new recording, a program / service / device change, or a viewer that sends its own layout
         live_devices = frozenset(str(d.get("entity_root")) for d in (discovery or {}).get("devices") or () if d.get("live"))
         viewers = found["robot-view"] | found["data-recorder view"]
@@ -952,7 +980,7 @@ def replay(folder: Path, out: Path, *, tree_stack: Path | None = None) -> Path:
         if said is not None:
             outlet.event(f"mind: {said[1]}", said[0], observation.wall)
             draw_log(stream, said[0], said[1], observation.wall)
-    publisher._colour_lanes(stream, now=True)
+    publisher.colours.apply(stream, now=True)
     blueprint = rerun_layouts.live_tabs(trees={program: trees[program]}, body=rerun_layouts.BodyParts(reason="replay: no joints"),
                                         active_tab=1)
     stream.send_blueprint(blueprint, make_active=True, make_default=True)

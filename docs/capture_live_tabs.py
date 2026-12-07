@@ -24,7 +24,7 @@ from data_recorder.viewer import live_url, viewer_command  # noqa: E402
 
 
 def grab(display: str, path: Path) -> None:
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "x11grab", "-video_size", f"{SIZE[0]}x{SIZE[1]}", "-i", display,
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", "0", "-video_size", f"{SIZE[0]}x{SIZE[1]}", "-i", display,
                     "-frames:v", "1", str(path)], check=True)
 
 
@@ -36,10 +36,14 @@ def main() -> int:
     parser.add_argument("--settle", type=float, default=4.0, help="seconds after each click before the capture")
     parser.add_argument("--click", action="append", default=[], help="NAME=X,Y: click there (or NAME=key:End: press a key), then capture NAME.png")
     parser.add_argument("--prefix", default="")
+    parser.add_argument("--video", type=Path, default=None,
+                        help="record the clicks after the first --video-after of them as a muted H.264 mp4 (+ a .gif beside it)")
+    parser.add_argument("--video-after", type=int, default=0, help="how many --click steps happen before the recording starts")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     display = f":{free_display()}"
-    xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", f"{SIZE[0]}x{SIZE[1]}x24", "-nolisten", "tcp"],
+    # WHY -nocursor: the pointer parked on the tab bar covered the tab names in every shot
+    xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", f"{SIZE[0]}x{SIZE[1]}x24", "-nolisten", "tcp", "-nocursor"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     viewer = None
     try:
@@ -54,7 +58,13 @@ def main() -> int:
         _xdotool(display, "search --name . windowmove 0 0")
         time.sleep(1.0)
         grab(display, args.out / f"{args.prefix}initial.png")
-        for item in args.click:
+        recorder = None
+        for step, item in enumerate(args.click):
+            if args.video is not None and step == args.video_after and recorder is None:
+                recorder = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", "0", "-framerate", "10", "-video_size",
+                                             f"{SIZE[0]}x{SIZE[1]}", "-i", display, "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                                             "-preset", "veryfast", "-crf", "26", str(args.video)], stdin=subprocess.PIPE)
+                time.sleep(1.0)
             name, _, where = item.partition("=")
             if where.startswith("key:"):  # a key press (e.g. key:End: the time cursor to the newest data)
                 _xdotool(display, f"key {where[4:]}")
@@ -65,6 +75,13 @@ def main() -> int:
             time.sleep(args.settle)
             grab(display, args.out / f"{args.prefix}{name}.png")
             print(f"{name}: {args.out / f'{args.prefix}{name}.png'}")
+        if recorder is not None:
+            recorder.communicate(b"q", timeout=30)  # ffmpeg's own quit key: the mp4 is finalised
+            gif = args.video.with_suffix(".gif")
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(args.video), "-vf",
+                            "fps=6,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96[p];[b][p]paletteuse",
+                            str(gif)], check=True)
+            print(f"video {args.video} gif {gif}")
         return 0
     finally:
         stop(viewer, group=True)
