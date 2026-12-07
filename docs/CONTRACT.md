@@ -257,6 +257,7 @@ A recorder on another computer (the arm's mini PC) serves its output read-only o
 - `GET /status.json` → per-tree file count, bytes and the root's free bytes, the served count, plus the box's own fields.
 - When a response reaches EOF the server appends `{"tree", "path", "size", "mtime", "wall"}` to the ledger. A disk ring on the
   box deletes only files the ledger holds at their current size and mtime (never what has not been pulled).
-- `pull` copies each new or changed `(size, mtime)` to `<dest>/<tree>/<path>` through `<file>.part` (resumed by `Range`), keeps
+- `pull` copies each new or changed `(size, mtime)` to `<dest>/<tree>/<path>` (`--root-tree recorder`: that tree straight into
+  `<dest>/<path>`, so the archive reads like a local recorder folder: `dumps/index.jsonl`, `lowrate/`) through `<file>.part` (resumed by `Range`), keeps
   `<dest>/.pull_state.json`, excludes concurrent runs with a lock, and writes `<dest>/pull_status.json` (`ok`, `last_ok`, counts,
   errors) and `<dest>/remote_status.json`. Exit 0 ok, 1 some files failed, 2 the box did not answer.

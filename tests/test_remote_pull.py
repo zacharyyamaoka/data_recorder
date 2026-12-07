@@ -130,3 +130,11 @@ def test_globs_match_one_folder_level_and_the_walk_skips_unreachable_folders(tmp
     assert tree.may_contain("real_1") and not tree.may_contain("real_1/cycles") and not tree.may_contain("plan_1")
     from data_recorder.remote_pull import manifest
     assert sorted(e["path"] for e in manifest([tree])["trees"]["runs"]) == ["real_1.log", "real_1/attempts.jsonl"]
+
+
+def test_root_tree_lands_like_a_local_recorder_folder(box):
+    server, recorder, _, archive = box
+    assert pull(url(server), archive, root_tree="recorder").ok
+    assert (archive / "dumps" / "index.jsonl").exists() and (archive / "lowrate" / "lowrate_20261207T100000Z.rrd").exists()
+    assert (archive / "runs" / "pick_real_1" / "attempts.jsonl").exists() and not (archive / "recorder").exists()
+    assert pull(url(server), archive, root_tree="recorder").skipped == 4

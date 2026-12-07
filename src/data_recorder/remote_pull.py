@@ -368,8 +368,9 @@ def _fetch(url: str, target: Path, size: int, mtime: float, timeout: float) -> i
     return moved
 
 
-def pull(url: str, dest: Path | str, trees: list[str] | None = None, timeout: float = 30.0) -> PullResult:
-    """Copy every new or changed file the box lists into `dest/<tree>/<path>`. Idempotent (a file already here at the listed
+def pull(url: str, dest: Path | str, trees: list[str] | None = None, timeout: float = 30.0, root_tree: str | None = None) -> PullResult:
+    """Copy every new or changed file the box lists into `dest/<tree>/<path>` (`root_tree`'s files straight into `dest/<path>`,
+    so a pulled recorder folder reads like a local one: `dest/dumps/index.jsonl`, `dest/lowrate/`). Idempotent (a file already here at the listed
     size and mtime is skipped), resumable (an interrupted copy resumes from its .part), and concurrent runs exclude each other.
     Writes `dest/pull_status.json` and the box's /status.json as `dest/remote_status.json`."""
     dest = Path(dest)
@@ -409,7 +410,7 @@ def pull(url: str, dest: Path | str, trees: list[str] | None = None, timeout: fl
                     continue
                 key = f"{tree}/{relative}"
                 size, mtime = int(entry["size"]), float(entry["mtime"])
-                target = dest / tree / relative
+                target = dest / relative if tree == root_tree else dest / tree / relative
                 if state.get(key) == [size, mtime] and target.exists() and target.stat().st_size == size:
                     result.skipped += 1
                     continue
@@ -449,7 +450,7 @@ def _write_status(dest: Path, result: PullResult) -> None:
 
 def pull_main(args: argparse.Namespace) -> int:
     """`data-recorder pull`: 0 copied (or nothing new), 1 some files failed, 2 the box did not answer."""
-    result = pull(args.url, args.dest, trees=args.tree or None, timeout=args.timeout)
+    result = pull(args.url, args.dest, trees=args.tree or None, timeout=args.timeout, root_tree=args.root_tree)
     if result.unreachable:
         print(f"pull {result.url}: unreachable ({result.unreachable})", file=sys.stderr)
         return 2
@@ -463,6 +464,7 @@ def add_pull_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dest", required=True, help="the archive directory, e.g. /archive/datasets/bam_rig/minipc")
     parser.add_argument("--tree", action="append", default=None, help="only this tree (repeatable; default: every tree the box lists)")
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--root-tree", default=None, help="this tree's files go straight into --dest (e.g. recorder: dest/dumps, dest/lowrate)")
 
 
 def main(argv: list[str] | None = None) -> int:
