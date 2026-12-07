@@ -24,6 +24,7 @@ robot_diagnostics' `stock.jtc.coded_event` for `JtcMonitor.events`), so the host
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import fnmatch
 import logging
@@ -61,22 +62,38 @@ DEFAULT_RULES: tuple[Rule, ...] = (
 def load_rules(path: str | Path) -> tuple[Rule, ...]:
     """Rules from TOML, one ``[[trigger]]`` table each: ``name``, ``code`` (pattern), ``min_level`` (a number or a
     stdlib name such as "error")."""
-    return rules_from_tables(tomllib.loads(Path(path).read_text()).get("trigger", []), str(path))
+    where = str(path)
+    try:
+        document = tomllib.loads(Path(path).read_text())
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{where}: not valid TOML: {error}") from None
+    return rules_from_tables(document.get("trigger", []), where)
 
 
 def rules_from_tables(tables: Iterable[Mapping[str, Any]], where: str = "") -> tuple[Rule, ...]:
     """``[[trigger]]`` tables (a triggers file's, or the rig TOML's: `data-recorder run` reads them there) as Rules."""
     rules = []
-    for table in tables:
+    for number, table in enumerate(tables, 1):
         unknown = set(table) - {"name", "code", "min_level"}
         if unknown:
-            raise ValueError(f"{where}: [[trigger]] has unknown keys {sorted(unknown)}")
+            raise ValueError(f"{where}: [[trigger]] #{number} has unknown keys {sorted(unknown)}")
         if "name" not in table:
-            raise ValueError(f"{where}: [[trigger]] needs a 'name'")
+            raise ValueError(f"{where}: [[trigger]] #{number} needs a 'name'")
+        name = str(table["name"])
         level = table.get("min_level", 0)
         if isinstance(level, str):
-            level = logging.getLevelNamesMapping()[level.upper()]
-        rules.append(Rule(str(table["name"]), str(table.get("code", "")), int(level)))
+            named = logging.getLevelNamesMapping()
+            if level.upper() not in named:
+                raise ValueError(f"{where}: [[trigger]] {name!r} has min_level {level!r}, which is not a logging level "
+                                 f"name; use one of {', '.join(n.lower() for n in named)} or a number")
+            level = named[level.upper()]
+        if isinstance(level, bool) or not isinstance(level, int):
+            raise ValueError(f"{where}: [[trigger]] {name!r} has min_level {level!r}; it is a number or a level name")
+        code = str(table.get("code", ""))
+        if not code and level <= 0:
+            raise ValueError(f"{where}: [[trigger]] {name!r} has neither a 'code' nor a 'min_level', so it would dump "
+                             f"on every event; give it one")
+        rules.append(Rule(name, code, level))
     return tuple(rules)
 
 
@@ -134,8 +151,12 @@ def event_of(value: Any) -> Event | None:
 
     header = getattr(value, "header", None)
     meta = getattr(header, "meta", None) or {}
-    args = {key[len(EVENT_ARG_PREFIX):]: text for key, text in meta.items() if key.startswith(EVENT_ARG_PREFIX)}
-    return Event(meta.get(EVENT_CODE_KEY, ""), args, value.level, str(value.message), str(value.path),
+    args = {key[len(EVENT_ARG_PREFIX):]: str(text) for key, text in meta.items()
+            if isinstance(key, str) and key.startswith(EVENT_ARG_PREFIX)}
+    code = meta.get(EVENT_CODE_KEY, "")
+    # WHY ignore a non-str code: this runs inside FlightRecorder.write, in someone else's process; a malformed record
+    # must read as a plain log line, never raise out of the recorder
+    return Event(code if isinstance(code, str) else "", args, value.level, str(value.message), str(value.path),
                  getattr(header, "stamp", None))
 
 
@@ -143,13 +164,14 @@ def event_of(value: Any) -> Event | None:
 
 def bt_row_event(row: Mapping[str, Any], kinds: tuple[str, ...] = ("action", "subtree")) -> tuple[str, int, str, dict] | None:
     """robot_bt's trace row (`BehaviorTree(on_row=...)`, `{"type": "tick", "node", "path", "kind", "status"}`) as a
-    ``bt.node_failure`` event when a node of `kinds` turns FAILURE; None otherwise.
+    ``bt.node_failure`` event when a node of `kinds` turns FAILURE; None otherwise. The node's place in the tree is the
+    arg ``node_path`` (WHY: ``path`` is who sent the record, and an arg of that name collides with `LogRecord.event`).
     WHY not conditions or controls by default: a condition failing is how a fallback branches (it fails every tick of a
     healthy tree), and a control's FAILURE repeats its failed child's; an action or a subtree failing is the news."""
     if row.get("type") != "tick" or row.get("status") != "FAILURE" or row.get("kind") not in kinds:
         return None
     node = str(row.get("node", ""))
-    return "bt.node_failure", logging.WARNING, f"{node} failed", {"node": node, "path": str(row.get("path", "")),
+    return "bt.node_failure", logging.WARNING, f"{node} failed", {"node": node, "node_path": str(row.get("path", "")),
                                                                     "kind": str(row.get("kind", ""))}
 
 
@@ -177,7 +199,7 @@ class FlightRecorder:
                              lowrate=LowRateConfig(enabled=False),
                              output=OutputConfig(dir=output, discovery=output / "discovery.json"))
         self.service = None
-        self.fired: list[str] = []  # the reasons a dump was asked for, in order
+        self.fired: collections.deque[str] = collections.deque(maxlen=1000)  # the latest reasons a dump was asked for
 
     @property
     def dumps_dir(self) -> Path:

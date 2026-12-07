@@ -10,11 +10,13 @@ Mutation check: drop "any coded error" from DEFAULT_RULES and the end-to-end tes
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import re
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -72,7 +74,7 @@ def test_event_of_reads_code_and_args_and_ignores_other_messages():
 def test_bt_failure_rows_become_events():
     row = {"type": "tick", "node": "PickItem", "path": "Main/PickItem", "kind": "action", "status": "FAILURE"}
     assert bt_row_event(row) == ("bt.node_failure", logging.WARNING, "PickItem failed",
-                                 {"node": "PickItem", "path": "Main/PickItem", "kind": "action"})
+                                 {"node": "PickItem", "node_path": "Main/PickItem", "kind": "action"})
     assert bt_row_event({**row, "status": "SUCCESS"}) is None
     assert bt_row_event({**row, "kind": "condition"}) is None  # a fallback branching is not news
 
@@ -150,4 +152,87 @@ def test_a_coded_error_event_dumps_the_ring_before_and_5_s_after(tmp_path):
 def test_without_a_matching_rule_nothing_is_dumped(tmp_path):
     flight = run_twin(tmp_path / "out", rules=[rule for rule in DEFAULT_RULES if rule.name != "any coded error"],
                       seconds=1.5)
-    assert flight.fired == [] and not (flight.dumps_dir / "index.jsonl").exists()
+    assert not flight.fired and not (flight.dumps_dir / "index.jsonl").exists()
+
+
+# ── defects found in review (2026-12-07) ───────────────────────────────────────────────────────────────────────────────
+
+def test_a_bt_failure_row_is_a_valid_log_event_args_do_not_collide_with_the_sender_path():
+    row = {"type": "tick", "node": "PickItem", "path": "Main/PickItem", "kind": "action", "status": "FAILURE"}
+    code, level, text, args = bt_row_event(row)
+    record = LogRecord.event(code, text, path="cell.tree", level=level, header=Header(stamp=1.0), **args)
+    found = event_of(record)
+    assert (found.path, found.args["node_path"]) == ("cell.tree", "Main/PickItem")
+
+
+def odd_record(code):
+    """A log-record-shaped value whose meta holds a non-str code (like_keras' stdlib Header does not validate)."""
+    header = types.SimpleNamespace(stamp=1.0, meta={"event.code": code, "event.arg.x": 3})
+    return types.SimpleNamespace(header=header, path="p", tick=0, level=logging.ERROR, message="odd")
+
+
+@pytest.mark.parametrize("code", [5, 1.5, None, ["a"], b"a"])
+def test_event_of_ignores_a_non_str_code_instead_of_raising(code):
+    record = odd_record(code)
+    found = event_of(record)
+    assert found.code == "" and first_match(DEFAULT_RULES, found.code, found.level) is None
+    assert found.args == {"x": "3"}
+
+
+def test_a_flight_recorder_survives_a_malformed_code_in_write(tmp_path):
+    flight = FlightRecorder(tmp_path / "out", domain="sim")
+    flight.open(None)
+    try:
+        flight.write("cell.twin.log", odd_record(7), 1.0)
+        assert list(flight.fired) == []
+    finally:
+        flight.close()
+
+
+def toml_rules(tmp_path, text):
+    path = tmp_path / "triggers.toml"
+    path.write_text(text)
+    return path
+
+
+def test_load_rules_errors_name_the_file_and_the_rule(tmp_path):
+    missing = toml_rules(tmp_path, '[[trigger]]\ncode = "jtc.*"\n')
+    with pytest.raises(ValueError, match=r"triggers\.toml.*name"):
+        load_rules(missing)
+    level = toml_rules(tmp_path, '[[trigger]]\nname = "loud"\nmin_level = "loudest"\n')
+    with pytest.raises(ValueError, match=r"triggers\.toml.*'loud'.*'loudest'.*error"):
+        load_rules(level)
+    number = toml_rules(tmp_path, '[[trigger]]\nname = "x"\nmin_level = "10x"\ncode = "a"\n')
+    with pytest.raises(ValueError, match=r"triggers\.toml.*'x'"):
+        load_rules(number)
+
+
+def test_a_rule_with_neither_code_nor_level_would_fire_on_every_event_and_is_refused(tmp_path):
+    empty = toml_rules(tmp_path, '[[trigger]]\nname = "everything"\n')
+    with pytest.raises(ValueError, match=r"triggers\.toml.*'everything'.*code.*min_level"):
+        load_rules(empty)
+
+
+def test_fired_is_bounded(tmp_path):
+    flight = FlightRecorder(tmp_path / "out", domain="sim")
+    assert isinstance(flight.fired, collections.deque) and flight.fired.maxlen
+    for i in range(flight.fired.maxlen + 50):
+        flight.fired.append(f"r{i}")
+    assert len(flight.fired) == flight.fired.maxlen and flight.fired[-1] == f"r{flight.fired.maxlen + 49}"
+
+
+def test_two_matching_events_one_second_apart_make_one_dump(tmp_path):
+    flight = FlightRecorder(tmp_path / "out", domain="sim", after_s=0.3, min_interval_s=0.0)
+    flight.open(None)
+    try:
+        flight.write("cell.twin.joints", 1.0, 1.0)
+        for stamp in (2.0, 3.0):  # one second apart on the run's clock
+            record = LogRecord.event("jtc.collision", "bump", path="cell.jtc", level=logging.ERROR,
+                                     header=Header(stamp=stamp))
+            flight.write("cell.jtc.log", record, stamp)
+    finally:
+        flight.close()  # holds, then writes the one dump
+    assert len(flight.fired) == 2
+    entries = [json.loads(line) for line in (flight.dumps_dir / "index.jsonl").read_text().splitlines()]
+    assert len(entries) == 1, entries
+    assert entries[0]["reason"].startswith("any coded error: jtc.collision")
