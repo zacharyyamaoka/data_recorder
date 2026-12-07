@@ -78,9 +78,17 @@ def main(argv: list[str] | None = None) -> int:
     runs.add_argument("--keep", metavar="RUN_ID", default=None, help="pin this run so nothing retires it")
     runs.add_argument("--set-kind", nargs=2, metavar=("RUN_ID", "KIND"), default=None, help="change a run's kind")
     runs.add_argument("--tag", nargs=3, metavar=("RUN_ID", "KEY", "VALUE"), default=None, help="set one tag on a run")
+    from data_recorder.remote_pull import add_pull_arguments  # stdlib only: no rerun import
+    add_pull_arguments(commands.add_parser("pull", help="copy a remote box's recorder files into an archive (remote_pull.py, CONTRACT.md)"))
     args = parser.parse_args(argv)
-    return {"runs": _runs, "run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
+    return {"pull": _pull, "runs": _runs, "run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
             "handeye-view": _handeye_view}[args.command](args)
+
+
+def _pull(args: argparse.Namespace) -> int:
+    from data_recorder.remote_pull import pull_main
+
+    return pull_main(args)
 
 
 def _runs(args: argparse.Namespace) -> int:

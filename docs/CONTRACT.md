@@ -245,3 +245,18 @@ rig = "bam-arm"                       # the discovery doc's rig:<name>
 
 (Written one table per line here for brevity; the real file is normal multi-line TOML.) `~` expands. Every key
 has the default shown; an unknown key is refused with its name (a typo should fail loudly).
+
+## Remote files `data-recorder-remote/1` (added 2026-12-07, adds-only)
+
+A recorder on another computer (the arm's mini PC) serves its output read-only over HTTP and the workstation pulls it
+(`data_recorder.remote_pull`, stdlib only). Box: `python -m data_recorder.remote_pull serve --tree recorder=/recorder --port 8077
+--ledger <dir>/served.jsonl`. Workstation: `data-recorder pull --url http://<box>:8077 --dest /archive/datasets/bam_rig/<box>`.
+
+- `GET /manifest.json` → `{"schema", "host", "time", "trees": {tree: [{"path", "size", "mtime"}]}}`; a tree is `name=/root[:glob,glob][@Nh]`.
+- `GET /files/<tree>/<path>` → bytes, `Range` honoured (206); dot-files, `*.part` and paths outside the root are 404.
+- `GET /status.json` → per-tree file count, bytes and the root's free bytes, the served count, plus the box's own fields.
+- When a response reaches EOF the server appends `{"tree", "path", "size", "mtime", "wall"}` to the ledger. A disk ring on the
+  box deletes only files the ledger holds at their current size and mtime (never what has not been pulled).
+- `pull` copies each new or changed `(size, mtime)` to `<dest>/<tree>/<path>` through `<file>.part` (resumed by `Range`), keeps
+  `<dest>/.pull_state.json`, excludes concurrent runs with a lock, and writes `<dest>/pull_status.json` (`ok`, `last_ok`, counts,
+  errors) and `<dest>/remote_status.json`. Exit 0 ok, 1 some files failed, 2 the box did not answer.
