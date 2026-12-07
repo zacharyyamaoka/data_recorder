@@ -106,12 +106,37 @@ SOURCES: dict[int, tuple[str, str]] = {
     86: ("Linux ftrace", "https://docs.kernel.org/trace/ftrace.html"),
     87: ("Viam — fragments (config reuse)", "https://docs.viam.com/fleet/reuse-configuration/"),
     88: ("Rerun — get data out (local catalog, DataFusion)", "https://rerun.io/docs/howto/get-data-out"),
+    # second pass (2026-12-07)
+    89: ("Freedom Robotics — docs index (llms.txt)", "https://docs.freedomrobotics.ai/llms.txt"),
+    90: ("Freedom Robotics — severity escalation", "https://docs.freedomrobotics.ai/docs/alerts-severity-escalation"),
+    91: ("Freedom Robotics — expected available", "https://docs.freedomrobotics.ai/docs/expected-available-management"),
+    92: ("Freedom Robotics — bandwidth tuning", "https://docs.freedomrobotics.ai/docs/bandwidth-tuning"),
+    93: ("Freedom Robotics — changelog (ends Apr 2023)", "https://docs.freedomrobotics.ai/changelog"),
+    94: ("DroneDeploy acquires Rocos (Robot Report)", "https://www.therobotreport.com/dronedeploy-acquires-robotics-software-startu-rocos/"),
+    95: ("Open-RMF rmf_api_msgs (task_state, task_log, log_entry)", "https://github.com/open-rmf/rmf_api_msgs"),
+    96: ("ReductStore — conditional query", "https://www.reduct.store/docs/conditional-query"),
+    97: ("ReductStore — query directives (#ctx_before/#ctx_after)", "https://www.reduct.store/docs/conditional-query/directives/querying"),
+    98: ("ReductStore — data replication", "https://www.reduct.store/docs/guides/data-replication"),
+    99: ("ros2_tracing", "https://github.com/ros2/ros2_tracing"),
+    100: ("CARET (TIER IV)", "https://github.com/tier4/caret"),
+    101: ("TIER IV driving_log_replayer v2 — overview", "https://tier4.github.io/driving_log_replayer_v2/overview"),
+    102: ("TIER IV driving_log_replayer — result format", "https://tier4.github.io/driving_log_replayer/result_format"),
+    103: ("Isaac ROS Data Recorder — event recorder", "https://nvidia-isaac-ros.github.io/v/release-3.2/repositories_and_packages/isaac_ros_nova/isaac_ros_data_recorder/tutorials/tutorial_event_recorder_realsense.html"),
+    104: ("LeRobotDataset v3", "https://huggingface.co/docs/lerobot/lerobot-dataset-v3"),
+    105: ("RLDS (archived Nov 2025)", "https://github.com/google-research/rlds"),
+    106: ("SwRI bag-database (archived)", "https://github.com/swri-robotics/bag-database"),
+    107: ("Picnic — Intelligent Control Center", "https://jobs.picnic.app/blogs/our-vision-of-building-an-intelligent-control-center-for-fulfilment"),
+    108: ("Ember Robotics (YC launch)", "https://www.ycombinator.com/launches/MlX-ember-robotics-datadog-for-robots"),
+    109: ("OTTO Fleet Manager release (secondary)", "https://www.robotics247.com/article/otto_motors_releases_software_to_provide_new_visibility_into_mobile_robot_fleet_performance"),
+    110: ("MiR Insights", "https://mobile-industrial-robots.com/products/software/mir-insights"),
+    111: ("Brain Corp — BrainOS", "https://braincorp.com/brain-os"),
 }
 
 SLICES = ("Record", "Keep", "Find", "Look", "Replay")
 
 # ------------------------------------------------------------------------------------------------------------ the entries
 # Each: name, lane, what, model (domain nouns), approach/features, posture, steal (list), sources, matrix {slice: (0-2, text)}
+# Optional: new=True (added in the second pass, badged), vault="..." (vault notes behind the entry, shown beside the web sources)
 ENTRIES: list[dict] = [
     dict(name="Rerun", lane="Viewers & formats",
          what="Open-source SDK + viewer for time-indexed multimodal robot data; commercial Rerun Hub catalog on top.",
@@ -165,14 +190,40 @@ ENTRIES: list[dict] = [
          steal=["A panel is just (type, config, bindings) — the minimum a BAM layout dataclass needs to compile to any viewer."],
          src=[17, 21],
          m={"Record": (0, "—"), "Keep": (0, "—"), "Find": (0, "—"), "Look": (2, "Foxglove-1.x panels"), "Replay": (0, "playback")}),
+    dict(name="Foxglove SDK sinks", lane="Viewers & formats", new=True,
+         what="The Foxglove SDK's own shape: Context → typed Channels → Sinks.",
+         model="Context · Channel (typed, schema-bound) · Sink (MCAP file writer, local WebSocket server, remote-access gateway with a device token).",
+         features="Sinks are added and removed at runtime; with no sink configured the message is dropped.",
+         posture="SDK open (MIT).",
+         steal=["The recorder is a <b>sink</b> and backends are swappable — Zach's Dec 4 call, already shipped by a vendor. Copy the shape, not the dependency."],
+         src=[], vault="Foxglove SDK documentation (clipping)",
+         m={"Record": (1, "typed channels"), "Keep": (1, "MCAP sink"), "Find": (0, "—"), "Look": (1, "WS sink"), "Replay": (0, "—")}),
+    dict(name="Isaac ROS Data Recorder", lane="Viewers & formats", new=True,
+         what="NVIDIA's MCAP recorder with an event recorder, a validator and a replayer.",
+         model="Event = start/end (services) · look_back_window (default 60 s) · rolling MCAP splits (max_bag_duration ≤ look-back) · H.264 CompressedImage.",
+         features="The look-back ring is rotating files on <b>disk</b>, not RAM; it keeps a matching window after the end; isaac_ros_data_validation checks drops/desync; isaac_ros_data_replayer plays back.",
+         posture="Open source (licence unverified).",
+         steal=["A <b>disk ring of split files</b> for video/depth beside the RAM ring for small signals.",
+                "An event is a span (start/end); run a validator on every dump."],
+         src=[103],
+         m={"Record": (1, "MCAP + H.264"), "Keep": (2, "disk look-back"), "Find": (0, "—"), "Look": (0, "—"), "Replay": (1, "replayer")}),
+    dict(name="Cell cameras (Frigate, tplot2)", lane="Viewers & formats", new=True,
+         what="A camera on the cell as a recorder with a frame API; video on the telemetry scrubber.",
+         model="Frigate: 24/7 recording · still at time t · clip t1..t2. tplot2: video synced to the plot timeline.",
+         features="Zach 2024: \"Using a video of the robot! So smart. It's like being able to rewatch the past\"; Nov 2026: cameras \"allows me to do replay\".",
+         posture="Frigate, go2rtc open.",
+         steal=["The observability camera is a channel with a <b>frame-at-t</b> API, on the recorder's clock."],
+         src=[], vault="Frigate (SOFTWARE); Observability Cameras (2026-10-18); Kaizen; Security Camera",
+         m={"Record": (1, "video"), "Keep": (2, "24/7 NVR"), "Find": (1, "clip by range"), "Look": (1, "frames"), "Replay": (1, "rewatch")}),
     dict(name="Formant", lane="Fleet / ops",
          what="Closed SaaS for robot fleet ops: agent → cloud dashboards, teleop, events; pivoted to an AI layer (F3, 2025).",
          model="Device (selected by tags) · typed Stream (numeric, bitset, text, location, health…) · Datapoint · Asset (big media, by URL) · Event (severity, datapoint/online/offline triggers, stateful) · Annotation (time span + template).",
          features="Per-stream rate caps (0–5 Hz); four agent buffers reported as their own stream; on-demand streams stay on robot until requested and show as a purple span on the timeline.",
          posture="Closed, per-device enterprise pricing.",
          steal=["<b>Mark uploaded/available spans on the timeline</b> — Keep made visible in Look.",
-                "Report the ring's own fill level as a stream, so a full buffer is visible, not silent."],
-         src=[22, 23, 24, 25],
+                "Report the ring's own fill level as a stream, so a full buffer is visible, not silent.",
+                "<i>2nd pass, from the vault's Formant docs mirror:</i> <b>task summaries</b> (a JSON Schema you upload, one summary per mission = a pick summary row); <b>intervention requests</b> recorded as data; event actions that <b>switch ingestion config</b>; stateful events with <code>jq</code>; immutable events; drops raise <code>Throttled</code> in the producer; <code>$.agent.health</code>; telemetry (stored) vs realtime (never stored); ClickHouse SQL analytics; 6-month default retention."],
+         src=[22, 23, 24, 25], vault="Formant (DOCS) mirror; Format Documentation (Zach, Jul 2025)",
          m={"Record": (1, "fixed stream types"), "Keep": (2, "on-demand buffers"), "Find": (1, "device timeline"), "Look": (1, "dashboards"), "Replay": (0, "—")}),
     dict(name="InOrbit / OpenRobOps", lane="Fleet / ops",
          what="Vendor-neutral RobOps cloud; open-sourced its fleet manager as OpenRobOps (Apache-2.0, 2026).",
@@ -234,6 +285,41 @@ ENTRIES: list[dict] = [
          steal=["Per-source recording policy <b>matched by pattern</b>, with a budget and an on-disk vs upload switch."],
          src=[40],
          m={"Record": (2, "proto per source"), "Keep": (2, "per-source options"), "Find": (1, "item queries"), "Look": (0, "—"), "Replay": (0, "—")}),
+    dict(name="Freedom Robotics", lane="Fleet / ops", new=True,
+         what="Closed fleet SaaS, dormant (changelog ends Apr 2023). Its full guide set is mirrored in the vault; Zach read it while live (Jul 2025).",
+         model="Account → Fleet → Zone (nested) → Device → Topic (ROS-style name + type); Agent (ROS / Python / Protobuf / REST); Smart Alert; Statistic; Deployment → Service.",
+         features="Alert types: data outside bounds, not connected, not active, system resources, topic bandwidth. <b>Severity escalates by duration</b>; notifications with min duration + dedup; <b>Investigate opens the replay at the alert</b>; resolve needs a comment. <b>Expected Available</b> (schedule / active / boolean / JSON-LISP expression over topic values) gates alerts and is the statistics denominator. Per-topic upload Hz with wildcards; upload-queue length as health; share-link for a time range; alert heatmap on the fleet map.",
+         posture="Closed; dormant, no acquisition found.",
+         steal=["An <b>availability denominator</b> written as an expression, used to gate alerts and compute uptime.",
+                "Escalate by how long a problem lasts; min-duration + dedup before notifying; Investigate = open the replay at the alert.",
+                "Zach, Jul 2025: \"logging polciies or application triggers … are all just policies ontop of the context\"."],
+         src=[89, 90, 91, 92, 93], vault="MOC - Freedom Robotics Guides (79 pages); Freedom Robotics Docs (Zach)",
+         m={"Record": (1, "topics"), "Keep": (1, "per-topic Hz"), "Find": (2, "alerts, availability"), "Look": (1, "stream, heatmap"), "Replay": (1, "replay at alert")}),
+    dict(name="Open-RMF", lane="Fleet / ops", new=True,
+         what="Open fleet manager; its task log is shaped like the task.",
+         model="task_state (booking, assignee, status, phases, interruptions, cancellation) · task_log = phases{i: {log[], events{j: [log_entry]}}} · log_entry {seq (monotonic), tier info|warning|error, unix_millis_time, text}.",
+         features="Fleet adapters push state over a websocket to rmf-web's api-server (Postgres).",
+         posture="Open (Apache-2.0), alive.",
+         steal=["A <b>task-shaped log</b>: pick → phase (approach, grasp, lift, place) → event → entries with a monotonic seq — Zach's Nov 13 procedure → step, standardised."],
+         src=[95],
+         m={"Record": (2, "task log tree"), "Keep": (0, "—"), "Find": (1, "by task"), "Look": (1, "rmf-web"), "Replay": (0, "—")}),
+    dict(name="Dexory", lane="Fleet / ops", new=True,
+         what="Warehouse-scanning fleet; ROSCon talk Zach took notes on (Jul 2025).",
+         model="Rolling 10-minute rosbag buffer · auto-save on failure · release: freeze → endurance → a couple of robots → fleet.",
+         features="500 GB bags are the pain; remote debug over Tailscale. Zach: \"They always have 10 minutes backwards of rosbags. if automtically trigger then perhaps it saves it?\"",
+         posture="Internal.",
+         steal=["A disk ring measured in minutes for heavy data; staged rollout gated on recorded KPIs."],
+         src=[], vault="Dexory (ORG); Mobile Robotics Scale-up Leveraging ROS (PRESENTATION)",
+         m={"Record": (1, "rosbags"), "Keep": (2, "10 min disk ring"), "Find": (0, "—"), "Look": (0, "—"), "Replay": (1, "sim + bag tests")}),
+    dict(name="Picnic ICC · Ember · fleet BI", lane="Fleet / ops", new=True,
+         what="Operator-verdict logging (Picnic), prioritised sync (Ember), and the business-outcome dashboards of Brain Corp, Locus, MiR, OTTO.",
+         model="Picnic: alert = dbt SQL model over ClickHouse every 30–60 s → operator accept/reject, verdict logged with a reason. Ember: edge analysis + prioritised sync. BI vendors: area cleaned, picks/hour, OEE; OTTO replays fleet snapshots as video.",
+         features="Always-accepted alerts get automated; always-rejected ones get fixed. Rocos went to DroneDeploy (2021). Balena / Mender / ThingsBoard / Miru are the control plane under a recorder (Zach's Dec 4 call: balenaOS).",
+         posture="Closed (blogs, launch pages).",
+         steal=["<b>Log your verdict on every trigger</b> as a coded event — the training signal for the rules themselves.",
+                "An explicit upload priority: events before bulk."],
+         src=[107, 108, 109, 110, 111, 94],
+         m={"Record": (1, "verdicts"), "Keep": (1, "priority sync"), "Find": (1, "KPIs"), "Look": (2, "BI dashboards"), "Replay": (0, "—")}),
     dict(name="Roboto", lane="Data platforms",
          what="Hosted search + analytics over robot logs (ROS bags, MCAP, ULog, Parquet).",
          model="Dataset · File · Topic · <b>Message path</b> · Event (time span anchored to dataset/file/topic/path) · Device · <b>Session</b> (computed window over files) · Action/Invocation · Trigger · Collection · tags + typed metadata.",
@@ -260,6 +346,32 @@ ENTRIES: list[dict] = [
                 "Scope-name indirection so one check runs on any arm/rig."],
          src=[46, 47, 48],
          m={"Record": (1, "channels"), "Keep": (1, "disk-backed stream"), "Find": (2, "rules → annotations"), "Look": (1, "plots"), "Replay": (1, "retro rules")}),
+    dict(name="ReductStore", lane="Data platforms", new=True,
+         what="Open time-series blob store for the edge; the store under INSAION. Evaluated by Zach Jul 2025 as the edge tier.",
+         model="Bucket (FIFO quota drops oldest / HARD refuses writes) · Entry (one source) · Record (timestamp, content type, string labels) · Replication task (source → remote, entry globs, when, dst_prefix).",
+         features="JSON conditional queries: <code>{\"&amp;code\": {\"$eq\": \"GRASP_SLIP\"}}</code> with directives <code>#ctx_before</code>/<code>#ctx_after</code> that pull the window around each match; replication backed by a transaction log, copies only new records.",
+         posture="Open core, Rust, alive (licence details unverified).",
+         steal=["A trigger as one <b>data-shaped condition that carries its own window</b>; the same condition picks what syncs edge → central. TOML-able, so it fits BAM's trigger rules.",
+                "A FIFO-quota bucket is a disk ring for free."],
+         src=[96, 97, 98, 36], vault="ReductStore - Evaluation for BAM Data Strategy; How to know it's right (Zach, Nov 2025)",
+         m={"Record": (1, "labels"), "Keep": (2, "FIFO + replication"), "Find": (2, "conditions + ctx"), "Look": (0, "—"), "Replay": (0, "—")}),
+    dict(name="LeRobotDataset v3 + RLDS", lane="Data platforms", new=True,
+         what="The open episode formats for robot learning.",
+         model="LeRobot v3: meta/info.json (schema, fps, path templates) · meta/stats.json · meta/episodes/ (offsets) · many episodes per Parquet/MP4 shard. RLDS: episode metadata + steps with is_first / is_last / is_terminal.",
+         features="v2's one-file-per-episode broke at scale; episodes are rebuilt from offsets. RLDS: is_last without is_terminal = truncated (repo archived Nov 2025). Zach 2025: \"We should defintly be based around this...\"",
+         posture="Open; LeRobot very active.",
+         steal=["A pick is an <b>index row</b> (pick_id, start/end, outcome, offsets into shared chunks), never its own file.",
+                "Terminal vs truncated, so an e-stopped pick is never read as finished."],
+         src=[104, 105], vault="like_keras dataset notes (Zach, 2025); MOC - Run Data (Nov 17 2026)",
+         m={"Record": (2, "episode schema"), "Keep": (2, "sharded"), "Find": (1, "episode index"), "Look": (1, "visualizer"), "Replay": (1, "dataset replay")}),
+    dict(name="SwRI bag-database (cautionary)", lane="Data platforms", new=True,
+         what="Web catalog over a directory of ROS 1 bags; archived Jun 2025.",
+         model="Watched directory · bag metadata · search · REST · post-process scripts.",
+         features="Died with its container format.",
+         posture="Open, archived.",
+         steal=["Index your own records (robot_msgs + coded events), not the file format."],
+         src=[106],
+         m={"Record": (0, "—"), "Keep": (1, "bags"), "Find": (2, "search"), "Look": (0, "—"), "Replay": (0, "—")}),
     dict(name="Applied Intuition / Foretellix", lane="AV log & resim",
          what="AV tooling: log management, log replay vs re-simulation; scenario coverage.",
          model="Log · segment (30 s) with per-topic message count + max gap · workflow requirements · open-loop replay vs closed-loop resim; Foretellix: scenario detectors over logs and sim alike.",
@@ -274,9 +386,10 @@ ENTRIES: list[dict] = [
          model="Trigger (hand-written, later a classifier on an intermediate network layer) · campaign · clip · shadow-mode disagreement · frozen evaluation set.",
          features="221 triggers (CVPR 2021); shadow model runs silently and is compared with the live stack; each fixed failure becomes a unit test.",
          posture="Internal.",
-         steal=["<b>Shadow mode</b>: run a candidate planner/grasp scorer beside the live one, log disagreements as coded events, use them as triggers.",
-                "Every fixed failure becomes a frozen clip every future build replays."],
-         src=[54, 55],
+         steal=["<b>Shadow mode</b>: run a candidate planner/grasp scorer beside the live one, log disagreements as coded events, use them as triggers. BAM already has the tap: <code>live.shadow()</code> (like_keras 692fad6).",
+                "Every fixed failure becomes a frozen clip every future build replays.",
+                "<i>2nd pass, vault talk clippings (AI Day 2022, Autonomy Day 2019, ICCV25):</i> three trigger kinds — hand rules, small nets, and <b>predicted vs what happened</b>; retroactive labelling (\"rewind time\"); old failures replayed against every new network; curated eval sets (126 clips → 13,900 fixed training clips)."],
+         src=[54, 55], vault="Tesla AI Day 2022; How AI Powers Self-Driving Tesla; Ashok Elluswamy ICCV25",
          m={"Record": (1, "clips"), "Keep": (2, "trigger campaigns"), "Find": (1, "eval sets"), "Look": (0, "—"), "Replay": (2, "shadow + regress")}),
     dict(name="Zoox reproducibility (+ Waymo, Aurora)", lane="AV log & resim",
          what="Zoox patent: re-run a component on its own logged inputs and compare to its logged outputs.",
@@ -296,6 +409,40 @@ ENTRIES: list[dict] = [
                 "Replay driven by <b>completion, not wall clock</b> (Apex coordinator)."],
          src=[59, 60, 61, 62, 63],
          m={"Record": (1, "boundary I/O"), "Keep": (0, "—"), "Find": (0, "—"), "Look": (0, "—"), "Replay": (2, "deterministic")}),
+    dict(name="Mytra (Actuate 2025)", lane="AV log & resim", new=True,
+         what="Warehouse robots: every move auto-recorded to MCAP and replayed headless as tests.",
+         model="Bot MCAP (cached on bot, some uploaded) · headless service replay from the MCAP · open-loop CI suite of good scenarios · mock bot at scale · OTA canary on one robot.",
+         features="Zach's notes on the talk: \"They record all the data so that they can iterate faster on historical data... like automated unit tests..\" and \"This is the #1 reason I want to use simulation!!!\"",
+         posture="Internal practice (conference talk).",
+         steal=["Every dump is a candidate replay test; promote the good ones into CI."],
+         src=[], vault="Actuate 2025 - Unnatural Selection (Video); Mytra (ORG); MOC - Testing Robotic Systems",
+         m={"Record": (2, "MCAP every move"), "Keep": (1, "cache on bot"), "Find": (0, "—"), "Look": (1, "Foxglove"), "Replay": (2, "replay as CI")}),
+    dict(name="TIER IV log replayer + ros2_tracing / CARET", lane="AV log & resim", new=True,
+         what="Open-source replay-as-test for Autoware, and the ROS 2 tracing stack.",
+         model="Scenario = pre-filtered rosbag2 (input topics, time range) + pass conditions → open-loop Autoware → evaluators → result.jsonl (last line = verdict) + result bag; update-condition. ros2_tracing: LTTng tracepoints in rcl/rclcpp/rmw, snapshot mode; CARET: path latency.",
+         features="ros2_tracing: a trace started late can't be decoded without its init metadata. CARET hooks via LD_PRELOAD and measures latency along a declared path.",
+         posture="Open (Apache-2.0), alive.",
+         steal=["A <b>replay case</b> = input slice + conditions → verdict file; last run's numbers become the next run's ruler.",
+                "Pin a <b>start-of-run snapshot</b> (versions, wiring, params) into every dump; measure latency per declared path."],
+         src=[101, 102, 99, 100], vault="MOC - Pipeline Profiler; MOC - Data Recorder",
+         m={"Record": (1, "tracepoints"), "Keep": (1, "snapshot mode"), "Find": (0, "—"), "Look": (1, "Trace Compass"), "Replay": (2, "open-loop + verdict")}),
+    dict(name="Actuate 2024: Blue River, farm-ng", lane="AV log & resim", new=True,
+         what="Two talks Zach photographed: what to log, and where replay sits in verification.",
+         model="Blue River log header: monotonic + realtime time, send + arrival time per message, start times, boot UUID of every device. farm-ng ladder: flat sim → MuJoCo → log replay (Foxglove/Rerun) → live test.",
+         features="Zach's notes: \"Code looks the same wether in sim, real or logs\", \"Log over verbose\", \"New rule, nothing custom!!!\"",
+         posture="Talks (Actuate 2024).",
+         steal=["<b>Boot UUID + two clocks</b> in the run header — what makes the rig PC + mini PC timeline joinable.",
+                "Replay is a rung between sim and live, not a substitute for either."],
+         src=[], vault="Actuate notes (APPLE NOTE); Sources/Images/Actuate notes 1, 5, 6",
+         m={"Record": (2, "header discipline"), "Keep": (0, "—"), "Find": (0, "—"), "Look": (0, "—"), "Replay": (1, "ladder")}),
+    dict(name="copper-rs / Basis", lane="AV log & resim", new=True,
+         what="Robot runtimes whose log is the replay input.",
+         model="copper-rs: one log of every message + the clock; a per-cycle record of each task's output and timing; fsck / log-stats. Basis: MCAP + deterministic_replay.",
+         features="Zach on copper: \"This is exactly what I was thinking\".",
+         posture="Open source.",
+         steal=["A per-tick record of every component's output and timing is the cheapest input log for recompute."],
+         src=[], vault="Robot Control Architectures Beyond ros2_control (2026-11-15)",
+         m={"Record": (2, "every message + clock"), "Keep": (1, "log"), "Find": (0, "—"), "Look": (0, "—"), "Replay": (2, "deterministic")}),
     dict(name="OpenTelemetry", lane="Adjacent domains",
          what="CNCF standard for traces, metrics, logs (+ profiles alpha 2026) with OTLP and a Collector.",
          model="Resource (who: service.name, host, version…, once per batch) · LogRecord(Timestamp, ObservedTimestamp, Severity, Body, Attributes, TraceId) · <b>event = LogRecord + EventName</b> · span · metric + exemplars.",
@@ -352,8 +499,27 @@ ENTRIES: list[dict] = [
          m={"Record": (2, "typed events"), "Keep": (2, "ring + dump"), "Find": (0, "—"), "Look": (1, "JMC timeline"), "Replay": (0, "—")}),
 ]
 
+ENTRIES += [
+    dict(name="Diagnostics records (ros2_medkit, PX4 events)", lane="Adjacent domains", new=True,
+         what="The vault's diagnostics lane, which the first pass cited without its contents.",
+         model="Seven record kinds (signal, live value, diagnostic, procedure → step, event, log, metric) on run_id + one clock; ros2_medkit/SOVD fault lifecycle PREFAILED → CONFIRMED → HEALED with freeze frames and a rosbag around each fault; PX4/MAVLink events declared with id + typed args.",
+         features="Greenwave / Autoware: the observer judges staleness against a period the producer declared; \"can't tell\" is never green.",
+         posture="Open.",
+         steal=["PX4's <b>declared events</b> are the event-code registry; a confirmed fault opens a dump the way medkit captures a bag."],
+         src=[], vault="C - Logs, Events, Diagnostics, Procedures; C - Diagnostics Record; ros2_medkit (SOFTWARE); MOC - Diagnostics",
+         m={"Record": (2, "7 kinds, declared events"), "Keep": (1, "freeze frames"), "Find": (1, "fault model"), "Look": (0, "—"), "Replay": (0, "—")}),
+    dict(name="dora logs · app flight recorders · changepoints", lane="Adjacent domains", new=True,
+         what="Logs as a dataflow topic; save-the-last-N-seconds recorders readable by agents; shift detection over KPI series.",
+         model="dora: node.log(level, msg, fields) → dora/logs topic. Jam.dev: rolling 2-min buffer + MCP server; Playwright/rrweb: filmstrip + event lanes on one clock. E-Divisive (Hunter, Otava): 12,321 changepoints → 178 commits.",
+         features="Recorder subscribes to the log topic like any port; agents read dumps over MCP (Alloy does it for fleets).",
+         posture="Open (dora, Playwright, rrweb, Otava); Jam.dev closed.",
+         steal=["Expose dumps to agents through MCP.", "Once recompute runs nightly, detect shifts in its per-SHA match rate; don't eyeball them."],
+         src=[], vault="Python - Dora User Guide; C - Flight Recorder Debugging; C - Trace Viewer Shape; C - Changepoint Detection (E-Divisive)",
+         m={"Record": (1, "log topic"), "Keep": (2, "rolling buffer"), "Find": (1, "shifts"), "Look": (1, "filmstrip"), "Replay": (1, "agent-readable")}),
+]
+
 BAM_ROW = {"Record": (2, "robot_msgs + coded events"), "Keep": (2, "ring, run/1.x, RecordingPolicy"),
-           "Find": (1, "catalog.py, 2 machines"), "Look": (2, "Rerun robot-view"), "Replay": (0, "review replay only")}
+           "Find": (1, "catalog.py, 2 machines"), "Look": (2, "Rerun robot-view"), "Replay": (1, "review replay + shadow tap")}
 
 # ------------------------------------------------------------------------------------------------- converged / diverged
 CONVERGED = [
@@ -364,6 +530,9 @@ CONVERGED = [
     ("Events are log records with a code", "OTel 2025–26, DLT non-verbose, DEM, Zach's Oct 23 decision", [66, 78, 77]),
     ("Layouts are data, kept apart from the data source", "Rerun .rbl, Foxglove JSON/dataclasses, PlotJuggler XML", [4, 12, 19]),
     ("Low-cardinality identity, high-cardinality payload", "OTel Resource, Prometheus/Loki labels, Datadog tags", [67, 70, 71]),
+    ("An incident becomes a replay test", "Tesla, Mytra, TIER IV replayer, Waymo/Aurora, Zach (Jun 2026)", [55, 101, 58]),
+    ("A task-shaped log: run → step → event", "Open-RMF task_log, Orbit Run → RunEvent, FOQA phase, Formant task summary", [95, 39, 75]),
+    ("A run header makes a dump readable alone", "OTel Resource, Blue River boot UUID + clocks, ros2_tracing init, MCAP Metadata", [67, 99, 9]),
 ]
 DIVERGED = [
     ("Where triggers run", "edge, before upload (FleetWise, Heex, Tesla)", "cloud, after ingest (Formant, Roboto, Viam cloud)", "edge (data_recorder rules) — add retroactive runs"),
@@ -372,33 +541,61 @@ DIVERGED = [
     ("Viewer- vs fleet-centric", "one recording deep (Rerun, PlotJuggler)", "many robots wide (Formant, InOrbit)", "robot-view deep; Z0 summary thin"),
     ("Replay", "open-loop playback (rosbag2, Foxglove)", "deterministic recompute / resim (Zoox, Applied, Apex)", "nothing yet — the main build"),
     ("Open vs closed", "open parts (MCAP, Rerun, Lichtblick, Transitive, ORO)", "closed platforms (Formant, Foxglove app, Roboto)", "open parts; market churn says so"),
+    ("Where events come from", "inside the stack (Heex, Formant custom, PX4)", "computed afterwards (Roboto, Sift, FOQA)", "inside; add backfill"),
+    ("Where the ring lives", "RAM (rosbag2 snapshot, JFR, BAM RingSink)", "disk splits (Isaac, Dexory, ReductStore FIFO)", "RAM today; heavy channels belong on disk"),
 ]
 
 # ------------------------------------------------------------------------------------------------------- stock-part table
 STOCK = [
     ("Record", "Schema of record", "robot_msgs dataclasses → MCAP jsonschema; OTel-style Resource", "Resource header (robot, site, SHA, hw rev) once per run in MCAP Metadata", [9, 67]),
     ("Record", "Coded events", "LogRecord meta code/args (done Dec 7); DLT/OTel semconv dictionary", "A versioned event-code registry with a schema per code, linted", [66, 78]),
+    ("Record", "Run header (2nd pass)", "MCAP Metadata; Blue River header; ros2_tracing init snapshot", "Boot UUID per machine, monotonic + wall clock, send + arrival time, graph/config snapshot pinned into every dump", [9, 99]),
+    ("Record", "Pick / episode record (2nd pass)", "LeRobot v3 episode index; Open-RMF task_log; RLDS flags", "One index row per pick (offsets into shared chunks), phases as steps, terminal vs truncated", [104, 95, 105]),
     ("Record", "Diagnostics lifecycle", "io-diagnostics DiagnosticRecord + AUTOSAR DEM semantics", "Debounce, freeze frame at first/last, aging, per-cycle scoping", [77]),
     ("Keep", "Kept container", "MCAP, 60 s chunks (run/1.x)", "Move recorder dumps + low-rate log off .rrd onto run/1.x MCAP (merge the two recorders)", [9, 18]),
     ("Keep", "Ring + trigger", "data_recorder RingSink + Trigger/Window/budget (exists)", "FleetWise fields: rising edge, min re-trigger interval, priority, expiry; lock dumped spans (EDR)", [33, 79]),
     ("Keep", "Always-on thin log", "historian deadband / swinging door", "Per-channel deadband in Fidelity instead of fixed 2 Hz", [80]),
+    ("Keep", "Heavy-channel ring (2nd pass)", "Isaac look-back splits; ReductStore FIFO bucket", "Disk ring of rolling MCAP splits for video/depth beside the RAM ring", [103, 96]),
     ("Keep", "Upload", "Foxlet pattern: index all, upload on demand, protect pending; INSAION jobs", "The uploader box (Nov 30 P1) — not built", [15, 36]),
     ("Find", "Catalog", "data_recorder catalog.py + Rerun local catalog / DataFusion", "Per-chunk card: per-signal stats (Roboto) + count/max-gap (Applied); reach every machine", [41, 52, 88]),
-    ("Find", "Rules live + over history", "Sift CEL rules; FOQA reprocessing", "Give Trigger.when a real expression language (CEL) and a backfill verb", [46, 75]),
+    ("Find", "Rules live + over history", "Sift CEL rules; ReductStore JSON conditions with #ctx windows; FOQA reprocessing", "Give Trigger.when a real expression language (CEL; ReductStore's form if it becomes the edge store) and a backfill verb", [46, 97, 75]),
+    ("Find", "Availability + alerting (2nd pass)", "Freedom expected-available, escalation, dedup", "Expected-available expression as uptime denominator and alert gate; escalate by duration", [91, 90]),
     ("Find", "Fleet summary (Z0)", "W&B summaries, robot_activity; Transitive's ClickHouse + Grafana", "Link each KPI point to its moment on the timeline (OTel exemplars)", [30, 69]),
     ("Look", "Viewers", "Rerun (blueprints) + Foxglove/Lichtblick on the same MCAP; Groot2 for BT; PlotJuggler", "One layout dataclass compiled to .rbl and Foxglove JSON", [4, 12, 17, 20]),
     ("Replay", "Recompute + verify", "like_keras pure forward; Drake Context pattern; Rerun segment layers", "Replay runner (fixed order, injected clock + RNG), comparator with Zoox three-way verdict, recompute@sha layer", [57, 62, 5]),
+    ("Replay", "Replay case (2nd pass)", "TIER IV driving_log_replayer; Mytra's MCAP CI", "Scenario = input slice + conditions → verdict file; promote dumps into CI", [101, 102]),
     ("Replay", "Replayability gate", "Applied's segment quality metrics", "Store count/max gap per required channel per chunk at ingest", [52]),
-    ("Replay", "Shadow mode", "Tesla data engine", "Run candidate planner beside live, emit disagreement events as triggers", [54, 55]),
+    ("Replay", "Shadow mode", "Tesla data engine; like_keras live.shadow() (692fad6, exists)", "Disagreement and predicted-vs-happened as coded events and triggers", [54, 55]),
 ]
 
 TOP5 = [
-    ("Zoox's reproducibility check", "Replay logged inputs through the same SHA; verdict = matches / behaviour change / non-deterministic; dump keyframes + RNG on mismatch.", [57]),
+    ("Zoox's reproducibility check, as a replay case", "Replay logged inputs through the same SHA; verdict = matches / behaviour change / non-deterministic; dump keyframes + RNG on mismatch. Package it the TIER IV way (input slice + conditions → verdict file) so every dump can become a CI test, as Mytra does.", [57, 101]),
     ("FleetWise's campaign schema", "Fill out RecordingPolicy/Trigger: rising edge, min re-trigger interval, post <i>and</i> pre window (BAM has both), sample caps, priority, expiry, upload condition.", [33]),
     ("Foxlet's 'index everything, upload on demand'", "Plus Formant's coloured span on the timeline for what is available where.", [15, 24]),
     ("Roboto + Applied's ingest cards", "Per-signal stats and per-topic count/max-gap per chunk: Find becomes an index lookup and replay only starts where it will succeed.", [41, 52]),
-    ("Sift's one rule language for live and history", "Triggers written once in CEL, run on the edge and backfilled over months of logs.", [46]),
+    ("One rule language for live and history", "Written once (Sift CEL), run on the edge and backfilled over months; ReductStore's form also carries the window and drives edge → central sync.", [46, 97]),
 ]
+
+
+# Zach's own earlier conclusions found by the second pass (raw notes, verbatim; typos kept). (date, quote, where)
+OWN = [
+    ("2024-02", "ROSbags you can reply back data, change algorithim, and see how it performs.", "Collecting Data"),
+    ("2024-04-25", "Keep ROSBAGS for the last day or something? If something goes wrong then mode into permanent storage", "Data Logger (Notion)"),
+    ("2024-09", "Code looks the same wether in sim, real or logs · Log over verbose · New rule, nothing custom!!!", "Actuate 2024 notes"),
+    ("2025-04", "There is huge value in observability and looking your self at time series data.", "Notes 5 (Apple)"),
+    ("2025-05-17", "it must be the only way!!! … you need to be able to inject in the lgoger…", "RobMoSys (BOK)"),
+    ("2025-07-23", "Interesting that they do events aftewards… instead of inside the stack…", "bam_ros_common, on Roboto"),
+    ("2025-07-25", "the better approach really is for a bystander on the side to just listen and log.", "Spec Doc"),
+    ("2025-07-26", "logging polciies or application triggers for UI, etc these are all just policies ontop of the context.", "Freedom Robotics Docs"),
+    ("2025-07-26", "very similiar component break down to what I was thinking about … not sure about for internal dev..", "Heex Documentaiton"),
+    ("2025-07-26", "On board event processing is super important so that you can reduce data before you sent it away!!", "Timeline view of robotics data"),
+    ("2025", "This is a really good reference!!! We should defintly be based around this...", "like_keras dataset notes, on LeRobot v3"),
+    ("2026-06-17", "They record all the data so that they can iterate faster on historical data... like automated unit tests..", "on Mytra, Actuate 2025"),
+    ("2026-07-21", "Whenever I can buy something that does an quite good job. DO IT BASICALLY EVERYTIME!!!", "DP - Visualizer"),
+    ("2026", "We cannot get the counterfactual", "Q - Should I use a simulator"),
+]
+
+SECOND_PASS = dict(candidates=868, mirrors="Freedom guides (79 pages), Formant docs (402 pages)", relevant=333, used=35)
 
 
 # ----------------------------------------------------------------------------------------------------------- rendering
@@ -412,7 +609,8 @@ def matrix_html() -> str:
     for entry in ENTRIES + [dict(name="BAM today", m=BAM_ROW, lane="")]:
         cells = "".join(f'<td class="l{entry["m"][s][0]}">{html.escape(entry["m"][s][1])}</td>' for s in SLICES)
         cls = ' class="bam"' if entry["name"] == "BAM today" else ""
-        rows.append(f'<tr{cls}><th scope="row">{html.escape(entry["name"])}</th>{cells}</tr>')
+        badge = ' <span class="new">2nd</span>' if entry.get("new") else ""
+        rows.append(f'<tr{cls}><th scope="row">{html.escape(entry["name"])}{badge}</th>{cells}</tr>')
     return f'<div class="scroll"><table class="matrix"><thead><tr><th>Who</th>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
@@ -423,10 +621,12 @@ def cards_html() -> str:
             lane = entry["lane"]
             out.append(f'<h3 class="lane">{lane}</h3>')
         steal = "".join(f"<li>{s}</li>" for s in entry["steal"])
-        out.append(f"""<details class="card"><summary><b>{html.escape(entry['name'])}</b> <span class="what">{entry['what']}</span></summary>
+        badge = ' <span class="new">2nd pass</span>' if entry.get("new") else ""
+        vault = f' · Vault: <i>{html.escape(entry["vault"])}</i>' if entry.get("vault") else ""
+        out.append(f"""<details class="card"><summary><b>{html.escape(entry['name'])}</b>{badge} <span class="what">{entry['what']}</span></summary>
 <dl><dt>Domain model</dt><dd>{entry['model']}</dd><dt>Approach &amp; features</dt><dd>{entry['features']}</dd>
 <dt>Open / pricing</dt><dd>{entry['posture']}</dd></dl>
-<div class="steal"><span>Steal this</span><ul>{steal}</ul></div><div class="srcs">Sources {cite(entry['src'])}</div></details>""")
+<div class="steal"><span>Steal this</span><ul>{steal}</ul></div><div class="srcs">Sources {cite(entry['src']) or '—'}{vault}</div></details>""")
     return "\n".join(out)
 
 
@@ -454,7 +654,8 @@ def svg_diagram() -> str:
         parts.append(f'<text x="420" y="{y + 42}" class="s">{html.escape(clip(left, 36))}</text>')
         parts.append(f'<text x="940" y="{y + 42}" class="s" text-anchor="end">{html.escape(clip(right, 36))}</text>')
         pos = {"Where triggers run": 0.3, "Store everything vs filter at edge": 0.5, "Who owns the schema": 0.9,
-               "Viewer- vs fleet-centric": 0.3, "Replay": 0.05, "Open vs closed": 0.15}[fork]
+               "Viewer- vs fleet-centric": 0.3, "Replay": 0.05, "Open vs closed": 0.15,
+               "Where events come from": 0.3, "Where the ring lives": 0.2}[fork]
         cx = 420 + pos * 520
         parts.append(f'<circle cx="{cx}" cy="{y + 28}" r="7" class="bamdot"><title>{html.escape(bam)}</title></circle>')
     parts.append("</svg>")
@@ -496,10 +697,15 @@ svg .cv{fill:var(--l1);stroke:var(--line)}svg .ax{stroke:var(--line);stroke-widt
 .box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px}.box ul{margin:6px 0 0 18px;padding:0}
 ol.src{font-size:12.5px;color:var(--mut);columns:2;column-gap:28px}@media (max-width:760px){ol.src{columns:1}}ol.src a{color:var(--fg)}
 code{font-size:12.5px;background:var(--l0);padding:0 4px;border-radius:4px}
+.new{font-size:10.5px;font-weight:600;color:var(--acc);border:1px solid var(--acc);border-radius:4px;padding:0 4px;vertical-align:1px}
+ol.own{margin:6px 0 0 18px;padding:0;font-size:13.5px}ol.own li{margin:3px 0}ol.own b{color:var(--acc)}
 """
 
 
 def build() -> str:
+    own = "".join(f"<li><b>{html.escape(d)}</b> — “{html.escape(q)}” <i>({html.escape(w)})</i></li>" for d, q, w in OWN)
+    new_n = sum(1 for e in ENTRIES if e.get("new"))
+    sp = SECOND_PASS
     top5 = "".join(f"<div><b>{i}. {t}</b>{d} {cite(s)}</div>" for i, (t, d, s) in enumerate(TOP5, 1))
     sources = "".join(f'<li value="{i}"><a href="{html.escape(u)}">{html.escape(t)}</a></li>' for i, (t, u) in SOURCES.items())
     conv_list = "".join(f"<li><b>{html.escape(t)}</b> — {html.escape(d)} {cite(s)}</li>" for t, d, s in CONVERGED)
@@ -507,19 +713,24 @@ def build() -> str:
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Robot Observability Prior Art</title><style>{CSS}</style></head><body><main>
 <h1>Robot observability — prior art</h1>
-<p class="sub">{len(ENTRIES)} entries across viewers, fleet ops, data platforms, AV log/resim and four mature adjacent domains · 2026-12-07 · Claude Code (Opus 5.5) · vault note: <i>Robot Observability — Prior Art (Research, 2026-12-07)</i></p>
+<p class="sub">{len(ENTRIES)} entries ({new_n} added in the second pass) across viewers, fleet ops, data platforms, AV log/resim and mature adjacent domains · 2026-12-07 · Claude Code (Opus 5.5) · vault note: <i>Robot Observability — Prior Art (Research, 2026-12-07)</i></p>
 
 <section class="verdict">
 <p><b>Verdict: copy the field for Record, Keep and Look — it has converged, and BAM is already on the converged path. Build only Replay/Recompute and a cross-machine Find; nobody sells either for a small fleet.</b></p>
 <ul>
 <li><b>Converged:</b> MCAP as the kept file, a typed time span (event) as the hub noun, device × run × channel × event, edge ring + trigger + window with upload on demand, events as coded log records, layouts as data.</li>
 <li><b>Confirms Zach's calls:</b> own the schema, viewers on top; one stream at several fidelities; events ride the log stream (OpenTelemetry made the same move in 2025–26 {cite([66])}); one RecordingPolicy value (= FleetWise campaigns, InOrbit config as code).</li>
-<li><b>Challenges:</b> the recorder still keeps dumps and the low-rate log as <code>.rrd</code> — the field keeps MCAP; <code>Trigger.when</code> is free text — Sift, FleetWise and FOQA all use a real expression language that runs live <i>and</i> over history; the fixed 2 Hz thin log — historians use per-signal deadbands.</li>
-<li><b>Replay + recompute:</b> no product ships it. The design exists — Zoox's reproducibility patent {cite([57])}, Applied's determinism-by-design {cite([51])}, Apex's fixed-order replay {cite([59])} — and the AV lesson is that determinism must be built in (fixed order, injected clock and RNG), never patched on.</li>
-<li><b>Market:</b> RoboMaker shut, FleetWise closed to new customers, Freedom dormant, Foxglove's app closed, Formant pivoted to AI — build on open parts (MCAP, Rerun, Lichtblick, Transitive/ORO), borrow closed products' domain models.</li>
+<li><b>Challenges:</b> the recorder still keeps dumps and the low-rate log as <code>.rrd</code> — the field keeps MCAP; <code>Trigger.when</code> is free text — Sift, FleetWise, FOQA, Freedom, Formant and ReductStore all use a real expression language that runs live <i>and</i> over history; the fixed 2 Hz thin log — historians use per-signal deadbands.</li>
+<li><b>Replay + recompute:</b> no product ships it for a generic stack. The design exists — Zoox's reproducibility patent {cite([57])}, Applied's determinism-by-design {cite([51])}, Apex's fixed-order replay {cite([59])} — and the packaging exists too: TIER IV's open-source replayer turns an input slice + conditions into a verdict file {cite([101])}, and Mytra turns every MCAP incident into a CI test. Determinism must be built in (fixed order, injected clock and RNG), never patched on.</li>
+<li><b>Second pass adds two challenges:</b> heavy channels want a <b>disk ring</b> of rolling files (Isaac {cite([103])}, Dexory, your own 2024 note), and every dump must carry a <b>run header</b> (boot UUIDs, both clocks, graph, config) or it can't be read alone (ros2_tracing {cite([99])}, Blue River).</li>
+<li><b>Market:</b> RoboMaker shut, FleetWise closed to new customers, Freedom dormant (changelog ends 2023), Rocos absorbed (2021), SwRI bag-database and RLDS archived (2025), Foxglove's app closed, Formant pivoted to AI — build on open parts (MCAP, Rerun, Lichtblick, LeRobot, ReductStore, Open-RMF, Transitive/ORO), borrow closed products' domain models.</li>
 </ul>
 <div class="top5">{top5}</div>
 </section>
+
+<h2>What you concluded earlier (second pass)</h2>
+<p class="sub">Your own words from raw notes, oldest first. The design has been stable for two years; the first pass had none of these.</p>
+<div class="box"><ol class="own">{own}</ol></div>
 
 <h2>Who covers what — Record · Keep · Find · Look · Replay</h2>
 <p class="legend">Shade = how much each covers the slice:<span style="background:var(--l0)"></span>none<span style="background:var(--l1)"></span>partial<span style="background:var(--l2)"></span>strong · last row is BAM today (data_recorder + robot_msgs + like_keras, Dec 7).</p>
@@ -536,11 +747,20 @@ def build() -> str:
 <p class="sub">Click to open. Each claim's source is linked at the bottom of its card.</p>
 {cards_html()}
 
+<h2>Second pass — what the first one missed</h2>
+<div class="box"><ul>
+<li><b>Sweep:</b> {sp['candidates']} candidate vault notes from a ~60-name grep (chats and settings excluded) plus two doc mirrors — {sp['mirrors']}. Every candidate was opened by one of five parallel readers; quotes were re-checked against the files.</li>
+<li><b>Result:</b> about <b>{sp['relevant']}</b> relevant files (versions and duplicates included); the first pass had used <b>{sp['used']}</b>. About 60 carried something material; they became the {new_n} badged cards, the dated quotes above and the new rows in the tables.</li>
+<li><b>Why it missed them:</b> doc mirrors instead of web docs; Zach's 2025 vendor reading sits deep in <code>Projects/BAM Robotics/…/bam_ros_common/</code> under names like "Heex Documentaiton" and "Spec Doc"; the Actuate notes are photographed handwriting; the Mytra talk is filed as a video note.</li>
+<li><b>Changed:</b> verdict unchanged; top-5 #1 and #5 sharpened; three converged patterns and two forks added; two new challenges (disk ring, run header); shadow mode already exists (<code>live.shadow()</code>, like_keras 692fad6).</li>
+</ul></div>
+
 <h2>Uncertain</h2>
 <div class="box"><ul>
 <li><b>"Lightning robotics":</b> no robotics observability or fleet company by that name found. Closest fits: INSAION (rolling MCAP buffer + timeline-range upload) {cite([36])}, Alloy Robotics (AI root cause over fleet logs) {cite([37])}, Woeden (event-based capture) {cite([38])}. Lightwheel is sim data, Lightning eMotors is EV telematics.</li>
 <li>Rerun Hub pricing/deployment; Foxglove Pro list price; Groot2 source licence; Heex's exact pre/post window semantics (inferred from method names); Cruise and Aurora internals (pages blocked, snippets only); PI attribute names (from memory).</li>
 <li>Tesla figures come from secondary summaries of talks; the trigger-classifier mechanism is from the patent {cite([54])}.</li>
+<li>Second pass: Freedom's corporate status; whether ReductStore's <code>#ctx_*</code> works inside a replication <code>when</code>; Isaac and ReductStore licence details; the company "started by the guys who work at amazon robotics" (Zach, Nov 30) not identified; Miru known only from a vault stub.</li>
 </ul></div>
 
 <h2>Sources</h2>
