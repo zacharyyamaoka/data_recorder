@@ -67,6 +67,9 @@ class TapConfig:
     homed: Path | None = None  # bam-joint-state
     port: int = 47800  # udp
     camera: str = ""  # jpeg-file
+    # udp: the address it binds (added 2026-12-07, adds-only; the parser defaults it to "127.0.0.1"). WHY: the workstation's LAN
+    # door ("0.0.0.0") takes the arm box's `box.dump` events; the stock door stays loopback-only. box-joint-state: the box's address.
+    host: str = ""
 
 
 @dataclass(frozen=True)
@@ -138,8 +141,8 @@ def _tap(raw: Any, index: int) -> TapConfig:
         table = _table(raw, where, {"kind", "path", "homed"})
         return TapConfig(kind, path=_path(table.get("path", DEFAULT_JOINTS_FILE)), homed=_path(table.get("homed", DEFAULT_HOMED_FILE)))
     if kind == "udp":
-        table = _table(raw, where, {"kind", "port"})
-        return TapConfig(kind, port=_typed(table, "port", int, where, 47800))
+        table = _table(raw, where, {"kind", "port", "host"})
+        return TapConfig(kind, port=_typed(table, "port", int, where, 47800), host=str(table.get("host", "127.0.0.1")))
     if kind == "jpeg-file":
         table = _table(raw, where, {"kind", "camera", "path"})
         if "camera" not in table:

@@ -36,6 +36,14 @@ homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
 kind = "udp"
 port = 47800
 
+# The LAN door (2026-12-07): the arm's mini PC sends one `box.dump` coded event here per dump it writes (bam-cell-provisioning
+# release/recorder, RECORDER_WORKSTATION_TAP=<this machine's LAN IP>:47801); the "box dump" rule below keeps this ring (the OBSBOT
+# side view) for the same moment. Any LAN host can reach it: a datagram can ask for a dump, nothing else.
+[[tap]]
+kind = "udp"
+host = "0.0.0.0"
+port = 47801
+
 [[tap]]
 kind = "jpeg-file"
 camera = "side_d435"
@@ -52,12 +60,26 @@ camera = "obsbot"
 path = "/run/user/1000/data-recorder/cameras/obsbot.jpg"   # tmpfs: a latest-frame file at 10 Hz must not wear the SSD (~60 GB/day)
 
 # Trigger rules over coded events (`data_recorder.tap.emit`, like_keras `self.log.event`): with no [[trigger]] table the
-# service uses triggers.DEFAULT_RULES (any coded ERROR, procedure.fail, jtc.collision, bt.node_failure). Any table here
-# replaces them all, e.g.
-#   [[trigger]]
-#   name = "jtc collision"
-#   code = "jtc.*"          # fnmatch pattern; omit for any code
-#   min_level = "warning"   # or a number; omit for any level
+# service uses triggers.DEFAULT_RULES; any table here replaces them all, so the four stock rules are written out, then the box's.
+[[trigger]]
+name = "any coded error"
+min_level = "error"
+
+[[trigger]]
+name = "procedure failed"
+code = "procedure.fail"
+
+[[trigger]]
+name = "jtc collision"
+code = "jtc.collision"
+
+[[trigger]]
+name = "bt node failure"
+code = "bt.node_failure"
+
+[[trigger]]
+name = "box dump"         # the arm's box dumped (a fault, a stop, the first empty session of a streak): keep this side too
+code = "box.dump"
 
 # Devices RobotDx links to. Keys are exactly what RobotDx computes on this machine (RobotDx Agent, 2026-11-13):
 # moteus:<serial the fdcanusb reports>/can:<id>, usb:<vid>:<pid>:<serial>, or usb:<vid>:<pid>@<port> for a device without a serial.

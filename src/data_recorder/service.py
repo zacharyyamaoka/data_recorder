@@ -65,7 +65,8 @@ class Service:
                 if tap.kind == "bam-joint-state":
                     self._taps.append(JointStateFileTap(tap.path, self.recorder, homed=tap.homed))
                 elif tap.kind == "udp":
-                    self._taps.append(UdpTap(tap.port, self.recorder, on_control=self._on_control, on_event=self._on_event))
+                    self._taps.append(UdpTap(tap.port, self.recorder, on_control=self._on_control,
+                                              host=tap.host or "127.0.0.1", on_event=self._on_event))
                 elif tap.kind == "jpeg-file":
                     self._taps.append(JpegFileTap(tap.path, tap.camera, self.recorder))
             for tap in self._taps:
