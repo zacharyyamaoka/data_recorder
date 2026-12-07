@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from data_recorder.triggers import DEFAULT_RULES, Rule, rules_from_tables
+
 DEFAULT_JOINTS_FILE = "~/.local/state/bam_viewer/joints.json"
 DEFAULT_HOMED_FILE = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
 DEFAULT_DISCOVERY = "~/.cache/data-recorder/rerun.json"
@@ -84,6 +86,8 @@ class Config:
     output: OutputConfig = field(default_factory=OutputConfig)
     taps: tuple[TapConfig, ...] = ()
     devices: tuple[DeviceConfig, ...] = ()
+    # WHY in the rig TOML: the running service dumps on these; `[[trigger]]` tables replace the defaults (triggers.py)
+    triggers: tuple[Rule, ...] = DEFAULT_RULES
     source_path: Path | None = None
 
     @property
@@ -158,7 +162,11 @@ def load_config(path: str | Path) -> Config:
     path = Path(path).expanduser()
     with path.open("rb") as handle:
         raw = tomllib.load(handle)
-    _table(raw, str(path), {"domain", "rig", "live", "ring", "lowrate", "output", "tap", "device"})
+    _table(raw, str(path), {"domain", "rig", "live", "ring", "lowrate", "output", "tap", "device", "trigger"})
+    try:
+        triggers = rules_from_tables(raw["trigger"], str(path)) if "trigger" in raw else DEFAULT_RULES
+    except (ValueError, KeyError, TypeError) as error:
+        raise ConfigError(str(error)) from error
     output = _table(raw.get("output", {}), "[output]", {"dir", "discovery"})
     return Config(
         domain=str(raw.get("domain", "real")),
@@ -169,5 +177,6 @@ def load_config(path: str | Path) -> Config:
         output=OutputConfig(dir=_path(output.get("dir", DEFAULT_OUTPUT_DIR)), discovery=_path(output.get("discovery", DEFAULT_DISCOVERY))),
         taps=tuple(_tap(tap, i) for i, tap in enumerate(raw.get("tap", []))),
         devices=tuple(_device(dev, i) for i, dev in enumerate(raw.get("device", []))),
+        triggers=triggers,
         source_path=path.resolve(),
     )

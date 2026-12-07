@@ -51,6 +51,14 @@ kind = "jpeg-file"
 camera = "obsbot"
 path = "/run/user/1000/data-recorder/cameras/obsbot.jpg"   # tmpfs: a latest-frame file at 10 Hz must not wear the SSD (~60 GB/day)
 
+# Trigger rules over coded events (`data_recorder.tap.emit`, like_keras `self.log.event`): with no [[trigger]] table the
+# service uses triggers.DEFAULT_RULES (any coded ERROR, procedure.fail, jtc.collision, bt.node_failure). Any table here
+# replaces them all, e.g.
+#   [[trigger]]
+#   name = "jtc collision"
+#   code = "jtc.*"          # fnmatch pattern; omit for any code
+#   min_level = "warning"   # or a number; omit for any level
+
 # Devices RobotDx links to. Keys are exactly what RobotDx computes on this machine (RobotDx Agent, 2026-11-13):
 # moteus:<serial the fdcanusb reports>/can:<id>, usb:<vid>:<pid>:<serial>, or usb:<vid>:<pid>@<port> for a device without a serial.
 

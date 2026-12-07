@@ -237,8 +237,11 @@ def dump_items(robot: str, source: RecorderSource) -> list[Item]:
                 # WHY: a dump pulled from another machine keeps that machine's path in its index; find it beside the index
                 path = next(iter(index.parent.rglob(path.name)), index.parent / path.name)
             reason = str(row.get("reason") or "dump")
+            # WHY the row's own flag first: since 2026-12-07 a trigger rule over a coded event dumps too ("any coded error:
+            # observability.selftest ..."), and the service writes `fault`; older rows only had fault-edge reasons
+            fault = bool(row["fault"]) if isinstance(row.get("fault"), bool) else reason.startswith("fault")
             items[path.name] = Item(robot, "dump", path.stem, wall - seconds, wall, reason, path, source.name,
-                                    {"reason": reason, "fault": reason.startswith("fault"), "seconds": seconds})
+                                    {"reason": reason, "fault": fault, "seconds": seconds})
     for path in sorted(source.dir.glob("**/dump_*.rrd")):
         if path.name not in items:
             try:
@@ -249,6 +252,30 @@ def dump_items(robot: str, source: RecorderSource) -> list[Item]:
             items[path.name] = Item(robot, "dump", path.stem, end - 300.0, end, reason, path, source.name,
                                     {"reason": reason, "fault": reason.startswith("fault"), "seconds": None, "unindexed": True})
     return sorted(items.values(), key=lambda item: item.start)
+
+
+def coded_events(robot: str, source: RecorderSource, start: float = float("-inf"), end: float = float("inf")) -> list[Moment]:
+    """The recorder's coded events (`events.jsonl`, rolled to `events.1.jsonl`; what `tap.emit` and the trigger rules
+    see) as moments, written like the ring's text: ``[code] source: text (arg=value)``."""
+    moments: list[Moment] = []
+    for path in (source.dir / "events.1.jsonl", source.dir / "events.jsonl"):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+                t = float(row["wall"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if not start <= t <= end:
+                continue
+            args = " ".join(f"{name}={value}" for name, value in (row.get("args") or {}).items())
+            text = " ".join(part for part in (f"[{row.get('code', '')}]", f"{row['source']}:" if row.get("source") else "",
+                                              str(row.get("text", "")), f"({args})" if args else "") if part)
+            moments.append(Moment(robot, t, text, str(row.get("level") or "INFO"), None, path.name))
+    return moments
 
 
 def live_endpoint(robot: str, source: RecorderSource) -> LiveEndpoint | None:
@@ -412,10 +439,13 @@ def run_events(item: Item, limit: int = 2000) -> list[Moment]:
 
 def events(robot: str, start: float = float("-inf"), end: float = float("inf"), *, items: Sequence[Item] | None = None,
            run_detail: bool = True, specs: Iterable[RobotSpec] = ROBOTS) -> list[Moment]:
-    """What happened in the window, as moments: each dump (a fault is ERROR), each run's start and end, and (run_detail)
-    every event the runs wrote."""
+    """What happened in the window, as moments: each dump (a fault is ERROR), each coded event the robot's recorders
+    received, each run's start and end, and (run_detail) every event the runs wrote."""
+    specs = tuple(specs)
     items = timeline(robot, start, end, specs=specs) if items is None else items
     moments: list[Moment] = []
+    for source in spec(robot, specs).recorders:
+        moments += coded_events(robot, source, start, end)
     for item in items:
         if item.kind == "dump":
             level = "ERROR" if item.extra.get("fault") else "INFO"

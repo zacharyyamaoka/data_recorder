@@ -21,6 +21,8 @@ import numpy as np
 
 from data_recorder import moteus
 from data_recorder.recorder import Recorder
+from data_recorder.tap import level_name
+from data_recorder.triggers import Event, event_of_wire
 
 JOINT_STATE_SCHEMA = "bam-joint-state/1"
 HOMED_SCHEMA = "bam-homed/1"
@@ -219,10 +221,11 @@ class UdpTap:
     """Receives wire `data-recorder-tap/1` on 127.0.0.1:<port> and logs it. A `control` datagram goes to `on_control`."""
 
     def __init__(self, port: int, recorder: Recorder, on_control: Callable[[dict], None] | None = None,
-                 host: str = "127.0.0.1") -> None:
+                 host: str = "127.0.0.1", on_event: Callable[[Event], None] | None = None) -> None:
         self.address = (host, port)
         self.recorder = recorder
         self.on_control = on_control
+        self.on_event = on_event  # each coded event (an `event` datagram with a `code`), after it is in the ring
         self.stats: dict[str, int] = {"datagrams": 0, "bad": 0, "unknown_stream": 0, "errors": 0}
         self._stop = threading.Event()
         self._socket: socket.socket | None = None
@@ -279,6 +282,7 @@ class UdpTap:
             return
         stream = message.get("stream")
         rec = self.recorder
+        coded = None
         if stream == "control":
             if self.on_control is not None:
                 self.on_control(message)
@@ -301,7 +305,11 @@ class UdpTap:
             elif stream == "flag":
                 rec.flag(str(message["name"]), bool(message.get("value")))
             elif stream == "event":
-                rec.event(str(message.get("text", "")), level=str(message.get("level") or "INFO"))
+                coded = event_of_wire(message)
+                if coded is None:  # a plain line (every sender before 2026-12-07): text only, never a trigger
+                    rec.event(str(message.get("text", "")), level=str(message.get("level") or "INFO"))
+                else:
+                    rec.event(coded.describe(), level=level_name(coded.level))
             elif stream == "fault":
                 rec.fault(str(message["device"]), message.get("code", 0), str(message.get("message") or ""))
             elif stream == "lane":
@@ -312,4 +320,6 @@ class UdpTap:
                 rec.grasp(str(message["name"]), np.asarray(message["matrix"], dtype=float), float(message["width"]))
             else:
                 self.stats["unknown_stream"] += 1
+        if stream == "event" and coded is not None and self.on_event is not None:
+            self.on_event(coded)
 

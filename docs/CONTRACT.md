@@ -175,7 +175,18 @@ stream left open). For a dashboard that draws its inputs through a Recorder into
 Taps → `Recorder(domain=…, sinks=[LiveSink, RingSink, LowRateSink])` → discovery doc. On a trigger, the
 service waits `after_s` (default 5 s) so the dump includes the aftermath, then dumps. Triggers in that window
 coalesce into one dump. Dumps land in `<output.dir>/dumps/<YYYY-MM-DD>/dump_<HHMMSS>_<slug>.rrd`, and one JSON line
-per dump is appended to `<output.dir>/dumps/index.jsonl` (`{"path", "reason", "wall", "seconds"}`).
+per dump is appended to `<output.dir>/dumps/index.jsonl` (`{"path", "reason", "wall", "seconds", "fault"}`; `fault` added
+2026-12-07: true when a fault edge or a trigger rule asked, false for a manual / SIGUSR1 dump; older rows lack it and
+`catalog.py` reads a reason starting "fault" as one).
+
+**Triggers** (2026-12-07): a moteus fault rising edge, and every coded event (an `event` datagram with a `code`, below) that
+matches a trigger rule (`data_recorder.triggers`). The rules are the rig TOML's `[[trigger]]` tables (`name`, `code` = an
+fnmatch pattern, `min_level` = a number or "error"); with none, `triggers.DEFAULT_RULES`: any coded ERROR, `procedure.fail`,
+`jtc.collision`, `bt.node_failure`. The dump's reason names the event: `"<rule name>: <code> <source>"`, e.g.
+`"any coded error: observability.selftest selftest"`. A plain event line (no `code`) never triggers, whatever its level or text.
+Every coded event is also logged into the ring and low-rate log as `[code] source: text (arg=value ...)` at its level, and
+appended to `<output.dir>/events.jsonl` (`{"wall", "code", "level", "text", "source", "args"}`; past 64 MiB it rolls to
+`events.1.jsonl`), which `catalog.events()` / `robot-view --find` list as moments.
 
 ### Taps (inputs; each reads, none writes what it reads)
 
@@ -196,6 +207,7 @@ per dump is appended to `<output.dir>/dumps/index.jsonl` (`{"path", "reason", "w
 {"v":1,"stream":"stage","wall":1763060000.12,"name":"homing:touch"}
 {"v":1,"stream":"flag","wall":1763060000.12,"name":"collision","value":true}
 {"v":1,"stream":"event","wall":1763060000.12,"text":"…","level":"WARN"}
+{"v":1,"stream":"event","wall":1763060000.12,"text":"self test","level":"ERROR","code":"observability.selftest","source":"selftest","args":{"run":"7"}}
 {"v":1,"stream":"fault","wall":1763060000.12,"device":"can_17","code":33,"message":"…"}
 {"v":1,"stream":"device","wall":1763060000.12,"device":"can_17","kind":"command","fields":{"gap":0.018}}
 {"v":1,"stream":"lane","wall":1763060000.12,"component":"arm","state":"descend"}
@@ -208,6 +220,17 @@ per dump is appended to `<output.dir>/dumps/index.jsonl` (`{"path", "reason", "w
 `.lane`, `.note`, `.grasp`). A producer sends this with `data_recorder.tap.Publisher(port=47800)`, which is stdlib only. Importing it never imports rerun. It
 never raises, never blocks, and drops a datagram when nobody listens. A producer that would rather not depend on
 data_recorder sends the same JSON with five lines of `socket`. Unknown `stream` values are counted and skipped.
+
+A coded event (`code`, `source`, `args` on the `event` stream) was added 2026-12-07 (adds-only: a sender without `code` is
+read as before). `code` is lowercase and dotted like robot_msgs `LogRecord.event` / like_keras `self.log.event`; `level` is
+INFO | WARN | ERROR; `args` values are strings. From any script, without like_keras, one line:
+
+```python
+from data_recorder.tap import emit; emit("observability.selftest", "self test", level="ERROR", source="my_script", run=7)
+```
+
+(`Publisher.emit(code, text="", level="INFO", source="", **args)` is the same on a Publisher you keep; `level` also takes a
+stdlib logging number.)
 
 ### Discovery doc for RobotDx (agreed with RobotDx Agent 2026-11-13)
 

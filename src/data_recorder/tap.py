@@ -5,6 +5,10 @@
     publisher.joints({"revolute_5": 0.31}, kind="command")
     publisher.device("can_17", position=0.31, i_q=0.2, fault=0)
 
+A coded event from any script (no like_keras; the trigger rules dump the ring on it, robot-view lists it as a moment):
+
+    from data_recorder.tap import emit; emit("observability.selftest", "self test", level="ERROR", source="my_script", run=7)
+
 WHY stdlib only, never raises, never blocks, drops when nobody listens (docs/CONTRACT.md): this runs inside a robot's real-time
 loop. The recorder is optional there; it must cost one non-blocking sendto and never be able to stop the robot.
 Importing this module never imports rerun.
@@ -19,6 +23,25 @@ from typing import Any
 
 DEFAULT_PORT = 47800
 MAX_DATAGRAM = 60_000  # a UDP datagram holds 65507 bytes; stay well under it
+
+
+def level_name(level: str | int) -> str:
+    """INFO / WARN / ERROR (the recorder's three) from a name or a stdlib logging number."""
+    if isinstance(level, int) and not isinstance(level, bool):
+        return "ERROR" if level >= 40 else "WARN" if level >= 30 else "INFO"
+    name = str(level).upper()
+    return {"WARNING": "WARN", "CRITICAL": "ERROR", "FATAL": "ERROR", "DEBUG": "INFO"}.get(name, name)
+
+
+_DEFAULT: dict[int, Publisher] = {}
+
+
+def emit(code: str, text: str = "", level: str | int = "INFO", source: str = "", port: int = DEFAULT_PORT, **args: Any) -> None:
+    """One coded event to the recorder on 127.0.0.1:`port`, from any script; never raises, never blocks."""
+    publisher = _DEFAULT.get(port)
+    if publisher is None:
+        publisher = _DEFAULT[port] = Publisher(port)
+    publisher.emit(code, text, level, source, **args)
 
 
 class Publisher:
@@ -61,8 +84,22 @@ class Publisher:
     def flag(self, name: str, value: bool, wall: float | None = None) -> None:
         self._send({"stream": "flag", "name": name, "value": bool(value)}, wall)
 
-    def event(self, text: str, level: str = "INFO", wall: float | None = None) -> None:
-        self._send({"stream": "event", "text": text, "level": level}, wall)
+    def event(self, text: str, level: str | int = "INFO", wall: float | None = None, *, code: str = "", source: str = "",
+              args: dict[str, Any] | None = None) -> None:
+        """A log line; with `code` a coded event (added 2026-12-07, adds-only: `code`, `args`, `source` are left off the
+        wire when empty, so an old recorder reads it as before)."""
+        message: dict[str, Any] = {"stream": "event", "text": text, "level": level_name(level)}
+        if code:
+            message["code"] = code
+            message["args"] = {str(name): str(value) for name, value in (args or {}).items()}
+        if source:
+            message["source"] = source
+        self._send(message, wall)
+
+    def emit(self, code: str, text: str = "", level: str | int = "INFO", source: str = "", wall: float | None = None,
+             **args: Any) -> None:
+        """A coded event, spelled like like_keras' ``self.log.event(code, text, level=, **args)``; `text` defaults to the code."""
+        self.event(text or code, level, wall, code=code, source=source, args=args)
 
     def fault(self, device: str, code: float, message: str = "", wall: float | None = None) -> None:
         self._send({"stream": "fault", "device": device, "code": code, "message": message}, wall)

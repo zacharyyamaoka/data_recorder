@@ -34,8 +34,6 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from robot_msgs.std.log_record import EVENT_ARG_PREFIX, EVENT_CODE_KEY
-
 ERROR = logging.ERROR
 
 
@@ -63,12 +61,18 @@ DEFAULT_RULES: tuple[Rule, ...] = (
 def load_rules(path: str | Path) -> tuple[Rule, ...]:
     """Rules from TOML, one ``[[trigger]]`` table each: ``name``, ``code`` (pattern), ``min_level`` (a number or a
     stdlib name such as "error")."""
-    raw = tomllib.loads(Path(path).read_text())
+    return rules_from_tables(tomllib.loads(Path(path).read_text()).get("trigger", []), str(path))
+
+
+def rules_from_tables(tables: Iterable[Mapping[str, Any]], where: str = "") -> tuple[Rule, ...]:
+    """``[[trigger]]`` tables (a triggers file's, or the rig TOML's: `data-recorder run` reads them there) as Rules."""
     rules = []
-    for table in raw.get("trigger", []):
+    for table in tables:
         unknown = set(table) - {"name", "code", "min_level"}
         if unknown:
-            raise ValueError(f"{path}: [[trigger]] has unknown keys {sorted(unknown)}")
+            raise ValueError(f"{where}: [[trigger]] has unknown keys {sorted(unknown)}")
+        if "name" not in table:
+            raise ValueError(f"{where}: [[trigger]] needs a 'name'")
         level = table.get("min_level", 0)
         if isinstance(level, str):
             level = logging.getLevelNamesMapping()[level.upper()]
@@ -97,6 +101,28 @@ class Event:
                                           self.text, f"({args})" if args else "") if part)
 
 
+def trigger_reason(rule: Rule, event: Event) -> str:
+    """The dump reason a rule writes into dumps/index.jsonl: the rule, the code and who sent it."""
+    return f"{rule.name}: {event.code} {event.path}".strip()
+
+
+WIRE_LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARN": logging.WARNING, "WARNING": logging.WARNING,
+               "ERROR": logging.ERROR, "CRITICAL": logging.CRITICAL}
+
+
+def event_of_wire(message: Mapping[str, Any]) -> Event | None:
+    """The Event in a tap `event` datagram (`data_recorder.tap.Publisher.emit`); None for a plain line (no `code`)."""
+    code = message.get("code")
+    if not code or not isinstance(code, str):
+        return None
+    level = message.get("level")
+    level = level if isinstance(level, int) and not isinstance(level, bool) else WIRE_LEVELS.get(str(level).upper(), logging.INFO)
+    args = message.get("args") if isinstance(message.get("args"), Mapping) else {}
+    wall = message.get("wall")
+    return Event(code, {str(k): str(v) for k, v in args.items()}, level, str(message.get("text") or code),
+                 str(message.get("source") or ""), float(wall) if isinstance(wall, int | float) else None)
+
+
 def event_of(value: Any) -> Event | None:
     """The Event in a std/LogRecord-shaped value (robot_msgs' or like_keras' fallback copy); None for anything else.
     A plain log line comes back with ``code == ""``. Read from header.meta, where the event travels."""
@@ -104,6 +130,8 @@ def event_of(value: Any) -> Event | None:
         return None
     if not isinstance(value.level, int) or isinstance(value.level, bool):
         return None  # a DiagnosticRecord ("ok", "warn"): health stays out of the log; only a level change is an event
+    from robot_msgs.std.log_record import EVENT_ARG_PREFIX, EVENT_CODE_KEY  # WHY here: config imports this module
+
     header = getattr(value, "header", None)
     meta = getattr(header, "meta", None) or {}
     args = {key[len(EVENT_ARG_PREFIX):]: text for key, text in meta.items() if key.startswith(EVENT_ARG_PREFIX)}
@@ -186,7 +214,7 @@ class FlightRecorder:
                 _numbers(recorder, topic, value)
         rule = None if event is None else first_match(self.rules, event.code, event.level)
         if rule is not None:
-            reason = f"{rule.name}: {event.code} {event.path}".strip()
+            reason = trigger_reason(rule, event)
             self.fired.append(reason)
             service.request_dump(reason)
 

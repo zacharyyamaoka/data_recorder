@@ -42,6 +42,14 @@ msg = {"v": 1, "stream": "device", "wall": time.time(), "device": "can_17", "fie
 sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", 47800))
 ```
 
+A coded event from any script (no like_keras): the running service dumps its 300 s ring when it matches a trigger rule
+(any coded ERROR, `procedure.fail`, `jtc.collision`, `bt.node_failure`; rig TOML `[[trigger]]` tables replace them), and
+`robot-view bam-arm --find` lists it as a moment:
+
+```python
+from data_recorder.tap import emit; emit("observability.selftest", "self test", level="ERROR", source="my_script", run=7)
+```
+
 The other streams (`joints`, `stage`, `flag`, `event`, `fault`, `control`) are listed in the contract.
 
 ## See a robot: live and its whole history, one timeline (`robot-view`)

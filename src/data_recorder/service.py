@@ -14,7 +14,13 @@ from data_recorder.config import Config
 from data_recorder.discovery import WRITE_PERIOD_S, build_discovery, write_discovery
 from data_recorder.recorder import Recorder
 from data_recorder.sinks import LiveSink, LowRateSink, RingSink
+from data_recorder.tap import level_name
 from data_recorder.taps import JointStateFileTap, JpegFileTap, UdpTap
+from data_recorder.triggers import Event, first_match, trigger_reason
+
+# WHY bounded: a chattering emitter must not grow a file forever; past this, events.jsonl rolls to events.1.jsonl (the
+# previous one is replaced). Coded events are rare news, so 64 MiB is months of them.
+EVENTS_MAX_BYTES = 64 * 1024**2
 
 
 class Service:
@@ -28,6 +34,8 @@ class Service:
         self._taps: list[Any] = []
         self._cond = threading.Condition()
         self._pending: list[str] = []
+        self._pending_fault = False
+        self._events_lock = threading.Lock()
         self._deadline = 0.0
         self._last_dump_mono = float("-inf")
         self._stopping = False
@@ -57,7 +65,7 @@ class Service:
                 if tap.kind == "bam-joint-state":
                     self._taps.append(JointStateFileTap(tap.path, self.recorder, homed=tap.homed))
                 elif tap.kind == "udp":
-                    self._taps.append(UdpTap(tap.port, self.recorder, on_control=self._on_control))
+                    self._taps.append(UdpTap(tap.port, self.recorder, on_control=self._on_control, on_event=self._on_event))
                 elif tap.kind == "jpeg-file":
                     self._taps.append(JpegFileTap(tap.path, tap.camera, self.recorder))
             for tap in self._taps:
@@ -86,18 +94,48 @@ class Service:
 
     # ── dumps ─────────────────────────────────────────────────────────────────────────────────────
 
-    def request_dump(self, reason: str) -> None:
-        """Dump the ring after `after_s`; requests inside that window coalesce into one dump."""
+    def request_dump(self, reason: str, fault: bool = True) -> None:
+        """Dump the ring after `after_s`; requests inside that window coalesce into one dump. `fault`: a fault edge or a
+        trigger rule asked (the index row says so, and `robot-view --last-fault` finds it); a manual dump passes False."""
         with self._cond:
             if not self._pending:
                 ring = self.config.ring
                 self._deadline = max(time.monotonic() + ring.after_s, self._last_dump_mono + ring.min_interval_s)
-            self._pending.append(reason)
+                self._pending_fault = False
+            if reason not in self._pending:  # WHY: a flapping emitter inside the cooldown is one reason, not thousands
+                self._pending.append(reason)
+            self._pending_fault = self._pending_fault or fault
             self._cond.notify_all()
 
     def _on_control(self, message: dict) -> None:
         if message.get("op") == "dump":
-            self.request_dump(str(message.get("reason") or "manual"))
+            self.request_dump(str(message.get("reason") or "manual"), fault=False)
+
+    def _on_event(self, event: Event) -> None:
+        """A coded event from the UDP door (already in the ring): keep it as a moment, and dump if a rule matches."""
+        self._keep_event(event)
+        rule = first_match(self.config.triggers, event.code, event.level)
+        if rule is not None:
+            self.request_dump(trigger_reason(rule, event))
+
+    def _keep_event(self, event: Event) -> None:
+        """One line in `<output>/events.jsonl` (what catalog.py reads as moments; the ring and low-rate log hold the text)."""
+        row = {"wall": event.stamp if event.stamp is not None else time.time(), "code": event.code,
+               "level": level_name(event.level), "text": event.text, "source": event.path, "args": dict(event.args)}
+        path = self.config.output.dir / "events.jsonl"
+        try:
+            with self._events_lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if path.stat().st_size >= EVENTS_MAX_BYTES:
+                        path.replace(path.with_name("events.1.jsonl"))
+                except FileNotFoundError:
+                    pass
+                with path.open("a") as handle:
+                    handle.write(json.dumps(row) + "\n")
+        except OSError as error:
+            self.stats["event_errors"] = self.stats.get("event_errors", 0) + 1
+            self.last_error = f"events.jsonl: {type(error).__name__}: {error}"
 
     def _dump_loop(self) -> None:
         while True:
@@ -110,10 +148,10 @@ class Service:
                 # still arriving; a stop must not lose the dump it was holding.
                 while not self._stopping and (remaining := self._deadline - time.monotonic()) > 0:
                     self._cond.wait(remaining)
-                reasons, self._pending = self._pending, []
-            self._write_dump(reasons)
+                reasons, self._pending, fault = self._pending, [], self._pending_fault
+            self._write_dump(reasons, fault)
 
-    def _write_dump(self, reasons: list[str]) -> None:
+    def _write_dump(self, reasons: list[str], fault: bool = True) -> None:
         assert self.ring is not None
         self._last_dump_mono = time.monotonic()
         used = dumps_bytes(self.config.dumps_dir)
@@ -140,7 +178,8 @@ class Service:
                 copy += 1
                 path = folder / f"{stem}_{copy}.rrd"
             self.ring.dump(path, reason=reason)
-            entry = {"path": str(path), "reason": reason, "wall": wall, "seconds": self.ring.last_dump.get("seconds", 0.0)}
+            entry = {"path": str(path), "reason": reason, "wall": wall, "seconds": self.ring.last_dump.get("seconds", 0.0),
+                     "fault": fault}
             with (self.config.dumps_dir / "index.jsonl").open("a") as index:
                 index.write(json.dumps(entry) + "\n")
             self.stats["dumps"] += 1

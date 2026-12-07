@@ -182,7 +182,7 @@ def _run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     # WHY SIGUSR1: `kill -USR1 <pid>` is a dump button that needs no port, for a shell on the recorder's machine.
-    signal.signal(signal.SIGUSR1, lambda *_: service.request_dump("SIGUSR1"))
+    signal.signal(signal.SIGUSR1, lambda *_: service.request_dump("SIGUSR1", fault=False))
     service.start()
     if service.live is not None:
         print(f"viewer:    {service.live.viewer_url}")
