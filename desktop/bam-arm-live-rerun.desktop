@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BAM Arm Live (Rerun)
+Comment=The real arm, live plus the last 10 minutes, in Rerun (Body, Mind, Hardware, System tabs)
+Exec=/home/bam/.local/bin/robot-view bam-arm --span 10m
+Icon=applications-science
+Terminal=false
+Categories=Development;Science;
+Keywords=rerun;robot;arm;live;bam;

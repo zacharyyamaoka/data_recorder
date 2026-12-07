@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rerun
+GenericName=Robot data viewer
+Comment=The Rerun viewer. Connect to a live robot: menu > Open from URL > rerun+http://127.0.0.1:9877/proxy
+Exec=/home/bam/.local/bin/rerun --bind 127.0.0.1 --port auto %F
+Icon=applications-science
+Terminal=false
+Categories=Development;Science;
+Keywords=rerun;robot;viewer;rrd;

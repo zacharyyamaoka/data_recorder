@@ -878,6 +878,34 @@ def _print_foxglove(robot: str | None, *, as_json: bool = False, discovery: Path
     return 0
 
 
+def foxglove_app_command(websocket_url: str, app: str | None = None) -> list[str] | None:
+    """The command that opens `websocket_url` in the installed Foxglove desktop app (its `foxglove://open` link, the same
+    `ds` / `ds.url` keys as the web link), or None when the app is not installed."""
+    import shutil
+
+    app = app or shutil.which("foxglove-studio") or shutil.which("foxglove")
+    return [app, f"foxglove://open?ds=foxglove-websocket&ds.url={websocket_url}"] if app else None
+
+
+def _open_foxglove(robot: str | None, *, discovery: Path | None = None) -> int:
+    """`robot-view bam-arm --foxglove --open`: the desktop launcher's command ("BAM Arm Live (Foxglove)").
+    WHY a separate flag: plain `--foxglove` never opens anything (agents use it); this one is Zach's own click, and it reads
+    the port from the discovery doc because the recorder falls back to a free port when 8765 is taken."""
+    import subprocess
+
+    fox = foxglove_live(discovery)
+    if fox is None:
+        return _print_foxglove(robot, discovery=discovery)
+    command = foxglove_app_command(fox["url"])
+    if command is None:
+        print(f"robot-view: the Foxglove desktop app is not installed; open {fox['open']}", file=sys.stderr)
+        return 1
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    print(f"{robot or 'robot'} live in Foxglove: {fox['url']} (opening the desktop app)")
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="robot-view", description="A robot, live and its whole history, on one Rerun timeline.")
     parser.add_argument("robot", nargs="?", help="robot id (no robot: list the robots)")
@@ -896,6 +924,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--sims", action="store_true", help="list sim robots too")
     parser.add_argument("--foxglove", action="store_true",
                         help="print where the running recorder streams this robot to Foxglove (ws:// URL + app link); open nothing")
+    parser.add_argument("--open", action="store_true",
+                        help="with --foxglove: open that connection in the Foxglove desktop app (the launcher's command)")
     return parser
 
 
@@ -927,6 +957,8 @@ def main(argv: list[str] | None = None) -> int:
         print(today(args.robot or "bam-arm", since=parse_time(args.since) if args.since else None))
         return 0
     if args.foxglove:
+        if args.open:
+            return _open_foxglove(args.robot)
         return _print_foxglove(args.robot, as_json=args.json)
     try:
         view = _plan_from(args)

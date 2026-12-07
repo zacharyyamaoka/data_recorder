@@ -283,3 +283,16 @@ real viewer on an invisible display and checks where it listens).
 ```
 
 `tests/test_acceptance.py` and `tests/rrd_oracle.py` are frozen (they read every `.rrd` with Rerun's own `rerun rrd print`); add your own tests in other files.
+
+## Open the app, connect to the arm
+
+Three app-menu launchers (`desktop/*.desktop`, linked into `~/.local/share/applications`): **BAM Arm Live (Foxglove)**
+(`robot-view bam-arm --foxglove --open`), **BAM Arm Live (Rerun)** (`robot-view bam-arm --span 10m`) and plain **Rerun**
+(`~/.local/bin/rerun`, installed with `uv tool install rerun-sdk==0.40.0`: keep it on the recorder's version). By hand:
+Foxglove > Open connection > Foxglove WebSocket > `ws://localhost:8765`; Rerun > Menu > Open from URL >
+`rerun+http://127.0.0.1:9877/proxy`. Foxglove's Remote Access device list needs a device token: copy it, then
+
+```bash
+cd ~/bam_ws/src/core/data_recorder && scripts/foxglove_device_token_from_clipboard.sh
+```
+

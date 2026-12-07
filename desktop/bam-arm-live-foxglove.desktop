@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BAM Arm Live (Foxglove)
+Comment=The real arm, live, in the Foxglove desktop app (the always-on recorder's WebSocket)
+Exec=/home/bam/.local/bin/robot-view bam-arm --foxglove --open
+Icon=/snap/foxglove-studio/current/meta/gui/icon.png
+Terminal=false
+Categories=Development;Science;
+Keywords=foxglove;robot;arm;live;bam;

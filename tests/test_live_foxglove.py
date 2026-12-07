@@ -280,3 +280,12 @@ def test_robot_view_prints_the_live_foxglove_connection(tmp_path: Path, capsys):
     assert f"bam-arm live in Foxglove: ws://127.0.0.1:{port}" in out and "/servo/state" in out
     assert "https://app.foxglove.dev/~/view?ds=foxglove-websocket" in out
     assert robot_view._print_foxglove("bam-arm", discovery=tmp_path / "missing.json") == 1
+
+
+def test_foxglove_app_command_is_the_desktop_deep_link(tmp_path: Path):
+    from data_recorder import robot_view
+
+    assert robot_view.foxglove_app_command("ws://127.0.0.1:8770", app="/snap/bin/foxglove-studio") == [
+        "/snap/bin/foxglove-studio", "foxglove://open?ds=foxglove-websocket&ds.url=ws://127.0.0.1:8770"]
+    # recorder down: --open opens nothing and says why (exit 1), like plain --foxglove
+    assert robot_view._open_foxglove("bam-arm", discovery=tmp_path / "missing.json") == 1
