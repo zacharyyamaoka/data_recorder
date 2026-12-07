@@ -20,6 +20,72 @@ catalog (Find) answers "which robots", "what happened between T0 and T1" and "th
 launcher <code>~/.local/bin/robot-view</code>. Caveat up front: the arm has run from the mini PC since Dec 4, so live shows the cell
 camera but no joints until Lane A's mini PC pulls land in <code>/archive/datasets/bam_rig/minipc</code> (the catalog already lists that source).</p>
 
+<h2>The real arm today (mini PC, pulled over SSH)</h2>
+<p class="lede"><b>The black box is gone: <code>robot-view bam-arm --today</code> says in one screen what the real arm on the mini PC is
+doing and how the day went</b> - and today that is: a new session every ~2 min, 98 % of them ending without trying a pick because
+every look finds <i>nothing admissible</i> (item too wide for the jaws, its top out of reach, too flat), and the few attempts closing on air.</p>
+<p>Real output, read when this page was built (the box's status page for <i>right now</i>, the pulled sessions for the rest):</p>
+<pre>BAM five-bar arm (bam_fb_v2) [bam-arm] - Mon 07 Dec, 10:26 MST
+
+  Right now     session 441: hand-over hold -&gt; pick (rated25)  (mode run, status 19 s old; picking (update lock held))
+  Today         305 sessions since 00:00: 10 pick attempts in 7 of them, 0 picked; a new session every 2.1 min (median)
+  Last attempt  08:43 (1.7 h ago), pick_loop_full_arm_repick_real_20261207T154144Z
+                298 of 305 sessions (98 %) ended without trying a pick
+
+  How the sessions ended
+      149  nothing it could pick, mostly item wider than the open jaws  [pick.nothing_admissible: TOO_WIDE]
+      102  nothing it could pick, mostly item&#x27;s top out of reach  [pick.nothing_admissible: TOP_OUT_OF_REACH]
+       44  nothing it could pick, mostly item too flat (its top at the pads)  [pick.nothing_admissible: OWN_TOP]
+        7  tried to pick, held nothing: mostly the claw closed on air  [pick.attempts: CLAW_CLOSED_ON_AIR]
+        3  nothing it could pick, mostly the open pads would land on the item  [pick.nothing_admissible: PADS_ON_OBJECT]
+           exit codes: rc 1 x305
+
+  Why looks found nothing to pick (1849 of 1849 looks)
+      722  item wider than the open jaws  [TOO_WIDE]
+      493  item&#x27;s top out of reach  [TOP_OUT_OF_REACH]
+      451  item too flat (its top at the pads)  [OWN_TOP]
+      140  the open pads would land on the item  [PADS_ON_OBJECT]
+       39  no arm pose reaches the grasp  [NO_SOLUTION]
+
+  Newest        session 440: nothing admissible (TOO_WIDE) at 10:22 (pick_loop_full_arm_repick_real_20261207T172230Z)
+  Box disk      97 GB free of 248 GB (39 %), as of the last pull
+  Pulled        last good pull 40 s ago into /archive/datasets/bam_rig/minipc</pre>
+<figure><img src="media/robot-view-2026-12-07/06_box_session.png" alt="robot-view bam-arm --run 20261207T170808Z" loading="lazy">
+<figcaption><code>robot-view bam-arm --run 20261207T170808Z</code> - session 433 from the box, converted by the repick importer and routed into the
+live recording on <code>wall</code>: J1-W3 and the claw (measured and commanded), the look's overhead frame (the item it refused), the
+<code>session</code> lane (<i>nothing admissible (TOO_WIDE)</i>, then session 434 starting), and the events: each look's refusal and the
+session's coded moments. The workstation's OBSBOT frame and stage lane are the same moment, from the workstation recorder.</figcaption></figure>
+<p>Each session is a catalog item of robot <code>bam-arm</code> with its outcome as coded moments (<code>session.start</code>,
+<code>pick.nothing_admissible</code> with its reason, <code>pick.attempts</code>, <code>session.end</code> with the rc):</p>
+<pre>bam-arm · 2026-12-07T10:06:00-07:00 -&gt; 2026-12-07T10:12:00-07:00
+  window  2026-12-07T10:06:00-07:00 -&gt; 2026-12-07T10:12:00-07:00
+  live    rerun+http://127.0.0.1:9877/proxy (workstation)
+  lowrate  2026-12-07T09:08:35-07:00 -&gt; 10:08:37-07:00  low-rate log lowrate_20261207T160835Z.rrd  50 MB
+  session  2026-12-07T10:06:01-07:00 -&gt; 10:08:02-07:00  session 432: nothing admissible (TOP_OUT_OF_REACH)
+  session  2026-12-07T10:08:08-07:00 -&gt; 10:10:07-07:00  session 433: nothing admissible (TOO_WIDE)
+  lowrate  2026-12-07T10:08:37-07:00 -&gt; 10:18:57-07:00  low-rate log lowrate_20261207T170837Z.rrd  9 MB
+  session  2026-12-07T10:10:12-07:00 -&gt; 10:12:15-07:00  session 434: nothing admissible (TOP_OUT_OF_REACH)
+  moments (9):
+    2026-12-07T10:06:01-07:00  INFO   session 432 started [session.start]
+    2026-12-07T10:08:02-07:00  WARN   nothing it could pick in 6 of 6 looks, mostly item&#x27;s top out of reach [pick.nothing_admissible: TOP_OUT_OF_REACH]
+    2026-12-07T10:08:02-07:00  WARN   0 attempts, 0 picked [pick.attempts]
+    2026-12-07T10:08:02-07:00  WARN   session 432 ended: nothing admissible (TOP_OUT_OF_REACH) (rc 1) [session.end]
+    2026-12-07T10:08:08-07:00  INFO   session 433 started [session.start]
+    2026-12-07T10:10:07-07:00  WARN   nothing it could pick in 6 of 6 looks, mostly item wider than the open jaws [pick.nothing_admissible: TOO_WIDE]
+    2026-12-07T10:10:07-07:00  WARN   0 attempts, 0 picked [pick.attempts]
+    2026-12-07T10:10:07-07:00  WARN   session 433 ended: nothing admissible (TOO_WIDE) (rc 1) [session.end]
+    2026-12-07T10:10:12-07:00  INFO   session 434 started [session.start]</pre>
+<p><b>How it gets here.</b> <code>minipc-box-pull.timer</code> (every 2 min) runs <code>python -m data_recorder.box_pull</code>: one SSH survey
+(the box's clock, <code>df</code>, <code>ls</code> of the runs folder, <code>balena-engine logs --timestamps</code> of the arm container),
+then rsync as the <i>sender</i> at <code>nice -n 19 ionice -c3</code>, 4 MB/s: every session's files up to 1.5 MB (summary, attempts,
+session.json, the joint timelines, the look frames), plus the big files only for sessions that attempted (never the 2.6 MB look depth
+files or raw span dumps). Nothing on the box is written or deleted; the arm container is never entered. Last pull: 1
+sessions re-synced, box disk 97 GB free. Today's backfill: 302 sessions, 289 MB, 3 min 23 s.</p>
+<p class="mute">It retires itself in stages: once the on-box recorder (release service <code>recorder</code>) is deployed, the HTTP pull
+(<code>minipc-recorder-pull.timer</code>) writes the same <code>runs/&lt;session&gt;/</code> paths with the same mtimes, so rsync skips
+them; this pull then only adds the arm log and the timelines <code>--run</code> needs. <code>systemctl --user disable --now minipc-box-pull.timer</code>
+retires it.</p>
+
 <h2>History to live in one recording (hero)</h2>
 <figure><video src="media/robot-view-2026-12-07/05_hero.mp4" autoplay muted loop playsinline controls poster="media/robot-view-2026-12-07/05_hero.png"><img src="media/robot-view-2026-12-07/05_hero.gif" alt="hero"></video>
 <figcaption>Real capture, 24 s. <code>robot-view bam-arm --at "2026-12-04T13:50" --span 40m</code>: the cursor steps through Dec 4's arm
@@ -29,29 +95,59 @@ recording; nothing reopens. GIF fallback: <a href="media/robot-view-2026-12-07/0
 <h2>The views</h2><figure><img src="media/robot-view-2026-12-07/01_live.png" alt="robot-view bam-arm" loading="lazy"><figcaption><code>robot-view bam-arm</code><br>Live, with the last hour under it. The OBSBOT frame is the live stream; the events are the catalog's (the demo run's checkpoints); the run lane reads <i>no run</i> now. The joint plots are empty because the arm moved to the mini PC on Dec 4 and this recorder has seen no joints since (the gap Lane A closes).</figcaption></figure><figure><img src="media/robot-view-2026-12-07/02_last_fault.png" alt="robot-view bam-arm --last-fault" loading="lazy"><figcaption><code>robot-view bam-arm --last-fault</code><br>The newest fault dump (Dec 3 08:53, code 33 on CAN 11-13 and more), cursor on the fault, merged into the LIVE recording (recording id 66d467a9..., duration 97 h: Dec 3 to now). The dump lane and the ERROR line come from the catalog overlay.</figcaption></figure><figure><img src="media/robot-view-2026-12-07/03_run_live.png" alt="robot-view --run 20261207T164816Z" loading="lazy"><figcaption><code>robot-view --run 20261207T164816Z</code><br>A script run (real: the cell camera's brightness at 2 Hz, run/1.x MCAP) on the same timeline: the run tab, its lane, its checkpoints, the low-rate log around it and the live stream, one recording. The blue band is the run's span.</figcaption></figure><figure><img src="media/robot-view-2026-12-07/04_at_dec4.png" alt="robot-view bam-arm --at &quot;2026-12-04T13:45&quot; --span 30m" loading="lazy"><figcaption><code>robot-view bam-arm --at &quot;2026-12-04T13:45&quot; --span 30m</code><br>History with the arm moving (Dec 4, 2 Hz low-rate log), still attached to live: scrolling right from here reaches now.</figcaption></figure>
 
 <h2>Find: the catalog</h2>
-<p><code>robot-view</code> with no robot:</p><pre>bam-arm                      LIVE rerun+http://127.0.0.1:9877/proxy       2026-11-13T11:50:13-07:00 -&gt; 2026-12-07T10:11:20-07:00  13 dumps, 18 lowrates, 214 runs
-                             last fault 2026-12-03T08:53:18-07:00: fault can_12 code 33; fault can_13 code 33; fault can_11 code 33 (+4 more)
+<p><code>robot-view</code> with no robot:</p><pre>bam-arm                      LIVE rerun+http://127.0.0.1:9877/proxy       2026-11-13T11:50:13-07:00 -&gt; 2026-12-07T10:25:59-07:00  14 dumps, 19 lowrates, 214 runs, 305 sessions
+                             last fault 2026-12-07T10:19:16-07:00: any coded error: observability.selftest selftest
 (sim robots hidden: --sims)</pre>
 <p>"What happened between T0 and T1 on robot X" (<code>--find</code>, no viewer):</p><pre>bam-arm · 2026-12-07T09:45:00-07:00 -&gt; 2026-12-07T09:52:00-07:00
   window  2026-12-07T09:45:00-07:00 -&gt; 2026-12-07T09:52:00-07:00
   live    rerun+http://127.0.0.1:9877/proxy (workstation)
   lowrate  2026-12-07T09:08:35-07:00 -&gt; 10:08:37-07:00  low-rate log lowrate_20261207T160835Z.rrd  50 MB
+  session  2026-12-07T09:44:38-07:00 -&gt; 09:46:21-07:00  session 421: nothing admissible (TOO_WIDE)
+  session  2026-12-07T09:46:27-07:00 -&gt; 09:48:08-07:00  session 422: nothing admissible (TOO_WIDE)
+  session  2026-12-07T09:48:14-07:00 -&gt; 09:49:56-07:00  session 423: nothing admissible (TOP_OUT_OF_REACH)
   run      2026-12-07T09:48:16-07:00 -&gt; 09:50:16-07:00  robot-view demo: OBSBOT cell brightness
-  moments (6):
+  session  2026-12-07T09:50:01-07:00 -&gt; 09:52:05-07:00  session 424: nothing admissible (TOP_OUT_OF_REACH)
+  moments (18):
+    2026-12-07T09:46:21-07:00  WARN   nothing it could pick in 6 of 6 looks, mostly item wider than the open jaws [pick.nothing_admissible: TOO_WIDE]
+    2026-12-07T09:46:21-07:00  WARN   0 attempts, 0 picked [pick.attempts]
+    2026-12-07T09:46:21-07:00  WARN   session 421 ended: nothing admissible (TOO_WIDE) (rc 1) [session.end]
+    2026-12-07T09:46:27-07:00  INFO   session 422 started [session.start]
+    2026-12-07T09:48:08-07:00  WARN   nothing it could pick in 6 of 6 looks, mostly item wider than the open jaws [pick.nothing_admissible: TOO_WIDE]
+    2026-12-07T09:48:08-07:00  WARN   0 attempts, 0 picked [pick.attempts]
+    2026-12-07T09:48:08-07:00  WARN   session 422 ended: nothing admissible (TOO_WIDE) (rc 1) [session.end]
+    2026-12-07T09:48:14-07:00  INFO   session 423 started [session.start]
     2026-12-07T09:48:16-07:00  INFO   run start: robot-view demo: OBSBOT cell brightness
     2026-12-07T09:48:17-07:00  INFO   checkpoint: brightness=34.0, elapsed_s=0
     2026-12-07T09:48:47-07:00  INFO   checkpoint: brightness=34.1, elapsed_s=30
     2026-12-07T09:49:17-07:00  INFO   checkpoint: brightness=34.1, elapsed_s=60
     2026-12-07T09:49:47-07:00  INFO   checkpoint: brightness=34.2, elapsed_s=90
+    2026-12-07T09:49:56-07:00  WARN   nothing it could pick in 6 of 6 looks, mostly item&#x27;s top out of reach [pick.nothing_admissible: TOP_OUT_OF_REACH]
+    2026-12-07T09:49:56-07:00  WARN   0 attempts, 0 picked [pick.attempts]
+    2026-12-07T09:49:56-07:00  WARN   session 423 ended: nothing admissible (TOP_OUT_OF_REACH) (rc 1) [session.end]
+    2026-12-07T09:50:01-07:00  INFO   session 424 started [session.start]
     2026-12-07T09:50:16-07:00  INFO   run end: robot-view demo: OBSBOT cell brightness (done)</pre>
-<p>The last fault:</p><pre>bam-arm · last fault: fault can_12 code 33; fault can_13 code 33; fault can_11 code 33 (+4 more) (2026-12-03T08:53:18-07:00)
-  window  2026-12-03T08:47:30-07:00 -&gt; 2026-12-03T08:55:18-07:00
+<p>The last fault:</p><pre>bam-arm · last fault: any coded error: observability.selftest selftest (2026-12-07T10:19:16-07:00)
+  window  2026-12-07T10:16:59-07:00 -&gt; 2026-12-07T10:21:16-07:00
   live    rerun+http://127.0.0.1:9877/proxy (workstation)
-  dump     2026-12-03T08:49:30-07:00 -&gt; 08:53:18-07:00  fault can_12 code 33; fault can_13 code 33; fault can_11 code 33 (+4 more)
-  moments (1):
-    2026-12-03T08:53:18-07:00  ERROR  dump: fault can_12 code 33; fault can_13 code 33; fault can_11 code 33 (+4 more)</pre>
-<p>All 13 dumps of the workstation recorder, as the catalog sees them (span = the ring before the write):</p>
-<div class="wrap"><table><tr><th>written</th><th>ring</th><th>trigger</th><th>reason</th></tr><tr><td>2026-11-13T11:52:48-07:00</td><td>155 s</td><td>manual</td><td>obsbot tap live</td></tr><tr><td>2026-11-13T11:51:28-07:00</td><td>75 s</td><td>manual</td><td>tracer bullet: live arm</td></tr><tr><td>2026-11-13T12:12:45-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 102</td></tr><tr><td>2026-11-13T12:14:40-07:00</td><td>54 s</td><td>fault</td><td>fault can_17 code 102</td></tr><tr><td>2026-11-13T12:14:10-07:00</td><td>24 s</td><td>fault</td><td>fault can_17 code 102</td></tr><tr><td>2026-11-13T12:43:48-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 102</td></tr><tr><td>2026-11-13T12:44:18-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 102; fault can_15 code 102; fault can_16 code 102 (+2 more)</td></tr><tr><td>2026-11-13T14:03:16-07:00</td><td>300 s</td><td>manual</td><td>before moving the live server off 9876</td></tr><tr><td>2026-11-13T15:19:07-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 33; fault can_15 code 33; fault can_17 code 33</td></tr><tr><td>2026-11-13T15:34:43-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 37</td></tr><tr><td>2026-11-21T07:55:54-07:00</td><td>300 s</td><td>fault</td><td>fault can_11 code 33; fault can_12 code 33; fault can_13 code 33 (+1 more)</td></tr><tr><td>2026-11-25T21:24:41-07:00</td><td>300 s</td><td>fault</td><td>fault can_11 code 33; fault can_12 code 33; fault can_13 code 33</td></tr><tr><td>2026-12-03T08:53:18-07:00</td><td>228 s</td><td>fault</td><td>fault can_12 code 33; fault can_13 code 33; fault can_11 code 33 (+4 more)</td></tr></table></div>
+  lowrate  2026-12-07T10:08:37-07:00 -&gt; 10:18:57-07:00  low-rate log lowrate_20261207T170837Z.rrd  9 MB
+  session  2026-12-07T10:16:08-07:00 -&gt; 10:18:10-07:00  session 437: nothing admissible (TOP_OUT_OF_REACH)
+  session  2026-12-07T10:18:15-07:00 -&gt; 10:20:16-07:00  session 438: nothing admissible (TOP_OUT_OF_REACH)
+  lowrate  2026-12-07T10:18:59-07:00 -&gt; 10:26:04-07:00  low-rate log lowrate_20261207T171859Z.rrd  6 MB
+  dump     2026-12-07T10:18:59-07:00 -&gt; 10:19:16-07:00  any coded error: observability.selftest selftest
+  session  2026-12-07T10:20:21-07:00 -&gt; 10:22:24-07:00  session 439: nothing admissible (TOP_OUT_OF_REACH)
+  moments (10):
+    2026-12-07T10:18:10-07:00  WARN   nothing it could pick in 6 of 6 looks, mostly item&#x27;s top out of reach [pick.nothing_admissible: TOP_OUT_OF_REACH]
+    2026-12-07T10:18:10-07:00  WARN   0 attempts, 0 picked [pick.attempts]
+    2026-12-07T10:18:10-07:00  WARN   session 437 ended: nothing admissible (TOP_OUT_OF_REACH) (rc 1) [session.end]
+    2026-12-07T10:18:15-07:00  INFO   session 438 started [session.start]
+    2026-12-07T10:19:11-07:00  ERROR  [observability.selftest] selftest: coded ERROR self test after the 2026-12-07 restart (commit=78eb21c)
+    2026-12-07T10:19:16-07:00  ERROR  dump: any coded error: observability.selftest selftest
+    2026-12-07T10:20:16-07:00  WARN   nothing it could pick in 6 of 6 looks, mostly item&#x27;s top out of reach [pick.nothing_admissible: TOP_OUT_OF_REACH]
+    2026-12-07T10:20:16-07:00  WARN   0 attempts, 0 picked [pick.attempts]
+    2026-12-07T10:20:16-07:00  WARN   session 438 ended: nothing admissible (TOP_OUT_OF_REACH) (rc 1) [session.end]
+    2026-12-07T10:20:21-07:00  INFO   session 439 started [session.start]</pre>
+<p>All 14 dumps of the workstation recorder, as the catalog sees them (span = the ring before the write):</p>
+<div class="wrap"><table><tr><th>written</th><th>ring</th><th>trigger</th><th>reason</th></tr><tr><td>2026-11-13T11:52:48-07:00</td><td>155 s</td><td>manual</td><td>obsbot tap live</td></tr><tr><td>2026-11-13T11:51:28-07:00</td><td>75 s</td><td>manual</td><td>tracer bullet: live arm</td></tr><tr><td>2026-11-13T12:12:45-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 102</td></tr><tr><td>2026-11-13T12:14:40-07:00</td><td>54 s</td><td>fault</td><td>fault can_17 code 102</td></tr><tr><td>2026-11-13T12:14:10-07:00</td><td>24 s</td><td>fault</td><td>fault can_17 code 102</td></tr><tr><td>2026-11-13T12:43:48-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 102</td></tr><tr><td>2026-11-13T12:44:18-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 102; fault can_15 code 102; fault can_16 code 102 (+2 more)</td></tr><tr><td>2026-11-13T14:03:16-07:00</td><td>300 s</td><td>manual</td><td>before moving the live server off 9876</td></tr><tr><td>2026-11-13T15:19:07-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 33; fault can_15 code 33; fault can_17 code 33</td></tr><tr><td>2026-11-13T15:34:43-07:00</td><td>300 s</td><td>fault</td><td>fault can_14 code 37</td></tr><tr><td>2026-11-21T07:55:54-07:00</td><td>300 s</td><td>fault</td><td>fault can_11 code 33; fault can_12 code 33; fault can_13 code 33 (+1 more)</td></tr><tr><td>2026-11-25T21:24:41-07:00</td><td>300 s</td><td>fault</td><td>fault can_11 code 33; fault can_12 code 33; fault can_13 code 33</td></tr><tr><td>2026-12-03T08:53:18-07:00</td><td>228 s</td><td>fault</td><td>fault can_12 code 33; fault can_13 code 33; fault can_11 code 33 (+4 more)</td></tr><tr><td>2026-12-07T10:19:16-07:00</td><td>17 s</td><td>fault</td><td>any coded error: observability.selftest selftest</td></tr></table></div>
 
 <h2>Stock parts reused</h2>
 <div class="wrap"><table><tr><th>Need</th><th>Stock part</th><th>What this lane added</th></tr>
@@ -77,6 +173,13 @@ recording; nothing reopens. GIF fallback: <a href="media/robot-view-2026-12-07/0
 <p><b>Done and proved:</b> catalog over 13 dumps, the low-rate log, 214 run folders (real script runs map to <code>bam-arm</code>); live+history merge checked in the viewer's state (one recording, <code>wall</code> spanning Dec 3 to now); stills and hero above from the real archive; 12 tests.</p>
 <p><b>Decided for you:</b> robot id <code>bam-arm</code> for the arm on both recorders (undo: edit <code>catalog.ROBOTS</code>); sims listed as <code>sim:&lt;robot&gt;</code>; default window 1 h; <code>recording_id</code> added to the discovery doc (shows after the service's next restart; until then robot-view reads it from the proxy in ~1 s); a 2-minute real demo run recorded (<code>20261207T164816Z-robot-view-demo-obsbot-cell-brightness-cf17</code>, kind dev, deletable).</p>
 <p><b>Left:</b> the mini PC source fills when Lane A's pulls land (no code change if they keep the recorder's <code>dumps/</code> + <code>lowrate/</code> layout); its live stream is not reachable from here. The live recorder re-sends its own layout when a new series appears, which replaces robot-view's until reopened.</p>
+<p><b>The real arm today (added later the same day):</b> SSH pull + timer (bam-cell-provisioning <code>workstation/minipc-box-pull.*</code>),
+<code>box_sessions.py</code> (parser), sessions in the catalog, <code>--today</code>, <code>--run &lt;session&gt;</code>; 24 tests on real copied
+files. Decided for you: sessions land in <code>runs/</code> (the HTTP pull's layout, not a new <code>sessions/</code> folder) so the two pulls
+converge; "today" is local midnight (<code>--since</code> changes it); a no-attempt session's wall clock comes from its unclump rows
+(about +-1 s; the repick importer had none for it); a no-attempt session's looks are drawn with their refusal. Not covered: the box's
+live stream (no joints live, only what the pull brings, 2 min behind), sessions before the backfill (<code>--since</code> to reach further),
+runs other than <code>pick_loop_*_real_*</code>.</p>
 <p><b>Not done on purpose:</b> no viewer of our own; <code>robot_dashboards</code> untouched (its Monitor layout is still a proposal; this uses its p3 idea through the recorder's existing layout); the service was not restarted.</p>
 <p class="mute">Builder: docs/build_robot_view_report.py · captures: docs/capture_robot_view.py</p>
 </main></body></html>

@@ -1,0 +1,241 @@
+[profile] --profile-trace auto: spans (cap 256) -> /home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261207T090011Z/profile.trace.json at exit; open it beside the run: python -m bam_trace open /home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261207T090011Z
+[pick-switches] loaded: BAM_PICK_AREA_REANCHOR=admissible BAM_PICK_BELT_AGREE_PRIOR=on BAM_PICK_BELT_MEMO=on BAM_PICK_BELT_TIMEOUT_UNKNOWN=on BAM_PICK_BOUND_EXCLUDE=on BAM_PICK_BOUND_IN_WALK=on BAM_PICK_BUS_TIMEOUT_RESET=on BAM_PICK_CLOSE_HOLD=plan BAM_PICK_COMMAND_LOG=on BAM_PICK_CONFIG_READ_CONCURRENT=on BAM_PICK_CONTACT_BACKOUT_COMPLIANT=on BAM_PICK_CONTACT_W1_DYNAMIC=on BAM_PICK_CONTINUE_AFTER_RECOVER=on BAM_PICK_CYCLE_BOUND=on BAM_PICK_DESCENT_OVERSHOOT_MM=4.7 BAM_PICK_DROP_POSE=on BAM_PICK_FAMILY_SWING_RATE_RAD_S=0.8 BAM_PICK_FOREIGN_CLUMP_SPLIT=on BAM_PICK_FOREIGN_DEPTH_ONLY=on BAM_PICK_FOREIGN_OBJECT_GUARD=on BAM_PICK_HEIGHTMAP_FAST=on BAM_PICK_J1_AWARE=on BAM_PICK_J1_FF_REFIT=on BAM_PICK_LEARNED_EPSILON=0.15 BAM_PICK_LEARNED_GRASP=propose BAM_PICK_LEARNED_SOCKET=/run/arm/rgb-grasp-loop.sock BAM_PICK_LEARNED_TIMEOUT_MS=400 BAM_PICK_LOOK_PLANE=on BAM_PICK_MIN_FOOTPRINT_PX=12 BAM_PICK_NATIVE_FEED=on BAM_PICK_OVERTEMP_COOLDOWN=on BAM_PICK_OWN_TOP=refuse BAM_PICK_PASS2_SWING_MAX=2 BAM_PICK_REANCHOR_REUSE=on BAM_PICK_RECOVER_RISE_ANY_FAMILY=on BAM_PICK_RNGNET_CAPPED=reyaw BAM_PICK_RNGNET_PER_OBJECT=2 BAM_PICK_RNGNET_SOCKET=/run/arm/rgb-grasp-rngnet-topdown.sock BAM_PICK_RUNS_DIR=/home/bam/bam_rig_runs BAM_PICK_SEED_REUSE=on BAM_PICK_SPOT_EXCLUDE=on BAM_PICK_STOP_CLEARANCE_BOUNDS=on BAM_PICK_TARGET_MISS_CAP=2 BAM_PICK_TOP_BAND_MM=off BAM_PICK_TOP_BAND_MODE=prefer BAM_PICK_TOUCHED_BELT=1 BAM_PICK_TRACKING_MARGIN_DEG=1.25 BAM_PICK_W1_FF_DYNAMIC=on BAM_PICK_W1_FF_DYNAMIC_LEGS=smooth BAM_PICK_W1_SEAM_RAMP=on BAM_PICK_WALK_FASTFAIL=on BAM_PICK_WATCHDOG_RESET=on | no request passed
+cad_model_cache: bundle hit 45903b759618 in 0.04 s
+cad_model_cache: hit c2207ff3d32e in 0.48 s (/home/bam/.cache/bam_rack_twin/cad_models/c2207ff3d32e053e054ab111ffd39b0183e81bd3ebe65e7a362aae85e0eae769.pkl)
+cad_model_cache: cad_five_bar hit 15d9ef293de4 (cached) in 0.04 s
+cad_model_cache: claw_hull_points hit ae8773ebbc7b (cached) in 0.03 s
+[look] robot mask before the session: FK of the pose arm-hold holds (pid 64948, /home/bam/.local/state/rack/arm_hold.json; claw at 0.1 deg) through the homed map with the joint offsets (arm-hold's state 0.2 s old)
+[preflight-reuse] SEED as given: no-fall-through: the preview's seed stood (or no candidate was admitted): nothing to hand over
+[seed-reuse] REUSED the preview's seed look, binding and heightmap preflight (pick_loop_full_arm_repick_plan_20261207T090011Z, 10.1 s old): pin, argv, arguments, report, 18 files, frame, arm mask and 106 planner values equal; restored limits.claw_max, planner._fast_caps, planner._hooked_last, setup.binding, setup.raise_residual; not looked or planned again (this check 0.198 s)
+cad_model_cache: bundle hit 45903b759618 in 0.04 s
+cad_model_cache: hit c2207ff3d32e in 0.16 s (/home/bam/.cache/bam_rack_twin/cad_models/c2207ff3d32e053e054ab111ffd39b0183e81bd3ebe65e7a362aae85e0eae769.pkl)
+[plan worker] {"on": true, "pid": 65260, "fork_s": 0.0131, "tasks_at_fork": 2, "cpu_affinity": {"worker": [3], "feed": [0, 1, 2], "allowed": [0, 1, 2, 3], "rule": "worker: the preferred pair, else the highest allowed CPU, never 22/23 nor 10/11; the powered process (every thread, KeepFed's inherits it): the rest"}, "state_keys": 109, "fallbacks": []}
+[record writer] {"on": true, "written": 0, "bytes": 0, "in_process": 0, "drains": [], "fallbacks": [], "pid": 65261, "fork_s": 0.011, "submit": {"staged": "/dev/shm", "n": 0, "max_ms": 0.0, "total_ms": 0.0, "recent": []}}
+memory lock: locked: mlockall(MCL_CURRENT|MCL_FUTURE): every page mapped now and every later mapping
+CAN 11 config: OK
+  key                          record         live  tolerance  verdict
+  kp                              200          200  rel 1e-3   ok
+  ki                                0            0  rel 1e-3   ok
+  kd                                4            4  rel 1e-3   ok
+  rotor_to_output_ratio           0.1          0.1  rel 1e-3   ok
+  max_current_A                24.776       24.776  rel 1e-3   ok
+  default_timeout_s               0.2          0.2  rel 1e-3   ok
+  timeout_mode                     10           10  exact      ok
+  output_sign                      -1           -1  exact      ok
+  position_min                     -1           -1  rel 1e-3   ok
+  position_max                      1            1  rel 1e-3   ok
+  Kv                          113.834      113.834  +-10 %     ok
+  resistance_ohm            0.0871016    0.0871016  +-10 %     ok
+  poles                            10           10  exact      ok
+  max_voltage                      44           44  rel 1e-3   ok
+  voltage_mode_control              0            0  exact      ok
+  ilimit                            0            0  rel 1e-3   ok
+  firmware                    657b5c5      657b5c5  git prefix ok
+CAN 12 config: OK (informational: firmware differ)
+  key                          record         live  tolerance  verdict
+  kp                              144          144  rel 1e-3   ok
+  ki                                0            0  rel 1e-3   ok
+  kd                                8            8  rel 1e-3   ok
+  rotor_to_output_ratio           0.1          0.1  rel 1e-3   ok
+  max_current_A                22.768       22.768  rel 1e-3   ok
+  default_timeout_s               0.2          0.2  rel 1e-3   ok
+  timeout_mode                     10           10  exact      ok
+  output_sign                       1            1  exact      ok
+  position_min                     -1           -1  rel 1e-3   ok
+  position_max                      1            1  rel 1e-3   ok
+  Kv                          104.607      104.607  +-10 %     ok
+  resistance_ohm             0.086851     0.086851  +-10 %     ok
+  poles                            10           10  exact      ok
+  max_voltage                      44           44  rel 1e-3   ok
+  voltage_mode_control              0            0  exact      ok
+  ilimit                            0            0  rel 1e-3   ok
+  firmware                    6f063a9      657b5c5  git prefix differs (informational)
+CAN 13 config: OK (informational: firmware differ)
+  key                          record         live  tolerance  verdict
+  kp                              200          200  rel 1e-3   ok
+  ki                                0            0  rel 1e-3   ok
+  kd                                4            4  rel 1e-3   ok
+  rotor_to_output_ratio           0.1          0.1  rel 1e-3   ok
+  max_current_A                24.338       24.338  rel 1e-3   ok
+  default_timeout_s               0.2          0.2  rel 1e-3   ok
+  timeout_mode                     10           10  exact      ok
+  output_sign                      -1           -1  exact      ok
+  position_min                     -1           -1  rel 1e-3   ok
+  position_max                      1            1  rel 1e-3   ok
+  Kv                          111.824      111.824  +-10 %     ok
+  resistance_ohm             0.080294     0.080294  +-10 %     ok
+  poles                            10           10  exact      ok
+  max_voltage                      44           44  rel 1e-3   ok
+  voltage_mode_control              0            0  exact      ok
+  ilimit                            0            0  rel 1e-3   ok
+  firmware                    657b5c5      6f063a9  git prefix differs (informational)
+CAN 11 frame check: deleted by Zach 2026-11-29 (not run)
+CAN 12 frame check: deleted by Zach 2026-11-29 (not run)
+CAN 13 frame check: deleted by Zach 2026-11-29 (not run)
+CAN 17 config: OK
+  key                          record         live  tolerance  verdict
+  kp                               75           75  rel 1e-3   ok
+  ki                                0            0  rel 1e-3   ok
+  kd                             0.75         0.75  rel 1e-3   ok
+  rotor_to_output_ratio           0.1          0.1  rel 1e-3   ok
+  max_current_A                   3.5          3.5  rel 1e-3   ok
+  default_timeout_s               0.2          0.2  rel 1e-3   ok
+  timeout_mode                     10           10  exact      ok
+  output_sign                      -1           -1  exact      ok
+  position_min                   null          nan  rel 1e-3   ok
+  position_max                   null          nan  rel 1e-3   ok
+  Kv                          160.251      160.251  +-10 %     ok
+  resistance_ohm             0.669335     0.669335  +-10 %     ok
+  poles                            28           28  exact      ok
+  max_voltage                      44           44  rel 1e-3   ok
+  voltage_mode_control              0            0  exact      ok
+  ilimit                            0            0  rel 1e-3   ok
+  firmware                    6f063a9      6f063a9  git prefix ok
+CAN 14 config: OK
+  key                          record         live  tolerance  verdict
+  kp                               75           75  rel 1e-3   ok
+  ki                                0            0  rel 1e-3   ok
+  kd                             0.75         0.75  rel 1e-3   ok
+  rotor_to_output_ratio           0.1          0.1  rel 1e-3   ok
+  max_current_A                     2            2  rel 1e-3   ok
+  default_timeout_s               0.2          0.2  rel 1e-3   ok
+  timeout_mode                     10           10  exact      ok
+  output_sign                      -1           -1  exact      ok
+  position_min                   null          nan  rel 1e-3   ok
+  position_max                   null          nan  rel 1e-3   ok
+  Kv                          157.474      157.474  +-10 %     ok
+  resistance_ohm             0.630497     0.630497  +-10 %     ok
+  poles                            28           28  exact      ok
+  max_voltage                      44           44  rel 1e-3   ok
+  voltage_mode_control              0            0  exact      ok
+  ilimit                            0            0  rel 1e-3   ok
+  firmware                    6f063a9      6f063a9  git prefix ok
+CAN 15 config: OK
+  key                          record         live  tolerance  verdict
+  kp                               75           75  rel 1e-3   ok
+  ki                                0            0  rel 1e-3   ok
+  kd                             0.75         0.75  rel 1e-3   ok
+  rotor_to_output_ratio           0.1          0.1  rel 1e-3   ok
+  max_current_A                     2            2  rel 1e-3   ok
+  default_timeout_s               0.2          0.2  rel 1e-3   ok
+  timeout_mode                     10           10  exact      ok
+  output_sign                      -1           -1  exact      ok
+  position_min                   null          nan  rel 1e-3   ok
+  position_max                   null          nan  rel 1e-3   ok
+  Kv                          163.385      163.385  +-10 %     ok
+  resistance_ohm             0.625413     0.625413  +-10 %     ok
+  poles                            28           28  exact      ok
+  max_voltage                      44           44  rel 1e-3   ok
+  voltage_mode_control              0            0  exact      ok
+  ilimit                            0            0  rel 1e-3   ok
+  firmware                    6f063a9      6f063a9  git prefix ok
+CAN 16 config: OK
+  key                          record         live  tolerance  verdict
+  kp                               75           75  rel 1e-3   ok
+  ki                                0            0  rel 1e-3   ok
+  kd                             0.75         0.75  rel 1e-3   ok
+  rotor_to_output_ratio           0.1          0.1  rel 1e-3   ok
+  max_current_A                     2            2  rel 1e-3   ok
+  default_timeout_s               0.2          0.2  rel 1e-3   ok
+  timeout_mode                     10           10  exact      ok
+  output_sign                      -1           -1  exact      ok
+  position_min                   null          nan  rel 1e-3   ok
+  position_max                   null          nan  rel 1e-3   ok
+  Kv                          160.055      160.055  +-10 %     ok
+  resistance_ohm             0.641741     0.641741  +-10 %     ok
+  poles                            28           28  exact      ok
+  max_voltage                      44           44  rel 1e-3   ok
+  voltage_mode_control              0            0  exact      ok
+  ilimit                            0            0  rel 1e-3   ok
+  firmware                    6f063a9      6f063a9  git prefix ok
+native feed ON (BAM_PICK_NATIVE_FEED=on): helper pid 65284 holds /dev/serial/by-id/usb-mjbots_fdcanusb_0607623A-if01 (PTY /dev/pts/1 cpu=2 mlock=1 pid=65284); realtime: rtkit granted SCHED_RR 20; re-sends after 30 ms of Python silence, brakes after 1 s
+lost-reply tolerance ON (BAM_TOLERATE_LOST_REPLY=1): one missing reply per board waited for 25 ms, reused and marked stale; 2 in a row or 100 ms old trips
+real-time class: rtkit granted SCHED_RR 20 to KeepFed's thread (RLIMIT_RTTIME 100 / 200 ms); the stage thread stays SCHED_OTHER; every bus call relayed to it (keep_fed: THE FEED THREAD ONLY EXCHANGES); cyclic GC held (collected, frozen, off)
+start: route from measured (1.1 deg off READY), admitted - READY->park 1.9 s, belt clearance 96 mm
+[alt-family-park] family -1 park at plane (+0.0739, 0.4531) m, 0.00 % occluded, in 0.6 s
+[heightmap] min footprint 12 px: dropped 2 object(s) (6, 8 px), 4129 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (185.8 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2072 cells, 22.5 mm) at (+0.010, -0.080): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.062, -0.116): the sighting: TOO_WIDE: the sighting is 63.9 mm wide across the jaws, over 58.4 ; #2 at (-0.051, -0.124): object 1 re
+[lift-drop look 1] nothing taken: NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2072 cells, 22.5 mm) at (+0.010, -0.080): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.062, -0.116): the sighting: TOO_WIDE: the sighting is 63.9 mm wide across the jaws, over 58.4 ; #2 at (-0.051, -0.124): object 1 re
+[repick look] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2072 cells, 22.5 mm) at (+0.010, -0.080): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.062, -0.116): the sighting: TOO_WIDE: the sighting is 63.9 mm wide across the jaws, over 58.4 ; #2 at (-0.051, -0.124): object 1 re
+[unclump] none after look 1: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[heightmap] min footprint 12 px: dropped 1 object(s) (11 px), 4565 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (172.4 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2002 cells, 23.0 mm) at (+0.014, -0.076): NOTHING ADMISSIBLE: 0 planned, 12 refused before planning; #1 at (-0.046, -0.121): the sighting: TOP_OUT_OF_REACH: it lies 71.3 mm tall: its axis is 35.6 mm under ; #2 at (-0.050, -0.123): object 1 re
+[lift-drop look 2] nothing taken: NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2002 cells, 23.0 mm) at (+0.014, -0.076): NOTHING ADMISSIBLE: 0 planned, 12 refused before planning; #1 at (-0.046, -0.121): the sighting: TOP_OUT_OF_REACH: it lies 71.3 mm tall: its axis is 35.6 mm under ; #2 at (-0.050, -0.123): object 1 re
+[repick look] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2002 cells, 23.0 mm) at (+0.014, -0.076): NOTHING ADMISSIBLE: 0 planned, 12 refused before planning; #1 at (-0.046, -0.121): the sighting: TOP_OUT_OF_REACH: it lies 71.3 mm tall: its axis is 35.6 mm under ; #2 at (-0.050, -0.123): object 1 re
+[unclump] none after look 2: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[heightmap] min footprint 12 px: dropped 5 object(s) (3, 11, 6, 8, 6 px), 7141 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (146.5 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2041 cells, 24.0 mm) at (+0.010, -0.072): NOTHING ADMISSIBLE: 8 planned, 16 refused before planning; #1 at (-0.032, -0.116): the sighting: TOO_WIDE: the sighting is 67.0 mm wide across the jaws, over 58.4 ; #2 at (-0.035, -0.117): object 1 re
+[lift-drop look 3] nothing taken: NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2041 cells, 24.0 mm) at (+0.010, -0.072): NOTHING ADMISSIBLE: 8 planned, 16 refused before planning; #1 at (-0.032, -0.116): the sighting: TOO_WIDE: the sighting is 67.0 mm wide across the jaws, over 58.4 ; #2 at (-0.035, -0.117): object 1 re
+[repick look] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2041 cells, 24.0 mm) at (+0.010, -0.072): NOTHING ADMISSIBLE: 8 planned, 16 refused before planning; #1 at (-0.032, -0.116): the sighting: TOO_WIDE: the sighting is 67.0 mm wide across the jaws, over 58.4 ; #2 at (-0.035, -0.117): object 1 re
+[unclump] none after look 3: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[lift-drop belt step] WOULD STEP (target_miss_cap), held: no in-session step: --session-belt-step-after absent (ARM_BELT=off or ARM_SESSION_BELT_STEP=off on the box)
+[heightmap] min footprint 12 px: dropped 2 object(s) (4, 3 px), 4785 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (160.2 ms), hill's after
+[heightmap] min footprint 12 px: dropped 2 object(s) (9, 5 px), 15092 grasp(s)
+[learned] propose: 8 rngnet grasp(s) first (168.1 ms), hill's after
+[heightmap] BAM_PICK_AREA_REANCHOR=admissible: cluster 2 of 2 took a grasp (2 tried, 2.30 s)
+[lift-drop look 4] heightmap: 85 grasps on 8 objects in 1.00 s; took rank 16 at (-0.3957, -0.0860) yaw 105 deg [random] after 26 skipped; planned in 0.57 s (the plan worker, ask 2.41 s); camera trigger 0.12 s before the park
+[repick plan] cycle 1: /home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261207T090011Z/plans/c001.json
+  view it: env -u VIRTUAL_ENV uv --directory /home/bam/bam_ws/src/dev/bam_live_viewer run --no-sync python -m bam_live_viewer.plan_viewer /home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261207T090011Z/plans/c001.json
+cad_model_cache: bundle hit 45903b759618 in 0.04 s
+cad_model_cache: hit c2207ff3d32e in 0.49 s (/home/bam/.cache/bam_rack_twin/cad_models/c2207ff3d32e053e054ab111ffd39b0183e81bd3ebe65e7a362aae85e0eae769.pkl)
+[session] the cycle's own hover, before the descent:
+  hover: /home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261207T090011Z/cycles/c001/hover.json (written 2026-12-07T09:02:01Z; its FK claw's W1-W3: measured; wrist family +1)
+  opening: heightmap_object 17.7 mm + 2 x 12 = 41.7 mm wanted, 41.7 mm commanded (board +0.2620 rad, claw 25.90 deg; widest measured 124.8); the close toward board -0.1001 rad (6.9 mm), held = the jaw stalled short of it (bam_grasp_success); its close-on board +0.0038 rad is COMPUTED, not measured: COMPUTED from the linkage fit at the sighting's measured width 17.7 mm (residual 0.027 mm)
+  LATERAL MET: 0.44 mm (FK vs heightmap_object: the encoders - the measured joints through the homed map + joint offsets - belt plane) <= min(6, per-side 10.8 - look 5 - 2) = 3.78
+  SEEN: the depth-seen claw 5.22 mm from the CAD-predicted (tangential -2.86, axial -4.36 along J1, -29.74 along the belt normal; over the real frame's 8 mm floor, heightmap_object; raw seen vs FK 26.99, plane x/z -12.9, -26.8, CAD-predicted 26.36) <= the flag's 10 mm (2 x the camera's measured error); this calibration's bias: the median of 1 hovers 5.22 mm (tangential -2.86, axial -4.36; heightmap_object 5.22 (1)) - a flag to investigate, never LATERAL (SEEN SANITY refuses over 15 mm)
+  VERTICAL MET: FK tip 63.26 vs planned 63.59 mm over the belt, -0.33 mm (gate 3)
+  SPOT MET: heightmap_object 0.0 mm from the hover's (max 10)
+[repick   1] missed   x=0.328 z=-0.064 yaw=+15 11.1 s
+[learned] propose: 4 rngnet grasp(s) first (167.8 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2027 cells, 23.7 mm) at (+0.018, -0.068): NOTHING ADMISSIBLE: 1 planned, 10 refused before planning; #1 at (-0.049, -0.122): the sighting: TOO_WIDE: the sighting is 67.6 mm wide across the jaws, over 58.4 ; #2 at (-0.032, -0.112): object 1 re
+[lift-drop look 5] nothing taken: NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2027 cells, 23.7 mm) at (+0.018, -0.068): NOTHING ADMISSIBLE: 1 planned, 10 refused before planning; #1 at (-0.049, -0.122): the sighting: TOO_WIDE: the sighting is 67.6 mm wide across the jaws, over 58.4 ; #2 at (-0.032, -0.112): object 1 re
+[repick look] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2027 cells, 23.7 mm) at (+0.018, -0.068): NOTHING ADMISSIBLE: 1 planned, 10 refused before planning; #1 at (-0.049, -0.122): the sighting: TOO_WIDE: the sighting is 67.6 mm wide across the jaws, over 58.4 ; #2 at (-0.032, -0.112): object 1 re
+[unclump] none after look 5: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[heightmap] min footprint 12 px: dropped 3 object(s) (6, 5, 5 px), 4261 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (162.0 ms), hill's after
+[heightmap] min footprint 12 px: dropped 5 object(s) (4, 6, 4, 5, 5 px), 3917 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (165.5 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 2 item cluster(s) of 2: cluster 1 (2099 cells, 22.8 mm) at (+0.014, -0.072): NOTHING ADMISSIBLE: 0 planned, 14 refused before planning; #1 at (-0.050, -0.122): the sighting: TOP_OUT_OF_REACH: it lies 71.7 mm tall: its axis is 35.8 mm under ; #2 at (-0.031, -0.114): object 1 re; cluster 2 (100 cells, 19.8 mm) at (+0.210, -0.084): NOTHING ADMISSIBLE: 8 planned, 24 refused before planning; #1 at (+0.204, -0.074): no yaw / family solves: -87.4 deg fam +1: the five-bar does not reach the grasp ; #2 at (+0.204, -0.062): no yaw / fa
+[lift-drop look 6] nothing taken: NOTHING ADMISSIBLE in 2 item cluster(s) of 2: cluster 1 (2099 cells, 22.8 mm) at (+0.014, -0.072): NOTHING ADMISSIBLE: 0 planned, 14 refused before planning; #1 at (-0.050, -0.122): the sighting: TOP_OUT_OF_REACH: it lies 71.7 mm tall: its axis is 35.8 mm under ; #2 at (-0.031, -0.114): object 1 re; cluster 2 (100 cells, 19.8 mm) at (+0.210, -0.084): NOTHING ADMISSIBLE: 8 planned, 24 refused before planning; #1 at (+0.204, -0.074): no yaw / family solves: -87.4 deg fam +1: the five-bar does not reach the grasp ; #2 at (+0.204, -0.062): no yaw / fa
+[repick look] NOTHING ADMISSIBLE in 2 item cluster(s) of 2: cluster 1 (2099 cells, 22.8 mm) at (+0.014, -0.072): NOTHING ADMISSIBLE: 0 planned, 14 refused before planning; #1 at (-0.050, -0.122): the sighting: TOP_OUT_OF_REACH: it lies 71.7 mm tall: its axis is 35.8 mm under ; #2 at (-0.031, -0.114): object 1 re; cluster 2 (100 cells, 19.8 mm) at (+0.210, -0.084): NOTHING ADMISSIBLE: 8 planned, 24 refused before planning; #1 at (+0.204, -0.074): no yaw / family solves: -87.4 deg fam +1: the five-bar does not reach the grasp ; #2 at (+0.204, -0.062): no yaw / fa
+[unclump] none after look 6: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[heightmap] min footprint 12 px: dropped 3 object(s) (3, 8, 8 px), 5162 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (162.3 ms), hill's after
+[heightmap] min footprint 12 px: dropped 10 object(s) (9, 3, 3, 8, 5, 4, 10, 7, 9, 8 px), 11156 grasp(s)
+[learned] propose: 5 rngnet grasp(s) first (155.8 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 2 item cluster(s) of 2: cluster 1 (2102 cells, 22.9 mm) at (+0.014, -0.072): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.030, -0.112): OWN_TOP: its own item stands 24.0 mm over the belt, at or under the pads' planne; #2 at (-0.034, -0.109): OWN_TOP: it; cluster 2 (157 cells, 14.2 mm) at (-0.414, -0.252): NOTHING ADMISSIBLE: 0 planned, 0 refused before planning; #1 at (-0.404, -0.237): J1 +14.2..+22.3 deg over every yaw, wrist family, claw angle and grasp height (2; #2 at (-0.432, -0.249): J1 +13.4..+2
+[lift-drop look 7] nothing taken: NOTHING ADMISSIBLE in 2 item cluster(s) of 2: cluster 1 (2102 cells, 22.9 mm) at (+0.014, -0.072): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.030, -0.112): OWN_TOP: its own item stands 24.0 mm over the belt, at or under the pads' planne; #2 at (-0.034, -0.109): OWN_TOP: it; cluster 2 (157 cells, 14.2 mm) at (-0.414, -0.252): NOTHING ADMISSIBLE: 0 planned, 0 refused before planning; #1 at (-0.404, -0.237): J1 +14.2..+22.3 deg over every yaw, wrist family, claw angle and grasp height (2; #2 at (-0.432, -0.249): J1 +13.4..+2
+[repick look] NOTHING ADMISSIBLE in 2 item cluster(s) of 2: cluster 1 (2102 cells, 22.9 mm) at (+0.014, -0.072): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.030, -0.112): OWN_TOP: its own item stands 24.0 mm over the belt, at or under the pads' planne; #2 at (-0.034, -0.109): OWN_TOP: it; cluster 2 (157 cells, 14.2 mm) at (-0.414, -0.252): NOTHING ADMISSIBLE: 0 planned, 0 refused before planning; #1 at (-0.404, -0.237): J1 +14.2..+22.3 deg over every yaw, wrist family, claw angle and grasp height (2; #2 at (-0.432, -0.249): J1 +13.4..+2
+[unclump] none after look 7: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[heightmap] min footprint 12 px: dropped 1 object(s) (9 px), 4753 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (176.1 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2104 cells, 24.1 mm) at (+0.014, -0.080): NOTHING ADMISSIBLE: 0 planned, 7 refused before planning; #1 at (-0.031, -0.113): the sighting: TOO_WIDE: the sighting is 67.9 mm wide across the jaws, over 58.4 ; #2 at (-0.049, -0.122): object 1 ref
+[lift-drop look 8] nothing taken: NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2104 cells, 24.1 mm) at (+0.014, -0.080): NOTHING ADMISSIBLE: 0 planned, 7 refused before planning; #1 at (-0.031, -0.113): the sighting: TOO_WIDE: the sighting is 67.9 mm wide across the jaws, over 58.4 ; #2 at (-0.049, -0.122): object 1 ref
+[repick look] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2104 cells, 24.1 mm) at (+0.014, -0.080): NOTHING ADMISSIBLE: 0 planned, 7 refused before planning; #1 at (-0.031, -0.113): the sighting: TOO_WIDE: the sighting is 67.9 mm wide across the jaws, over 58.4 ; #2 at (-0.049, -0.122): object 1 ref
+[unclump] none after look 8: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[heightmap] min footprint 12 px: dropped 3 object(s) (4, 11, 7 px), 5731 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (161.4 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2033 cells, 24.5 mm) at (+0.018, -0.068): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.032, -0.112): OWN_TOP: its own item stands 23.8 mm over the belt, at or under the pads' planne; #2 at (-0.063, -0.118): the sightin
+[lift-drop look 9] nothing taken: NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2033 cells, 24.5 mm) at (+0.018, -0.068): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.032, -0.112): OWN_TOP: its own item stands 23.8 mm over the belt, at or under the pads' planne; #2 at (-0.063, -0.118): the sightin
+[repick look] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2033 cells, 24.5 mm) at (+0.018, -0.068): NOTHING ADMISSIBLE: 1 planned, 12 refused before planning; #1 at (-0.032, -0.112): OWN_TOP: its own item stands 23.8 mm over the belt, at or under the pads' planne; #2 at (-0.063, -0.118): the sightin
+[unclump] none after look 9: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+[heightmap] min footprint 12 px: dropped 1 object(s) (10 px), 3893 grasp(s)
+[learned] propose: 4 rngnet grasp(s) first (175.8 ms), hill's after
+[heightmap] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2002 cells, 23.3 mm) at (+0.014, -0.076): NOTHING ADMISSIBLE: 1 planned, 13 refused before planning; #1 at (-0.031, -0.112): pads on the object: at the claw's 31.9 mm opening the pads stop 31.6 mm over the; #2 at (-0.036, -0.109): OWN_TOP: it
+[lift-drop look 10] nothing taken: NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2002 cells, 23.3 mm) at (+0.014, -0.076): NOTHING ADMISSIBLE: 1 planned, 13 refused before planning; #1 at (-0.031, -0.112): pads on the object: at the claw's 31.9 mm opening the pads stop 31.6 mm over the; #2 at (-0.036, -0.109): OWN_TOP: it
+[repick look] NOTHING ADMISSIBLE in 1 item cluster(s) of 1: cluster 1 (2002 cells, 23.3 mm) at (+0.014, -0.076): NOTHING ADMISSIBLE: 1 planned, 13 refused before planning; #1 at (-0.031, -0.112): pads on the object: at the claw's 31.9 mm opening the pads stop 31.6 mm over the; #2 at (-0.036, -0.109): OWN_TOP: it
+[unclump] none after look 10: NOT A CLUSTER: no candidate of the look was refused by its neighbours' keep-out
+claw replies: asked=2280 drained=2279 booked_lost=0 stale_ticks={} rule=count
+REFUSED: 0 held at the lift top of 1 cycles
+{
+ "result": "complete",
+ "attempts": 1,
+ "successes": 0
+}
+out: /home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261207T090011Z
+sppm_record: {"started": false, "why": "no data_recorder python at /home/bam/data_recorder/.venv/bin/python"}
+bam_trace: profile /home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261207T090011Z/profile.trace.json (37.2 MB)

@@ -6,6 +6,8 @@
     robot-view bam-arm --last-fault            the newest fault dump, ±2 min of low-rate log around it, live attached
     robot-view bam-arm --run 20261203T0459     a script run (its MCAP replayed on wall time) with everything kept around it
     robot-view bam-arm --between T0 T1 --find  what happened between T0 and T1 (items + moments), no viewer
+    robot-view bam-arm --run 20261207T170808Z  a box session (the mini PC's real repick session): its joints, claw and looks
+    robot-view bam-arm --today                 plain text: what the arm is doing now and how today went (no viewer)
 
 How (Zach, 2026-12-07: "in the same timeline you can go live, or just go back to the previous history"):
   1. `catalog` picks the kept files for the window: low-rate segments, dumps, runs (Find).
@@ -52,6 +54,8 @@ AROUND_SPAN = "30m"
 FAULT_PAD_S = 120.0
 AFTERMATH_S = 5.0  # rigs/bam_arm.toml [ring] after_s: a fault dump is written this long after the fault
 RUN_PAD_S = 60.0
+MAX_SESSIONS = 6  # box sessions converted into a view (nearest the cursor first); the rest stay lanes and moments
+BOX_STATUS_URL = "http://192.168.1.67/api/status"
 WARN_BYTES = 2 * 1024**3
 KEEP_VIEWS_S = 6 * 3600.0
 VIEWER_MEMORY = "16GB"  # WHY explicit: history + the live proxy replay (1 GiB) must both stay in the viewer
@@ -80,6 +84,10 @@ class ViewPlan:
         return [item for item in self.items if item.kind == "run"]
 
     @property
+    def sessions(self) -> list[Item]:
+        return [item for item in self.items if item.kind == "session"]
+
+    @property
     def bytes(self) -> int:
         return sum(path.stat().st_size for path in self.files)
 
@@ -95,13 +103,17 @@ def plan(robot: str, *, live: bool | None = None, at: str | None = None, run: st
     now = time.time() if now is None else now
     endpoint = catalog.live(robot, specs) if live is not False else None
     if run:
-        item = catalog.find_run(run, runs, specs)
+        # a box session first when the text names one (its UTC stamp is what people copy), else a run/1.x run
+        item = catalog.find_session(run, specs) if re.search(r"\d{6}", run) else None
+        item = item or catalog.find_run(run, runs, specs) or catalog.find_session(run, specs)
         if item is None:
-            raise LookupError(f"no run matching {run!r} under {catalog._run_roots()}")
+            raise LookupError(f"no run or box session matching {run!r} under {catalog._run_roots()} or the robots' recorder folders")
         robot = item.robot
         endpoint = catalog.live(robot, specs) if live is not False else None
-        start, end, focus, mode, title = item.start - RUN_PAD_S, item.end + RUN_PAD_S, (item.start, item.end), "run", f"run {item.id}"
-        cursor = item.start
+        word = "session" if item.kind == "session" else "run"
+        start, end, focus, mode, title = item.start - RUN_PAD_S, item.end + RUN_PAD_S, (item.start, item.end), "run", f"{word} {item.id}"
+        # WHY a session's end: its plots look back 4 min (the whole ~2 min session) and its last look's frame is on screen
+        cursor = item.end if item.kind == "session" else item.start
     elif last_fault:
         item = catalog.last_fault(robot, specs)
         if item is None:
@@ -195,7 +207,12 @@ def write_overlay(view: ViewPlan, path: Path, *, cache: Path | None = None) -> P
         stream.set_time("wall", timestamp=t)
 
     for item in view.items:
-        if item.kind == "run":
+        if item.kind == "session":
+            at(item.start)
+            stream.log("/stage/session", rr.StateChange(state=item.label[:80]))
+            at(item.end)
+            stream.log("/stage/session", rr.StateChange(state="between sessions"))
+        elif item.kind == "run":
             at(item.start)
             stream.log("/stage/run", rr.StateChange(state=f"run: {item.label}"[:80]))
             at(item.end)
@@ -399,11 +416,42 @@ def hours(cleaned: Path, binary: str, start: float, end: float) -> list[tuple[fl
     return [(row["start"], row["end"], folder / row["file"]) for row in rows]
 
 
+def session_recording(item: Item, cache: Path | None = None) -> Path | None:
+    """A box session's joints, claw, boards and looks as an .rrd on `wall` (the repick importer, adapters/repick.py), cached
+    by the session's files' mtimes; None when the session has no timelines (only its small files were pulled)."""
+    if item.path is None or not item.extra.get("has_timelines"):
+        return None
+    folder = Path(item.path)
+    stamp = max((path.stat().st_mtime for path in folder.iterdir() if path.is_file()), default=0.0)
+    target = (cache or catalog.CACHE) / "sessions" / f"{item.id}-{int(stamp)}.rrd"
+    if target.exists():
+        return target
+    from data_recorder.adapters import repick
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".tmp.rrd")
+    # WHY no arm and no profile: the view's layout has no 3D arm, and profile.json belongs beside a review recording
+    repick.convert(folder, temporary, urdf=False, profile=False)
+    os.replace(temporary, target)
+    return target
+
+
 def history_inputs(view: ViewPlan, binary: str, workdir: Path) -> list[Path]:
-    """The files to route for `view`: each kept file cleaned; a long closed low-rate segment only its hours in the window."""
+    """The files to route for `view`: each kept file cleaned; a long closed low-rate segment only its hours in the window; the
+    MAX_SESSIONS box sessions nearest the cursor as their converted recordings."""
     from concurrent.futures import ThreadPoolExecutor
 
     items = [item for item in view.items if item.kind in ("lowrate", "dump") and item.path and item.path.exists()]
+    focus = view.cursor if view.cursor is not None else view.end
+    near = sorted(view.sessions, key=lambda item: 0.0 if item.start <= focus <= item.end else min(abs(item.start - focus), abs(item.end - focus)))
+    for item in near[:MAX_SESSIONS]:
+        try:
+            recording = session_recording(item)
+        except Exception as error:  # noqa: BLE001 - one unreadable session must not cost the view
+            print(f"robot-view: session {item.id}: {type(error).__name__}: {error}", file=sys.stderr)
+            continue
+        if recording is not None:
+            items.append(dataclasses.replace(item, kind="session-recording", path=recording))
 
     def one(item: Item) -> list[tuple[float, float, Path]]:
         cleaned = clean(item.path, binary, workdir)
@@ -416,7 +464,6 @@ def history_inputs(view: ViewPlan, binary: str, workdir: Path) -> list[Path]:
         pieces = [piece for found in pool.map(one, items) for piece in found]
     # WHY nearest the cursor first: the viewer ingests a busy low-rate hour (camera frames) at ~30 s of data per second
     # (measured 2026-12-07, the same from stdin or a gRPC proxy), so the moment asked for must not wait behind the rest
-    focus = view.cursor if view.cursor is not None else view.end
     pieces.sort(key=lambda piece: 0.0 if piece[0] <= focus <= piece[1] else min(abs(piece[0] - focus), abs(piece[1] - focus)))
     return [piece[2] for piece in pieces]
 
@@ -564,7 +611,7 @@ def describe(view: ViewPlan, moments: bool = True) -> str:
         if found:
             lines.append(f"  moments ({len(found)}):")
             for moment in found[:40]:
-                lines.append(f"    {iso(moment.t)}  {moment.level:5}  {moment.text[:100]}")
+                lines.append(f"    {iso(moment.t)}  {moment.level:5}  {moment.text[:160]}")
             if len(found) > 40:
                 lines.append(f"    ... {len(found) - 40} more (--json for all)")
     return "\n".join(lines)
@@ -581,6 +628,152 @@ def describe_robots(summaries: Sequence[catalog.RobotSummary]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- today, at a glance
+
+
+def box_status(url: str = BOX_STATUS_URL, timeout: float = 4.0) -> dict[str, Any] | None:
+    """The box's status page (bam-cell-provisioning release/status), or None when it does not answer."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return json.load(response)
+    except (OSError, ValueError):
+        return None
+
+
+def _ago(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 90:
+        return f"{seconds:.0f} s ago"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} min ago"
+    return f"{seconds / 3600:.1f} h ago"
+
+
+def _clock(t: float) -> str:
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+def _last_attempt(item: Item) -> float | None:
+    """The newest cycle's wall start in a session's attempts.jsonl, else the session's end."""
+    newest = None
+    try:
+        with (Path(item.path) / "attempts.jsonl").open() as handle:
+            for line in handle:
+                if '"wall_start"' not in line:
+                    continue
+                try:
+                    newest = max(newest or 0.0, float(json.loads(line)["wall_start"]))
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except (OSError, TypeError):
+        pass
+    return newest or item.end
+
+
+def today(robot: str, *, since: float | None = None, now: float | None = None, status: dict[str, Any] | None | bool = True,
+          specs: Sequence[catalog.RobotSpec] = catalog.ROBOTS) -> str:
+    """What the robot is doing right now and how the day has gone, in plain words with the codes in brackets: the box's live
+    phase, sessions since local midnight, attempts and picks, how the sessions ended, why the looks found nothing, the time of
+    the last attempt, the box's free disk and how fresh the pulled copy is. `status`: True fetches the box's status page."""
+    from collections import Counter
+
+    from data_recorder import box_sessions
+
+    now = time.time() if now is None else now
+    if since is None:
+        midnight = time.localtime(now)
+        since = time.mktime((midnight.tm_year, midnight.tm_mon, midnight.tm_mday, 0, 0, 0, 0, 0, -1))
+    robot_spec = catalog.spec(robot, specs)
+    items = [item for source in robot_spec.recorders for item in catalog.session_items(robot, source)
+             if item.start >= since and item.start <= now]
+    items.sort(key=lambda item: item.start)
+    lines = [f"{robot_spec.label} [{robot}] - {time.strftime('%a %d %b, %H:%M %Z', time.localtime(now))}", ""]
+
+    # right now: the box's own status page, else the newest phase the pulled container log holds
+    if status is True:
+        status = box_status()
+    arm = (status or {}).get("arm") if isinstance(status, dict) else None
+    if arm:
+        age = arm.get("age_seconds")
+        stale = " (STALE)" if arm.get("stale") else ""
+        lock = ((status or {}).get("update_lock") or {}).get("phase")
+        lines.append(f"  Right now     {arm.get('phase') or arm.get('mode') or '?'}  (mode {arm.get('mode')}, "
+                     f"status {age:.0f} s old{stale}{'; ' + lock if lock else ''})")
+    else:
+        newest = None
+        for source in robot_spec.recorders:
+            phase = box_sessions.last_phase(source.dir / "arm_log")
+            if phase and (newest is None or phase.t > newest.t):
+                newest = phase
+        said = f"last seen: session {newest.number}: {newest.text[:60]} ({_ago(now - newest.t)}, pulled log)" if newest else "no phase pulled yet"
+        lines.append(f"  Right now     the box's status page did not answer; {said}")
+
+    if not items:
+        lines.append(f"  Today         no sessions pulled since {_clock(since)}")
+    else:
+        attempts = sum(item.extra.get("attempts") or 0 for item in items)
+        picked = sum(item.extra.get("successes") or 0 for item in items)
+        with_attempts = [item for item in items if item.extra.get("attempts")]
+        gaps = sorted(b.start - a.start for a, b in zip(items, items[1:]))
+        every = f"; a new session every {gaps[len(gaps) // 2] / 60:.1f} min (median)" if gaps else ""
+        lines.append(f"  Today         {len(items)} sessions since {_clock(since)}: {attempts} pick attempts in {len(with_attempts)} of them, "
+                     f"{picked} picked{every}")
+        if with_attempts:
+            last = _last_attempt(with_attempts[-1])
+            lines.append(f"  Last attempt  {_clock(last)} ({_ago(now - last)}), {with_attempts[-1].id}")
+        else:
+            lines.append("  Last attempt  none today")
+        zero = len(items) - len(with_attempts)
+        if zero:
+            lines.append(f"                {zero} of {len(items)} sessions ({100 * zero / len(items):.0f} %) ended without trying a pick")
+        lines += ["", "  How the sessions ended"]
+        outcomes = Counter(item.extra.get("outcome") or "?" for item in items)
+        for outcome, count in outcomes.most_common(6):
+            lines.append(f"    {count:5d}  {_outcome_words(outcome)}")
+        rcs = Counter("unknown" if item.extra.get("rc") is None else str(item.extra.get("rc")) for item in items)
+        lines.append("           exit codes: " + ", ".join(f"rc {rc} x{n}" for rc, n in rcs.most_common()))
+        reasons: Counter[str] = Counter()
+        looks = 0
+        for item in items:
+            reasons.update(item.extra.get("refusals") or {})
+            looks += item.extra.get("looks") or 0
+        if reasons:
+            lines += ["", f"  Why looks found nothing to pick ({sum(reasons.values())} of {looks} looks)"]
+            for code, count in reasons.most_common(5):
+                lines.append(f"    {count:5d}  {box_sessions.reason_words(code)}  [{code}]")
+        lines += ["", f"  Newest        {items[-1].label} at {_clock(items[-1].start)} ({items[-1].id})"]
+
+    for source in robot_spec.recorders:
+        try:
+            pulled = json.loads((source.dir / "box_status.json").read_text())
+        except (OSError, ValueError):
+            continue
+        free, size = pulled.get("free_bytes"), pulled.get("size_bytes")
+        if free and size:
+            lines.append(f"  Box disk      {free / 1e9:.0f} GB free of {size / 1e9:.0f} GB ({100 * free / size:.0f} %), as of the last pull")
+        ok = pulled.get("last_ok")
+        lines.append(f"  Pulled        {'last good pull ' + _ago(now - ok) if ok else 'no good pull yet'} into {source.dir}"
+                     + ("" if pulled.get("ok") else f"; the last pull FAILED: {(pulled.get('unreachable') or '; '.join(pulled.get('errors') or []))[:80]}"))
+    return "\n".join(lines)
+
+
+def _outcome_words(outcome: str) -> str:
+    """`nothing admissible (TOO_WIDE)` -> `nothing admissible to pick: item wider than the open jaws  [pick.nothing_admissible: TOO_WIDE]`."""
+    from data_recorder import box_sessions
+
+    match = re.match(r"nothing admissible \((\w+)\)", outcome)
+    if match:
+        return f"nothing it could pick, mostly {box_sessions.reason_words(match.group(1))}  [pick.nothing_admissible: {match.group(1)}]"
+    match = re.match(r"attempted, nothing held \((\w+)\)", outcome)
+    if match:
+        return f"tried to pick, held nothing: mostly {box_sessions.reason_words(match.group(1))}  [pick.attempts: {match.group(1)}]"
+    words = {"picked": "picked at least one item  [pick.attempts]", "attempted, nothing held": "tried to pick, held nothing  [pick.attempts]",
+             "nothing seen": "saw no item  [pick.nothing_seen]", "running": "still running  [session.start]"}
+    return words.get(outcome, f"{outcome}  [session.end]")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="robot-view", description="A robot, live and its whole history, on one Rerun timeline.")
     parser.add_argument("robot", nargs="?", help="robot id (no robot: list the robots)")
@@ -590,6 +783,8 @@ def _parser() -> argparse.ArgumentParser:
     when.add_argument("--run", metavar="ID", help="a script run (run/1.x id, prefix or unique part)")
     when.add_argument("--last-fault", action="store_true", help="the newest fault dump")
     when.add_argument("--between", nargs=2, metavar=("T0", "T1"))
+    when.add_argument("--today", action="store_true", help="plain text: what the arm is doing now and how today went (box sessions)")
+    parser.add_argument("--since", metavar="TIME", help="with --today: count from this moment instead of local midnight")
     parser.add_argument("--span", help=f"history length (--live: default {DEFAULT_SPAN}; --at: whole window, default {AROUND_SPAN})")
     parser.add_argument("--no-live", action="store_true", help="history only, even when the recorder is running")
     parser.add_argument("--find", action="store_true", help="print what the window holds (items and moments); open nothing")
@@ -611,7 +806,7 @@ def argparse_view(argv: Sequence[str]) -> ViewPlan:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
 
-    if not args.robot and not args.run:
+    if not args.robot and not args.run and not args.today:
         summaries = catalog.robots(include_sims=args.sims)
         if args.json:
             print(json.dumps([{"id": s.id, "label": s.label, "live": s.live.url if s.live else None, "first": s.first, "last": s.last,
@@ -621,6 +816,9 @@ def main(argv: list[str] | None = None) -> int:
             print(describe_robots(summaries))
             if not args.sims:
                 print("(sim robots hidden: --sims)")
+        return 0
+    if args.today:
+        print(today(args.robot or "bam-arm", since=parse_time(args.since) if args.since else None))
         return 0
     try:
         view = _plan_from(args)
@@ -636,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(describe(view))
         return 0
-    if not view.files and not view.runs and view.live is None:
+    if not view.files and not view.runs and not view.sessions and view.live is None:
         print(f"robot-view: {view.robot}: nothing kept between {iso(view.start)} and {iso(view.end)}, and not live", file=sys.stderr)
         return 1
     if view.bytes > WARN_BYTES:

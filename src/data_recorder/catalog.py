@@ -1,14 +1,16 @@
 """Find: one catalog over every place a robot's history lives, on one clock (epoch seconds) and one robot id.
 
     robots()                                   every robot: is it live, how far back its history goes, how many dumps/runs
-    timeline("bam-arm", t0, t1)                what happened between t0 and t1: low-rate segments, fault dumps, script runs
+    timeline("bam-arm", t0, t1)                what happened between t0 and t1: low-rate segments, fault dumps, script runs, box sessions
     events("bam-arm", t0, t1)                  the same window as moments: each dump's reason, each run's start/end/events
     last_fault("bam-arm")                      the newest dump a fault triggered
 
 Sources per robot (a `RobotSpec`):
   - each always-on data-recorder's output folder (`RecorderSource`): `dumps/index.jsonl` + `dumps/**/dump_*.rrd` (the ring,
     dumped on a fault) and `lowrate/lowrate_<UTC>.rrd` (2 Hz, kept), plus the live gRPC proxy its discovery doc names;
-  - run/1.x folders (`data_recorder.runs.roots()`) whose run.json matches the robot (`deployment`, `robot`, `backend`).
+  - run/1.x folders (`data_recorder.runs.roots()`) whose run.json matches the robot (`deployment`, `robot`, `backend`);
+  - a box's real sessions pulled into its recorder folder (`runs/pick_loop_*_real_<UTC>/` + `arm_log/`, box_sessions.py): kind
+    "session", each with its outcome as coded moments (session.start, pick.nothing_admissible, pick.attempts, session.end).
 A run that matches no robot is still catalogued, under `sim:<robot>` (any non-real backend) or its own robot name.
 
 WHY one module and no database (Zach, 2026-12-07, "Find is the biggest gap"): every source already writes a self-describing
@@ -79,7 +81,7 @@ class Item:
     """One piece of kept history: a span of epoch time and the file(s) that hold it."""
 
     robot: str
-    kind: str  # "lowrate" | "dump" | "run" | "live"
+    kind: str  # "lowrate" | "dump" | "run" | "session" | "live"
     id: str
     start: float
     end: float
@@ -108,6 +110,8 @@ class Moment:
     level: str = "INFO"  # INFO | WARN | ERROR
     end: float | None = None
     ref: str = ""  # the item id it comes from
+    code: str = ""  # a coded moment's code (session.end, pick.nothing_admissible), "" for plain text
+    args: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -193,8 +197,9 @@ def _utc_stamp(text: str) -> float | None:
 
 
 def recorder_items(robot: str, source: RecorderSource) -> list[Item]:
-    """The recorder's low-rate segments and fault dumps, each with its span. A missing folder is no items, not an error."""
-    items = lowrate_items(robot, source) + dump_items(robot, source)
+    """The recorder's low-rate segments, fault dumps and pulled box sessions, each with its span. A missing folder is no items,
+    not an error."""
+    items = lowrate_items(robot, source) + dump_items(robot, source) + session_items(robot, source)
     return sorted(items, key=lambda item: item.start)
 
 
@@ -276,6 +281,23 @@ def coded_events(robot: str, source: RecorderSource, start: float = float("-inf"
                                               str(row.get("text", "")), f"({args})" if args else "") if part)
             moments.append(Moment(robot, t, text, str(row.get("level") or "INFO"), None, path.name))
     return moments
+
+
+def session_items(robot: str, source: RecorderSource) -> list[Item]:
+    """The box's real sessions pulled under `<dir>/runs/` (box_pull.py over SSH, or remote_pull.py over HTTP): one item each,
+    from its folder stamp to its `rc` line, labelled with how it ended."""
+    from data_recorder import box_sessions
+
+    items = []
+    for session in box_sessions.sessions(source.dir):
+        number = f"session {session.number}" if session.number is not None else "session"
+        items.append(Item(robot, "session", session.name, session.start, session.end, f"{number}: {session.outcome}",
+                          Path(session.path), source.name,
+                          {"number": session.number, "rc": session.rc, "attempts": session.attempts, "successes": session.successes,
+                           "outcome": session.outcome, "reason": session.reason, "looks": session.looks,
+                           "nothing_admissible": session.nothing_admissible, "refusals": dict(session.refusals),
+                           "failures": dict(session.failures), "has_timelines": session.has_timelines, "result": session.result}))
+    return items
 
 
 def live_endpoint(robot: str, source: RecorderSource) -> LiveEndpoint | None:
@@ -450,12 +472,33 @@ def events(robot: str, start: float = float("-inf"), end: float = float("inf"), 
         if item.kind == "dump":
             level = "ERROR" if item.extra.get("fault") else "INFO"
             moments.append(Moment(robot, item.end, f"dump: {item.label}", level, None, item.id))
+        elif item.kind == "session":
+            moments += _session_moments(item)
         elif item.kind == "run":
             moments.append(Moment(robot, item.start, f"run start: {item.label}", "INFO", item.end, item.id))
             moments.append(Moment(robot, item.end, f"run end: {item.label} ({item.extra.get('status')})", "INFO", None, item.id))
             if run_detail:
                 moments += run_events(item)
     return sorted((m for m in moments if start <= m.t <= end), key=lambda m: m.t)
+
+
+def _session_moments(item: Item) -> list[Moment]:
+    """A session item's coded moments, from the facts the item already carries (no file is read again)."""
+    from data_recorder import box_sessions
+
+    session = box_sessions.from_dict({**item.extra, "name": item.id, "path": str(item.path), "start": item.start, "end": item.end})
+    return [Moment(item.robot, row["t"], row["text"], row["level"], None, item.id, row["code"], row["args"])
+            for row in box_sessions.session_moments(session)]
+
+
+def find_session(name: str, specs: Iterable[RobotSpec] = ROBOTS) -> Item | None:
+    """A pulled box session by folder name, its UTC stamp or a unique part of it (`20261207T170808Z`, `170808`)."""
+    items = [item for robot_spec in specs for source in robot_spec.recorders for item in session_items(robot_spec.id, source)]
+    exact = [item for item in items if item.id == name]
+    if exact:
+        return exact[0]
+    partial = [item for item in items if name in item.id]
+    return partial[-1] if partial else None
 
 
 def last_fault(robot: str, specs: Iterable[RobotSpec] = ROBOTS) -> Item | None:

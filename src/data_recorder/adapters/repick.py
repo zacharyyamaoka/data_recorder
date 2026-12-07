@@ -193,6 +193,8 @@ def read(folder: str | Path) -> Run:
         npz = folder / "plans" / f"c{number:03d}.npz"
         cycles.append(Cycle(number, start, end, str(row.get("outcome") or "?"), row, by_cycle.get(number, {}),
                             npz if npz.exists() else None, _json(folder / "plans" / f"c{number:03d}.json")))
+    if wall_offset is None:
+        wall_offset = utc_offset(rows)
     moves, five_bar = _tapes(folder / "timeline.npz")
     _, five_bar_cmd = _tapes(folder / "timeline_command.npz")
     measured: dict[str, Series] = {}
@@ -249,6 +251,51 @@ def read(folder: str | Path) -> Run:
     ends = [s.t[-1] for s in measured.values() if len(s.t)] + [c.end for c in cycles]
     return Run(folder, summary, session, loop, cycles, moves, measured, commanded, devices,
                float(min(starts)) if starts else 0.0, float(max(ends)) if ends else 0.0, wall_offset, notes)
+
+
+def utc_offset(rows: Sequence[Mapping[str, Any]]) -> float | None:
+    """wall - plant seconds from the rows that carry both a whole-second `utc` stamp and `plant_t_s` (the unclump rows), or None.
+
+    A row is written at or after its plant time (the unclump decision follows its look), so each bounds the offset from above:
+    offset <= utc + 1 - t. The tightest bound less half a second is the estimate: never later than any row allows, within a
+    few seconds (the look-to-row delay; 2026-12-07's sessions: bounds 1.0 s apart across a session's rows).
+
+    WHY (2026-12-07): a session that never attempted a pick has no cycle row, so no `wall_start`, and its joints and claw could
+    not be placed on the robot's wall clock beside everything else; ~410 of that day's 443 real sessions were such sessions."""
+    from datetime import datetime, timezone
+
+    high = math.inf
+    for row in rows:
+        try:
+            utc = datetime.strptime(str(row["utc"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+            t = float(row["plant_t_s"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        high = min(high, utc + 1.0 - t)
+    return high - 0.5 if math.isfinite(high) else None
+
+
+def empty_looks(run: Run) -> list[tuple[float, int, str]]:
+    """(plant t, look number, text) for each `empty` row of a session without cycles: the k-th such row is looks/look_k
+    (lift-drop-look/1 numbers a session's looks from 1, and the unclump row after each repeats its number). With cycles the
+    looks belong to them (`look_<cycle>`), so this returns nothing rather than guess a mixed numbering."""
+    if run.cycles:
+        return []
+    out = []
+    try:
+        lines = (run.folder / "attempts.jsonl").read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("event") != "empty" or row.get("plant_t_s") is None:
+            continue
+        refused = str(row.get("refused") or row.get("bucket_detail") or "nothing found")
+        out.append((float(row["plant_t_s"]), len(out) + 1, f"look {len(out) + 1}: {refused[:300]}"))
+    return out
 
 
 def clip(run: Run, start: float, end: float) -> Run:
@@ -563,6 +610,12 @@ def convert(run_dir: str | Path, out: str | Path | None = None, *, urdf: bool | 
 
     # the plan as each joint's target, its grasp, the look, the hover's depth and cloud, the card, the outcome
     camera = _camera(run)
+    # a session that never attempted: each look's frame and why nothing was admissible, at the look's own time
+    for t, number, text in empty_looks(run):
+        look = run.folder / "looks" / f"look_{number:04d}.jpg"
+        if look.exists():
+            at(t, 2, lambda rec, data=look.read_bytes(): rec.image(CAMERA, data))
+        at(t, 3, lambda rec, text=text: rec.event(text, level="WARN"))
     for cycle in run.cycles:
         planned = plan_joints(cycle)
         if planned is not None:
