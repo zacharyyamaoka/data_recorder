@@ -366,7 +366,7 @@ ol li,ul li{{margin:3px 0}}
 The Foxglove test files pass ({tests_passed} tests across 7 files, rerun with this page); the whole suite was 390 passed, 6 skipped after the fix round, and its independent verifier said
 <b>PASS_WITH_ISSUES</b> (one medium issue left, below). Two things stand between you and the picture in Foxglove:</p>
 <ol>
-<li><b>Restart the recorder</b> so Foxglove live, the port fallback and the new continuous MCAP timeline turn on for the real arm: <code>systemctl --user restart data-recorder.service</code> (not done; it is the always-on service, so no low-tier MCAP exists on /archive yet).</li>
+<li><b>Recorder restarted</b> (done, Dec 7 21:53Z): Foxglove live and the continuous low-tier MCAP are on for the real arm. The first low-tier run is <code>/archive/datasets/runs/2026-12-07/20261207T215345Z-lowrate-bam-arm-f8f2/</code>.</li>
 <li><b>An API key</b> to push the 4 layouts and to send history and events to the Devices. You create it; it is a secret (box below).</li>
 </ol>
 <p class="mute" style="margin:4px 0">Uncommitted in <code>src/core/data_recorder</code> at build time. Built {built_at}. Sources: Lane A live, Lane B layouts, Lane C hub, Lane D sim device, each read back by an independent verifier, then one fix round re-verified.</p></div>
@@ -398,7 +398,7 @@ Save it as <code>~/.config/foxglove/device_token</code> with <code>chmod 600</co
 <li>Remote Access uses the stock SDK gateway (<code>foxglove.start_gateway</code>). It turns on only when a device token exists.</li>
 <li><code>robot-view bam-arm --foxglove</code> prints the URL and the app.foxglove.dev link and opens nothing.</li></ul>
 </div><div>
-<p><b class="warn">Not live yet:</b> the service was not restarted, so today it says so:</p>
+<p><b class="ok">Live on the real arm since Dec 7 21:53Z</b> (service restarted after both commits). An independent websocket-client on ws://127.0.0.1:8765 for 8 s, at 21:54Z, got 70 <code>/servo/state</code> messages (all 7 boards via the mini PC box tap), 70 per <code>/devices/can_1x</code>, 14 OBSBOT frames, 66 <code>/events</code> and 65 <code>/log</code>, plus the behaviour-tree lanes another session publishes (<code>/lanes/bt.*</code>). What robot-view prints now:</p>
 {pre(shown(robot_view) + chr(10) + robot_view_out)}
 {pre(lanes["live"])}
 {pre(lanes["strict"])}
@@ -432,7 +432,7 @@ The wireframes below are drawn from that JSON, not screenshots of Foxglove:</p>
 <p>Captured while building this page, on the same code path the arm takes after a restart:</p>
 {pre(lowrate)}
 {pre(lanes["lowrate"])}
-<p class="mute">Not running yet: the always-on service still has its old config and code. After <code>systemctl --user restart data-recorder.service</code>, an hourly low-tier run appears under /archive and <code>hub sync --device bam-arm</code> plans it first. Live camera frames stay protobuf and the MCAP uses JSON with base64. Both carry the schema name <code>foxglove.CompressedImage</code>, so the Image panel reads either.</p>
+<p class="mute">Running on the arm since Dec 7 21:53Z: the first low-tier run is <code>20261207T215345Z-lowrate-bam-arm-f8f2</code> under /archive/datasets/runs, and <code>hub sync --device bam-arm</code> plans it first. Live camera frames stay protobuf and the MCAP uses JSON with base64. Both carry the schema name <code>foxglove.CompressedImage</code>, so the Image panel reads either.</p>
 
 <h2>4 · A simulated robot as a device</h2>
 <p><b class="ok">Works (real run, below):</b> <code>examples/sim_device.py</code> runs sim2real's MuJoCo model of the real arm (<code>bam_fb_v2</code>, cad2robot's export, host PD, gravity, drive torque limits) in the device-free sandbox and records it with the same front end as the real arm: <code>runs.record(kind="sim", robot="bam_fb_v2", live=("foxglove",))</code>. It uses the real arm's joint names, so "Live arm" and "Joint tracking" open on it unchanged. It moves through a pick-shaped cycle with no object; stages are <code>cycle.*</code> events, never <code>pick.*</code>.
@@ -448,7 +448,7 @@ One Foxglove Device per sim robot type (<code>sim-bam_fb_v2</code>), not per run
 <tr><th>Source (measured on /archive)</th><th>Size or rate</th><th>Goes up?</th></tr>
 <tr><td>Real run MCAPs the policy keeps (<code>bam-arm</code>, 30 days, this build's dry run)</td><td>{planned_files} files, {planned_mb:.1f} MB</td><td>Yes</td></tr>
 <tr><td>Rerun <code>.rrd</code> (low-rate log + fault dumps, 30 days)</td><td>{rrd_files} files, {rrd_gb:.2f} GB; low-rate log measured at 448-589 MB/h, ~97 % pictures</td><td>No, stays local; its content goes up as the low-tier MCAP below</td></tr>
-<tr><td><b>Low-tier MCAP (new, <code>LowRateRunSink</code>)</b></td><td>Not measured on the arm yet: none exists until the service restarts. By design, 2 Hz joints plus one frame a minute (about 0.1 GB/day per camera)</td><td>Yes, first, always</td></tr>
+<tr><td><b>Low-tier MCAP (new, <code>LowRateRunSink</code>)</b></td><td>Started Dec 7 21:53Z; ~0.4 MB in its first minute. By design, 2 Hz joints plus one frame a minute (about 0.1 GB/day per camera)</td><td>Yes, first, always</td></tr>
 <tr><td>Box sessions (npz, 30 days)</td><td>{session_files} files, {session_gb:.2f} GB</td><td>After an MCAP writer</td></tr>
 <tr><td>Mini PC low-rate log (.rrd)</td><td>≈ 0.41 GB/h, the same arm again</td><td>No: pick one source of truth first</td></tr>
 <tr><td>Sim runs (bam_fb_v2, 90 days)</td><td>{sim_files} files, {sim_mb:.1f} MB</td><td>Yes, whole</td></tr>
@@ -501,7 +501,7 @@ One Foxglove Device per sim robot type (<code>sim-bam_fb_v2</code>), not per run
 <li>Upload MCAP only; Rerun <code>.rrd</code> stays local; no hand-written converter.</li>
 <li>Events are posted one at a time (the API has no batch create), each noted in the ledger as it posts.</li>
 <li>Layouts are code and pushed read-only to the org, so a code push never fights an in-app edit.</li></ul>
-<p class="mute">Not done on purpose: no service restart, no key or token created, no sign-in to Foxglove, no commit. Files: <code>sinks.py service.py config.py live.py robot_view.py cli.py hub.py runs.py layouts.py</code>, <code>rigs/bam_arm.toml</code>, <code>layouts/foxglove/*.json</code>, <code>examples/sim_device.py</code>, <code>README.md</code>, <code>docs/CONTRACT.md RUN_FOLDER.md FOXGLOVE_HUB.md</code>, 7 test files.</p>
+<p class="mute">Landed on data_recorder main @ 30ba8d4 + 319d000 (pushed); service restarted. Not done on purpose: no key or token created, no sign-in to Foxglove. Files: <code>sinks.py service.py config.py live.py robot_view.py cli.py hub.py runs.py layouts.py</code>, <code>rigs/bam_arm.toml</code>, <code>layouts/foxglove/*.json</code>, <code>examples/sim_device.py</code>, <code>README.md</code>, <code>docs/CONTRACT.md RUN_FOLDER.md FOXGLOVE_HUB.md</code>, 7 test files.</p>
 </main></body></html>"""
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(page)
