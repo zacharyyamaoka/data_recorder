@@ -222,6 +222,24 @@ def _leaves(tree: Any, prefix: str = "") -> Iterable[tuple[str, Any]]:
         yield prefix, tree
 
 
+def log_tree(stream: Any, root: str, tree: Any, *, max_text: int | None = None) -> None:
+    """A JSON tree into `stream` at `root`: numbers as Scalars at `<root>/<field>` in the house display units (rad -> deg,
+    m -> mm: `schema.device_field`), strings as a TextLog. Shared by the live sink and robot-view's run replay (2026-12-07),
+    so a run looks the same live and afterwards. `max_text` skips longer strings (an encoded image is not a log line)."""
+    import rerun as rr
+
+    for path, leaf in _leaves(tree):
+        field = path.rsplit("/", 1)[-1] if path else ""
+        name, scale, _unit = device_field(field)
+        target = root + ("/" + path.rsplit("/", 1)[0] + "/" + name if "/" in path else ("/" + name if name else ""))
+        if isinstance(leaf, bool):
+            stream.log(target, rr.Scalars(float(leaf)))
+        elif isinstance(leaf, (int, float)):
+            stream.log(target, rr.Scalars(float(leaf) * scale))
+        elif isinstance(leaf, str) and (max_text is None or len(leaf) <= max_text):
+            stream.log(target or root, rr.TextLog(leaf))
+
+
 class RerunLive(LiveSink):
     """A Rerun recording named after the run (recording id = run id), streamed over gRPC.
 
@@ -275,16 +293,7 @@ class RerunLive(LiveSink):
         if self._robot_viz is not None and type(value) in self._robot_viz.log.registry and type(value) is not object:
             self._robot_viz.log(value, root.strip("/").replace("/", "_"), recording=stream)
             return
-        for path, leaf in _leaves(tree):
-            field = path.rsplit("/", 1)[-1] if path else ""
-            name, scale, _unit = device_field(field)
-            target = root + ("/" + path.rsplit("/", 1)[0] + "/" + name if "/" in path else ("/" + name if name else ""))
-            if isinstance(leaf, bool):
-                stream.log(target, rr.Scalars(float(leaf)))
-            elif isinstance(leaf, (int, float)):
-                stream.log(target, rr.Scalars(float(leaf) * scale))
-            elif isinstance(leaf, str):
-                stream.log(target or root, rr.TextLog(leaf))
+        log_tree(stream, root, tree)
 
     def close(self) -> None:
         try:

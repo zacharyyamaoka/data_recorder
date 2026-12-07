@@ -222,6 +222,10 @@ data_recorder sends the same JSON with five lines of `socket`. Unknown `stream` 
 `live` means a sample for that device arrived within 2 s, and `last_t` is the unix time of the last sample (null if none). `url` is opaque
 to RobotDx. It is the device-focused link if the 0.40 web viewer supports one, else `cell_url`.
 
+`recording_id` (added 2026-12-07, adds-only; `null` before the live sink is up, absent from a service started before it) is the live
+recording's Rerun id. `robot-view` routes kept history (low-rate segments, dumps, runs) into that id, so the viewer shows history and the
+live stream as ONE recording on the `wall` timeline. Without it, `robot-view` reads the id from the proxy's first message.
+
 ### CLI
 
 - `data-recorder run --config <toml>` runs the service in the foreground (Ctrl-C to stop).

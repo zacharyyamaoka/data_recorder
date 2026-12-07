@@ -29,6 +29,7 @@ foxglove = [
 
 [project.scripts]
 data-recorder = "data_recorder.cli:main"
+robot-view = "data_recorder.robot_view:main"
 
 [tool.uv.sources]
 robot-msgs = { path = "/home/bam/robot_msgs", editable = true }

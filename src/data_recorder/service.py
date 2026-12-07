@@ -154,7 +154,8 @@ class Service:
     def _write_discovery(self) -> None:
         assert self.recorder is not None
         try:
-            write_discovery(build_discovery(self.config, self.recorder.last_seen, time.time()), self.config.output.discovery)
+            write_discovery(build_discovery(self.config, self.recorder.last_seen, time.time(),
+                                            getattr(self.live, "recording_id", None)), self.config.output.discovery)
         except Exception as error:  # noqa: BLE001
             self.stats["discovery_errors"] += 1
             self.last_error = f"discovery: {type(error).__name__}: {error}"

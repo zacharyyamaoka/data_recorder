@@ -44,6 +44,28 @@ sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", 47800))
 
 The other streams (`joints`, `stage`, `flag`, `event`, `fault`, `control`) are listed in the contract.
 
+## See a robot: live and its whole history, one timeline (`robot-view`)
+
+```bash
+/home/bam/.local/bin/robot-view bam-arm
+```
+
+Opens Rerun with the robot live (the recorder's stream) AND its kept history under it, in ONE recording on the `wall` timeline:
+scroll left into history, the cursor's right end is live. `robot-view` alone lists the robots the catalog knows.
+
+- `--at "2026-12-04 13:45"` (or `"2h ago"`), `--run <run id or part>`, `--last-fault`, `--between T0 T1`; `--span 30m` sets the window;
+  `--no-live` leaves the live stream out; `--find` prints what the window holds (items and moments) and opens nothing.
+- **Find** (`data_recorder/catalog.py`, stdlib): one index over every robot source: each recorder's `dumps/index.jsonl` and
+  `lowrate/lowrate_<UTC>.rrd`, its live proxy (discovery doc), and run/1.x folders whose run.json names the robot. One robot id (`bam-arm`)
+  covers the workstation recorder (to Dec 4), the mini PC recorder's pulls (`/archive/datasets/bam_rig/minipc`) and real script runs;
+  sim runs are listed as `sim:<robot>`. `catalog.robots()`, `timeline(robot, t0, t1)`, `events(...)`, `last_fault(robot)`.
+- **How the one timeline works** (`data_recorder/robot_view.py` says why each step): the window's files have their blueprint and
+  per-file `t` stripped, then `rerun rrd route --recording-id <the live recording's id>` and `rrd merge` make them one store, which the
+  viewer reads on stdin while it also connects to the live proxy. Same recording id = Rerun merges them. Then the view's layout (the
+  recorder's cell layout + a `run` tab, plots that follow the cursor) is made active and the cursor is put on the moment.
+- A busy low-rate hour (~400 MB, mostly camera frames) streams into the viewer at ~30 s of data per second; the hour nearest the
+  cursor is loaded first. Long idle segments are cut into hours once and cached under `~/.cache/robot-view/clean` (12 GiB cap).
+
 ## Record a run (run/1.1: one folder per run)
 
 Every run — real, sim, a script, a calibration — goes through one door. It picks the id, the folder, the shards, the git sha

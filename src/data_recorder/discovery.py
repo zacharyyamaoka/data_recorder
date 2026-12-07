@@ -17,8 +17,10 @@ LIVE_WITHIN_S = 2.0
 WRITE_PERIOD_S = 2.0
 
 
-def build_discovery(config: Config, last_seen: dict[str, float], now: float) -> dict[str, Any]:
-    """`last_seen` maps a device name to the unix time of its newest sample; `live` is a sample within LIVE_WITHIN_S of `now`."""
+def build_discovery(config: Config, last_seen: dict[str, float], now: float, recording_id: str | None = None) -> dict[str, Any]:
+    """`last_seen` maps a device name to the unix time of its newest sample; `live` is a sample within LIVE_WITHIN_S of `now`.
+    `recording_id` is the live recording's id (added 2026-12-07, adds-only): `robot-view` routes kept history into it so
+    history and live share one timeline in one recording."""
     cell_url = viewer_url(config.live.grpc_port, config.live.web_port)
     config_arg = config.source_path or "<config.toml>"
     devices = []
@@ -45,6 +47,7 @@ def build_discovery(config: Config, last_seen: dict[str, float], now: float) -> 
         # WHY: a native viewer opened any other way binds its own server to 0.0.0.0 (data_recorder/viewer.py); this one is loopback.
         "view_cmd": f"{Path(sys.executable).with_name('data-recorder')} view --url rerun+http://127.0.0.1:{config.live.grpc_port}/proxy",
         "devices": devices,
+        "recording_id": recording_id,
     }
 
 

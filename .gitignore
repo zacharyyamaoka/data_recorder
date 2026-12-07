@@ -3,3 +3,4 @@ __pycache__/
 *.rrd
 .pytest_cache/
 docs/media/
+reports/media/

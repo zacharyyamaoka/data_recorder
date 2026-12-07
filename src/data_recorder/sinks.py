@@ -192,6 +192,7 @@ class LiveSink(Sink):
         self._server = _start_rerun_server(grpc_port, web_port, memory_limit, start_timeout_s)
         stream = _new_stream()
         stream.connect_grpc(f"rerun+http://{LOOPBACK}:{grpc_port}/proxy")
+        self.recording_id = stream.get_recording_id()  # published in the discovery doc (robot-view joins it)
         self._writer = StreamWriter(stream)
 
     def write(self, record: Record) -> None:
