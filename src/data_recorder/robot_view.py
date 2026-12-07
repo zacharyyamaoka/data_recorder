@@ -603,6 +603,15 @@ def _workdir(view: ViewPlan) -> Path:
 def describe(view: ViewPlan, moments: bool = True) -> str:
     lines = [f"{view.title}", f"  window  {iso(view.start)} -> {iso(view.end)}",
              f"  live    {view.live.url + ' (' + view.live.source + ')' if view.live else 'not attached'}"]
+    if view.mode == "run":
+        # a box session's control-cycle record (the trend's row, else measured now): is its 20 ms loop being blocked?
+        from data_recorder import control_cycle
+
+        for item in view.sessions:
+            if (item.start, item.end) == view.focus and item.path:
+                gates = _gates(catalog.spec(view.robot))
+                text = control_cycle.describe(item.id, control_cycle.session_record(item.path, gates), gates)
+                lines += ["  control " + text.splitlines()[0], *("  " + line for line in text.splitlines()[1:])]
     for item in view.items:
         size = f"{item.extra['bytes'] / 2**20:.0f} MB" if item.extra.get("bytes") else ""
         lines.append(f"  {item.kind:8} {iso(item.start)} -> {iso(item.end)[11:]}  {item.label[:90]}  {size}".rstrip())
@@ -728,6 +737,7 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
         zero = len(items) - len(with_attempts)
         if zero:
             lines.append(f"                {zero} of {len(items)} sessions ({100 * zero / len(items):.0f} %) ended without trying a pick")
+        lines += control_lines(robot_spec, items)
         lines += ["", "  How the sessions ended"]
         outcomes = Counter(item.extra.get("outcome") or "?" for item in items)
         for outcome, count in outcomes.most_common(6):
@@ -757,6 +767,44 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
         lines.append(f"  Pulled        {'last good pull ' + _ago(now - ok) if ok else 'no good pull yet'} into {source.dir}"
                      + ("" if pulled.get("ok") else f"; the last pull FAILED: {(pulled.get('unreachable') or '; '.join(pulled.get('errors') or []))[:80]}"))
     return "\n".join(lines)
+
+
+def _gates(robot_spec: catalog.RobotSpec) -> Any:
+    from data_recorder.config import ConfigError, ControlCycleConfig, load_config
+
+    try:
+        return load_config(robot_spec.rig).control_cycle if robot_spec.rig and robot_spec.rig.exists() else ControlCycleConfig()
+    except (OSError, ConfigError):
+        return ControlCycleConfig()
+
+
+def control_lines(robot_spec: catalog.RobotSpec, items: Sequence[Item], worst: int = 3) -> list[str]:
+    """The control loop's health over these sessions in one line (control_cycle.combine + grade), then the sessions that were
+    not green, worst first. Sessions not in the trend yet are left out and counted."""
+    from data_recorder import control_cycle
+
+    gates = _gates(robot_spec)
+    trend: dict[str, dict[str, Any]] = {}
+    for source in robot_spec.recorders:
+        trend.update(control_cycle.read_trend(source.dir))
+    kept = [(item, control_cycle.cycle_of(trend[item.id])) for item in items if item.id in trend]
+    if not kept:
+        return [f"  Control loop  no control-cycle record yet for these {len(items)} sessions [{control_cycle.EVENT_CODE}]"]
+    day = control_cycle.combine(cycle for _item, cycle in kept)
+    verdicts = [(item, cycle, control_cycle.grade(cycle, gates)) for item, cycle in kept]
+    counts = {level: sum(verdict.level == level for _i, _c, verdict in verdicts) for level in ("green", "yellow", "red", "unknown")}
+    tally = ", ".join(f"{n} {level}" for level, n in counts.items() if n)
+    missing = len(items) - len(kept)
+    lines = [f"  Control loop  {control_cycle.sentence(day, control_cycle.grade(day, gates)).removeprefix('control loop: ')}",
+             f"                over {len(kept)} sessions ({tally}{f'; {missing} not recorded yet' if missing else ''}); "
+             f"p99.9 and USB p99 are the median session's"]
+    rank = {"red": 0, "yellow": 1, "unknown": 2}
+    bad = sorted((row for row in verdicts if row[2].level != "green"),
+                 key=lambda row: (rank[row[2].level], -(row[1].late_fraction or 0.0)))
+    for item, cycle, verdict in bad[:worst]:
+        lines.append(f"                {verdict.level:7} {_clock(item.start)} {item.id.rsplit('_', 1)[-1]}: "
+                     f"{control_cycle.sentence(cycle, verdict).removeprefix('control loop: ')}")
+    return lines
 
 
 def _outcome_words(outcome: str) -> str:

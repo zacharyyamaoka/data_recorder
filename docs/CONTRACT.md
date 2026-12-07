@@ -282,6 +282,7 @@ rig = "bam-arm"                       # the discovery doc's rig:<name>
 [[tap]]   kind = "jpeg-file", camera = "obsbot", path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
 [[tap]]   kind = "box-joint-state", box = "cell-3lf70284", host = "192.168.1.67", ssh_port = 22222, ssh_key = "~/.ssh/id_ed25519_cell", rate_hz = 10.0, stale_after_s = 3.0, link_timeout_s = 10.0, enabled = true
 [[device]] name = "can_17", key = "moteus:FDA81D29/can:17", label = "claw (CAN 17)"
+[control_cycle] late_factor = 1.25, min_ticks = 50, yellow_late_percent = 3.0, red_late_percent = 5.0, yellow_tick_p999_ms = 60.0, red_tick_p999_ms = 80.0, yellow_exchange_p99_ms = 10.0, red_exchange_p99_ms = 20.0
 ```
 
 (Written one table per line here for brevity; the real file is normal multi-line TOML.) `~` expands. Every key
@@ -302,3 +303,25 @@ A recorder on another computer (the arm's mini PC) serves its output read-only o
   `<dest>/<path>`, so the archive reads like a local recorder folder: `dumps/index.jsonl`, `lowrate/`) through `<file>.part` (resumed by `Range`), keeps
   `<dest>/.pull_state.json`, excludes concurrent runs with a lock, and writes `<dest>/pull_status.json` (`ok`, `last_ok`, counts,
   errors) and `<dest>/remote_status.json`. Exit 0 ok, 1 some files failed, 2 the box did not answer.
+
+## Control-cycle health `data-recorder/control-cycle/1` (added 2026-12-07, adds-only)
+
+Is the real arm's 20 ms control loop being blocked? `data_recorder.control_cycle` (functional core numpy only; shell reads the
+pulled session folder). Per pulled box session, from `board_timeline.npz` (`t_s` = each control tick, `exchange_s` = that tick's
+CAN round trip through the fdcanusb) and pick_loop.json `exchange_budget.tick_ms` (else 20, said in `note`):
+
+- `measure(tick_times_s, exchange_s, tick_ms)` → frozen `ControlCycle`: tick period p50/p99/p99.9/max, late ticks (period >
+  `late_factor` x tick_ms) and their fraction of tick periods, the longest run of consecutive late ticks, exchange p50/p99/p99.9/max
+  (ms), tick count. Under `min_ticks` ticks (or no timeline) it is `measured = false`: graded `unknown`, never green.
+- `grade(cycle, gates)` → green / yellow / red per gate (`late_ticks` %, `tick_tail` p99.9 ms, `usb_round_trip` p99 ms) from the rig
+  TOML's `[control_cycle]`, overall the worst; `sentence()` the one plain line.
+- Trend: `<dest>/control_cycle.jsonl` (`/archive/datasets/bam_rig/minipc`), one row per session (`schema`, `session`, `start`, `end`,
+  `recorded`, the record's fields), append-only and idempotent: `update(dest)` adds only finished sessions (board_timeline.npz +
+  summary.json, or older than 2 h) not already in it. `box_pull` calls it after every pull; `python -m data_recorder.control_cycle`
+  backfills (no events).
+- Coded event `control.jitter` (one per session, from the run that appends its row, only for a session that ended in the last
+  15 min; `wall` = the session's end): INFO green, WARN yellow or no data, ERROR red; args `session`, `verdict`, `ticks`,
+  `late_percent`, `longest_late_run`, `tick_p999_ms`, `tick_max_ms`, `exchange_p99_ms`, `exchange_max_ms`. No trigger rule of its
+  own; the rig's "any coded error" rule dumps the ring on a red one.
+- `robot-view bam-arm --today`: a `Control loop` line over the day's sessions (late ticks pooled exactly; p99.9 and USB p99 the
+  median session's; worst maxima) plus the worst non-green sessions. `--run <session>` and `--find` on it: that session's record per gate.

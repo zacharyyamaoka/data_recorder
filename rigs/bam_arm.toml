@@ -97,6 +97,20 @@ code = "bt.node_failure"
 name = "box dump"         # the arm's box dumped (a fault, a stop, the first empty session of a streak): keep this side too
 code = "box.dump"
 
+# Control-cycle health of the real arm's 20 ms loop (control_cycle.py): one record per pulled session in
+# /archive/datasets/bam_rig/minipc/control_cycle.jsonl, one line in `robot-view bam-arm --today`, one coded event `control.jitter`
+# per session (INFO green, WARN yellow or no data, ERROR red). Defaults from 89 healthy sessions on 2026-12-07 (late 2.25 %, tick
+# p99.9 48 ms, USB round trip p99 7.8 ms); Zach's to change. NOTE: "any coded error" above dumps this ring on a red session.
+[control_cycle]
+late_factor = 1.25            # a tick is late when its period is over 1.25 x tick_ms (25 ms)
+min_ticks = 50                # fewer ticks: "no data", never green
+yellow_late_percent = 3.0
+red_late_percent = 5.0
+yellow_tick_p999_ms = 60.0    # builder's pick (Zach set only the red band)
+red_tick_p999_ms = 80.0
+yellow_exchange_p99_ms = 10.0
+red_exchange_p99_ms = 20.0    # builder's pick (Zach set only the yellow band)
+
 # Devices RobotDx links to. Keys are exactly what RobotDx computes on this machine (RobotDx Agent, 2026-11-13):
 # moteus:<serial the fdcanusb reports>/can:<id>, usb:<vid>:<pid>:<serial>, or usb:<vid>:<pid>@<port> for a device without a serial.
 

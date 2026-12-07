@@ -89,6 +89,26 @@ class TapConfig:
 
 
 @dataclass(frozen=True)
+class ControlCycleConfig:
+    """The real arm's control-cycle gates (control_cycle.py; `robot-view --today`, coded event `control.jitter`). Added 2026-12-07.
+
+    WHY these defaults (Zach can change any of them in the rig TOML's `[control_cycle]`): 89 healthy sessions on 2026-12-07
+    (115,919 ticks of the 20 ms loop) measured late ticks 2.25 %, tick period p99.9 48 ms, USB (fdcanusb) round trip p99 7.8 ms,
+    p99.9 16 ms, max 34 ms. Yellow and red sit above that. The tick p99.9 yellow band (60 ms) and the round trip red band (20 ms)
+    were picked by the builder, not by Zach: every gate needed both bands.
+    """
+
+    late_factor: float = 1.25          # a tick is late when its period is over late_factor x tick_ms (25 ms at 20 ms)
+    min_ticks: int = 50                # fewer ticks than this is "no data", never healthy
+    yellow_late_percent: float = 3.0
+    red_late_percent: float = 5.0
+    yellow_tick_p999_ms: float = 60.0
+    red_tick_p999_ms: float = 80.0
+    yellow_exchange_p99_ms: float = 10.0
+    red_exchange_p99_ms: float = 20.0
+
+
+@dataclass(frozen=True)
 class DeviceConfig:
     name: str
     key: str
@@ -107,6 +127,7 @@ class Config:
     devices: tuple[DeviceConfig, ...] = ()
     # WHY in the rig TOML: the running service dumps on these; `[[trigger]]` tables replace the defaults (triggers.py)
     triggers: tuple[Rule, ...] = DEFAULT_RULES
+    control_cycle: ControlCycleConfig = field(default_factory=ControlCycleConfig)  # added 2026-12-07, adds-only
     source_path: Path | None = None
 
     @property
@@ -204,7 +225,8 @@ def load_config(path: str | Path) -> Config:
     path = Path(path).expanduser()
     with path.open("rb") as handle:
         raw = tomllib.load(handle)
-    _table(raw, str(path), {"domain", "rig", "live", "ring", "lowrate", "output", "tap", "device", "trigger"})
+    _table(raw, str(path), {"domain", "rig", "live", "ring", "lowrate", "output", "tap", "device", "trigger",
+                                    "control_cycle"})
     try:
         triggers = rules_from_tables(raw["trigger"], str(path)) if "trigger" in raw else DEFAULT_RULES
     except (ValueError, KeyError, TypeError) as error:
@@ -220,5 +242,6 @@ def load_config(path: str | Path) -> Config:
         taps=tuple(_tap(tap, i) for i, tap in enumerate(raw.get("tap", []))),
         devices=tuple(_device(dev, i) for i, dev in enumerate(raw.get("device", []))),
         triggers=triggers,
+        control_cycle=_section(raw, "control_cycle", ControlCycleConfig),
         source_path=path.resolve(),
     )

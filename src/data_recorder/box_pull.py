@@ -221,12 +221,14 @@ class PullResult:
     big_sessions: int = 0
     files: int = 0
     log_lines: int = 0
+    control_cycle_rows: int = 0
     errors: list[str] = field(default_factory=list)
 
 
 def pull(dest: Path | str = DEST, *, box: Box | None = None, since: float | None = None, bwlimit_kbps: int = BWLIMIT_KBPS,
          small_bytes: int = SMALL_BYTES, big: bool = True, now: float | None = None,
-         say: Callable[[str], None] = lambda _text: None) -> PullResult:
+         say: Callable[[str], None] = lambda _text: None, emit: Any = None) -> PullResult:
+    """`emit`: control_cycle's event sender (main passes the recorder's tap); None records the control-cycle trend silently."""
     dest, box = Path(dest), box or Box()
     dest.mkdir(parents=True, exist_ok=True)
     result = PullResult()
@@ -300,6 +302,14 @@ def pull(dest: Path | str = DEST, *, box: Box | None = None, since: float | None
             if name in big_names and final:
                 entry["big"] = True
         _save(state_path, state)
+        # every finished session's control-cycle record (tick period, late ticks, USB round trip) into control_cycle.jsonl
+        try:
+            from data_recorder import control_cycle
+
+            recorded = control_cycle.update(dest, emit=emit, now=now)
+            result.control_cycle_rows = len(recorded)
+        except Exception as error:  # noqa: BLE001 - WHY: a diagnostic must never fail the pull that feeds everything else
+            result.errors.append(f"control cycle: {type(error).__name__}: {error}")
         result.ok = not result.errors
         _write_status(dest, result, found)
         return result
@@ -327,6 +337,12 @@ def _write_status(dest: Path, result: PullResult, found: Survey | None) -> None:
     _save(path, document)
 
 
+def _control_cycle_emitter() -> Any:
+    from data_recorder import control_cycle
+
+    return control_cycle.tap_emitter(source="box_pull")
+
+
 def main(argv: list[str] | None = None) -> int:
     """0 pulled (or nothing new), 1 some copies failed, 2 the box did not answer."""
     parser = argparse.ArgumentParser(prog="python -m data_recorder.box_pull", description=__doc__.split("\n\n")[0])
@@ -345,12 +361,12 @@ def main(argv: list[str] | None = None) -> int:
         since = parse_time(args.since)
     started = time.monotonic()
     result = pull(args.dest, box=Box(args.host), since=since, bwlimit_kbps=args.bwlimit, big=not args.no_big,
-                  say=print if args.verbose else (lambda _text: None))
+                  say=print if args.verbose else (lambda _text: None), emit=_control_cycle_emitter())
     if result.unreachable:
         print(f"box pull {args.host}: unreachable ({result.unreachable})", file=sys.stderr)
         return 2
     print(f"box pull {args.host}: {result.synced_sessions} sessions synced ({result.big_sessions} with their big files), "
-          f"{result.files} files, {result.log_lines} new arm log lines in {time.monotonic() - started:.0f} s"
+          f"{result.files} files, {result.log_lines} new arm log lines, {result.control_cycle_rows} control-cycle records in {time.monotonic() - started:.0f} s"
           + (f"; errors: {result.errors[:3]}" if result.errors else ""))
     return 0 if result.ok else 1
 
