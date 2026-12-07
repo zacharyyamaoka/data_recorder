@@ -1,4 +1,4 @@
-"""Service: taps -> Recorder(sinks=[LiveSink, RingSink, LowRateSink]) -> discovery doc, plus the dump logic (docs/CONTRACT.md)."""
+"""Service: taps -> Recorder(sinks=[LiveSink, FoxgloveSink, RingSink, LowRateSink, LowRateRunSink]) -> discovery doc, plus the dump logic (docs/CONTRACT.md)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 from data_recorder.config import Config
 from data_recorder.discovery import WRITE_PERIOD_S, build_discovery, write_discovery
 from data_recorder.recorder import Recorder
-from data_recorder.sinks import FoxgloveSink, LiveSink, LowRateSink, RingSink
+from data_recorder.sinks import FoxgloveSink, LiveSink, LowRateRunSink, LowRateSink, RingSink
 from data_recorder.tap import level_name
 from data_recorder.taps import JointStateFileTap, JpegFileTap, UdpTap
 from data_recorder.triggers import Event, first_match, trigger_reason
@@ -30,6 +30,7 @@ class Service:
         self.ring: RingSink | None = None
         self.live: LiveSink | None = None
         self.foxglove: FoxgloveSink | None = None
+        self.lowrate_runs: LowRateRunSink | None = None
         self.stats = {"dumps": 0, "dump_errors": 0, "discovery_errors": 0}
         self.last_error = ""
         self._taps: list[Any] = []
@@ -71,6 +72,16 @@ class Service:
         if config.lowrate.enabled:
             sinks.append(LowRateSink(config.output.dir / "lowrate", config.lowrate.rate_hz, config.lowrate.image_rate_hz,
                                      config.lowrate.rotate_s, config.lowrate.max_bytes))
+        if config.lowrate.enabled and config.lowrate.mcap:
+            # WHY beside the .rrd, not instead: Rerun keeps its low-rate log; this is the same tier for Foxglove's timeline
+            from data_recorder import runs
+
+            lowrate = config.lowrate
+            self.lowrate_runs = LowRateRunSink(
+                Path(lowrate.mcap_root).expanduser() if lowrate.mcap_root else runs.roots()[0],
+                robot=lowrate.mcap_robot or config.rig, rig=config.rig, backend=config.domain, rate_hz=lowrate.rate_hz,
+                image_every_s=lowrate.mcap_image_every_s, rotate_s=lowrate.rotate_s)
+            sinks.append(self.lowrate_runs)
         self.recorder = Recorder(domain=config.domain, sinks=sinks, source=config.rig)
         self.recorder.on_trigger(self.request_dump)
         try:

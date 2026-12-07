@@ -57,6 +57,35 @@ EVENTS_TOPIC = "/events"
 # no real epoch stamp is below it and no run is that long. Readers apply the same rule to runs written before.
 RELATIVE_BELOW_S = 1e9
 EVENT_TYPE = "data_recorder/Event"
+# run/1.3 (2026-12-07, additive like run/1.2, so `minor` stays 1): every run.event() is ALSO a foxglove.Log message on /log.
+# WHY: one schema per topic, live and history alike (Zach, 2026-12-07: the same Foxglove layout on the live robot and on the
+# device's history timeline). The Log panel needs foxglove.Log; /events keeps data_recorder/Event for the StateTransitions
+# markers and every reader of run/1.1. The live FoxgloveSink publishes the same two messages, built by the same functions.
+LOG_TOPIC = "/log"
+LOG_TYPE = "foxglove.Log"
+IMAGE_TYPE = "foxglove.CompressedImage"
+# foxglove.Log levels (docs.foxglove.dev message-schemas/log-level): UNKNOWN 0, DEBUG 1, INFO 2, WARNING 3, ERROR 4, FATAL 5
+LOG_LEVELS = {"TRACE": 1, "DEBUG": 1, "INFO": 2, "WARN": 3, "WARNING": 3, "ERROR": 4, "CRITICAL": 5, "FATAL": 5}
+_TIME_SCHEMA = {"type": "object", "title": "time", "properties": {"sec": {"type": "integer", "minimum": 0},
+                                                                  "nsec": {"type": "integer", "minimum": 0, "maximum": 999999999}}}
+# The JSON schemas of the two Foxglove well-known types written as JSON (github.com/foxglove/foxglove-sdk schemas/jsonschema).
+# WHY the real schema, not {"title", "type": "object"}: Foxglove picks a panel by schema NAME, and decodes `data` of a
+# CompressedImage from base64 only when its schema says contentEncoding base64.
+KNOWN_SCHEMAS: dict[str, dict[str, Any]] = {
+    LOG_TYPE: {"title": LOG_TYPE, "description": "A log message", "type": "object", "properties": {
+        "timestamp": _TIME_SCHEMA,
+        "level": {"title": "foxglove.LogLevel", "description": "Log level",
+                  "oneOf": [{"title": name, "const": value} for name, value in
+                            (("UNKNOWN", 0), ("DEBUG", 1), ("INFO", 2), ("WARNING", 3), ("ERROR", 4), ("FATAL", 5))]},
+        "message": {"type": "string"}, "name": {"type": "string"}, "file": {"type": "string"},
+        "line": {"type": "integer", "minimum": 0}}},
+    IMAGE_TYPE: {"title": IMAGE_TYPE, "description": "A compressed image", "type": "object", "properties": {
+        "timestamp": _TIME_SCHEMA, "frame_id": {"type": "string"},
+        "data": {"type": "string", "contentEncoding": "base64"}, "format": {"type": "string"}}},
+    EVENT_TYPE: {"title": EVENT_TYPE, "description": "A run event (run/1.1): name, [start, end] in epoch s, fields",
+                 "type": "object", "properties": {"name": {"type": "string"}, "start": {"type": "number"},
+                                                  "end": {"type": "number"}, "fields": {"type": "object"}}},
+}
 EVENTS_FILE = "events.jsonl"
 TIERS = ("full", "low")
 # chunks.jsonl state -> robot_msgs Availability (run/1.2: "uploaded" by Upload/Download, "retired" by Storage Monitor;
@@ -164,6 +193,49 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _json_safe(tree: Any) -> Any:
+    """`tree` with every NaN / +-Infinity float replaced by None. WHY: json.dumps writes bare `NaN`, which is not JSON; a
+    strict reader (Foxglove's) rejects the whole message (measured 2026-12-07: every /servo/state of the newest five-bar sim
+    run held one, for a joint not sampled that tick). null keeps the array's shape and reads back as NaN in a float array."""
+    if isinstance(tree, float):
+        return tree if math.isfinite(tree) else None
+    if isinstance(tree, Mapping):
+        return {key: _json_safe(value) for key, value in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return [_json_safe(value) for value in tree]
+    return tree
+
+
+def dumps_json(tree: Any, **options: Any) -> str:
+    """Strict JSON (allow_nan=False): non-finite floats become null. The fast path costs nothing when there are none."""
+    try:
+        return json.dumps(tree, allow_nan=False, **options)
+    except ValueError:
+        return json.dumps(_json_safe(tree), allow_nan=False, **options)
+
+
+def foxglove_time(stamp: float) -> dict[str, int]:
+    seconds = math.floor(stamp)
+    nanos = min(int(round((stamp - seconds) * 1e9)), 999_999_999)
+    return {"sec": int(seconds), "nsec": nanos}
+
+
+def event_message(name: str, start: float, end: float, fields: Mapping[str, Any]) -> dict[str, Any]:
+    """The /events message (data_recorder/Event), the one shape for a run's MCAP and the live Foxglove backend."""
+    return {"_type": EVENT_TYPE, "name": str(name), "start": start, "end": end, "fields": dict(fields)}
+
+
+def log_message(name: str, stamp: float, fields: Mapping[str, Any]) -> dict[str, Any]:
+    """The /log message (foxglove.Log) for an event: `fields["text"]` (else the name and its fields) at `fields["level"]`."""
+    text = fields.get("text")
+    if text is None:
+        rest = ", ".join(f"{key}={value}" for key, value in fields.items() if key not in ("level", "source"))
+        text = f"{name}: {rest}" if rest else str(name)
+    level = LOG_LEVELS.get(str(fields.get("level", "INFO")).upper(), 2)
+    return {"_type": LOG_TYPE, "timestamp": foxglove_time(stamp), "level": level, "message": str(text), "name": str(name),
+            "file": str(fields.get("source", "")), "line": 0}
+
+
 def _type_name(value: Any) -> str:
     if isinstance(value, Mapping):
         return str(value.get("_type", "json"))
@@ -191,17 +263,17 @@ class _Shard:
         self.last_write = time.monotonic()
         self.dirty = False  # written since the last flush
 
-    def add(self, topic: str, tree: Any, type_name: str, stamp_ns: int, sequence: int) -> int:
+    def add(self, topic: str, tree: Any, type_name: str, stamp_ns: int, sequence: int, schema_text: str | None = None) -> int:
         key = f"{topic}\0{type_name}"
         if key not in self.channels:
             if type_name not in self.schemas:
-                schema = json.dumps({"title": type_name, "type": "object" if isinstance(tree, Mapping)
-                                     else ["array", "number", "string", "boolean", "null"]})
+                schema = schema_text or json.dumps({"title": type_name, "type": "object" if isinstance(tree, Mapping)
+                                                    else ["array", "number", "string", "boolean", "null"]})
                 self.schemas[type_name] = self.writer.register_schema(name=type_name, encoding="jsonschema",
                                                                       data=schema.encode())
             self.channels[key] = self.writer.register_channel(topic=topic, message_encoding="json",
                                                               schema_id=self.schemas[type_name])
-        data = json.dumps(tree, separators=(",", ":")).encode()
+        data = dumps_json(tree, separators=(",", ":")).encode()  # WHY strict: never a bare NaN in a JSON message
         self.writer.add_message(channel_id=self.channels[key], log_time=stamp_ns, publish_time=stamp_ns, data=data,
                                 sequence=sequence)
         seconds = stamp_ns / 1e9
@@ -254,7 +326,8 @@ class Run:
 
     def __init__(self, name: str, *, kind: str, deployment: str | None, robot: str | None, backend: str,
                  tags: Mapping[str, str] | None, keep: bool, root: Path | None, live: Any = None,
-                 fidelity: Any = None, description: Mapping[str, str] | None = None) -> None:
+                 fidelity: Any = None, description: Mapping[str, str] | None = None, announce_live: bool = True,
+                 prethinned: bool = False) -> None:
         if description is not None and not str(description.get("ref", "")).strip():
             raise ValueError(f"description needs a 'ref' (a robot_descriptions id or package path), got {description!r}")
         self.started = time.time()
@@ -277,8 +350,11 @@ class Run:
         if description is not None:  # run/1.1, optional: the hardware tree this run used (robot_model_viz levels)
             self.manifest["description"] = {"ref": str(description["ref"]),
                                             **({"version": str(description["version"])} if description.get("version") else {})}
-        self._period = 1.0 / fidelity.rate_hz if fidelity is not None and fidelity.rate_hz > 0 else None
-        self._drop_all = fidelity is not None and fidelity.rate_hz == 0
+        # WHY `prethinned`: the always-on recorder thins per SOURCE entity (each joint board, each camera) before it maps
+        # them onto shared topics; thinning /servo/state again here would drop every board but one (sinks.LowRateRunSink).
+        self._period = 1.0 / fidelity.rate_hz if fidelity is not None and fidelity.rate_hz > 0 and not prethinned else None
+        self._drop_all = fidelity is not None and fidelity.rate_hz == 0 and not prethinned
+        self._schemas: dict[str, str] = {name: json.dumps(schema) for name, schema in KNOWN_SCHEMAS.items()}
         self._last_kept: dict[str, float] = {}
         self._t0_ns = _ns_of(self.started)
         self._closed = False
@@ -305,7 +381,7 @@ class Run:
         self._flush_manifest()
         from data_recorder import live as live_sinks
 
-        self.live = live_sinks.open_sinks(live_sinks.requested(live), run_id=self.run_id, name=name)
+        self.live = live_sinks.open_sinks(live_sinks.requested(live), run_id=self.run_id, name=name, announce=announce_live)
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._thread = threading.Thread(target=self._writer_loop, name=f"run-writer-{self.run_id}", daemon=True)
         self._thread.start()
@@ -333,8 +409,10 @@ class Run:
             self._backpressure_ns += time.perf_counter_ns() - began
         self._queue.put(item)
 
-    def log(self, topic: str, value: Any, *, t: float | None = None) -> None:
+    def log(self, topic: str, value: Any, *, t: float | None = None, schema: Mapping[str, Any] | None = None) -> None:
         """Write one message on `topic`. `t` is seconds (run-relative or epoch, the producer's clock); default wall time.
+        `schema` (optional, a JSON schema with a `title`) names the message type and is registered as its MCAP schema, so a
+        producer can write the very schema a live backend publishes (sinks.LowRateRunSink).
 
         Returns at once: the value is snapshotted here (a numpy array the caller then changes is not seen changed) and
         written by the writer thread. A low-fidelity run keeps at most `rate_hz` messages per second per topic."""
@@ -349,8 +427,13 @@ class Run:
                 return
             self._last_kept[topic] = seconds
         tree = _plain(value)
-        self._enqueue(("m", topic, tree, _type_name(tree) if isinstance(tree, Mapping) else _type_name(value), seconds),
-                      seconds=seconds)
+        if schema is not None:
+            type_name = str(schema["title"])
+            if type_name not in self._schemas:
+                self._schemas[type_name] = json.dumps(schema)
+        else:
+            type_name = _type_name(tree) if isinstance(tree, Mapping) else _type_name(value)
+        self._enqueue(("m", topic, tree, type_name, seconds), seconds=seconds)
 
     def event(self, name: str, *, t: float | None = None, end: float | None = None, **fields: Any) -> RunEvent:
         """Mark that `name` happened at `t` (to `end`, default `t`), with `fields`: in the MCAP on /events and in
@@ -439,16 +522,17 @@ class Run:
         else:
             name, plain, producer_start, start_abs, stop_abs = payload
             self._note_clock(producer_start)
-            record = {"_type": EVENT_TYPE, "name": name, "start": start_abs, "end": stop_abs, "fields": plain}
+            record = event_message(name, start_abs, stop_abs, plain)
             shard = self._put(EVENTS_TOPIC, record, EVENT_TYPE, self._absolute_ns(producer_start), producer_start)
             shard.events[name] = shard.events.get(name, 0) + 1
             line = {"name": name, "start": start_abs, "end": stop_abs, "fields": plain, "chunk": shard.path.name}
             # the sidecar is the query index: it is written with the flush that makes its event durable, never before
-            self._pending_lines.append((shard.path.name, json.dumps(line, separators=(",", ":"))))
+            self._pending_lines.append((shard.path.name, dumps_json(line, separators=(",", ":"))))
+            self._put(LOG_TOPIC, log_message(name, start_abs, plain), LOG_TYPE, self._absolute_ns(producer_start), producer_start)
 
     def _put(self, topic: str, tree: Any, type_name: str, stamp_ns: int, producer_seconds: float) -> _Shard:
         shard = self._route(stamp_ns / 1e9)
-        shard.add(topic, tree, type_name, stamp_ns, self._sequence)
+        shard.add(topic, tree, type_name, stamp_ns, self._sequence, self._schemas.get(type_name))
         self._last_write = time.monotonic()
         self._sequence += 1
         for sink in list(self.live):
@@ -602,7 +686,7 @@ class Run:
 def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot: str | None = None,
            backend: str = "real", tags: Mapping[str, str] | None = None, keep: bool = False,
            root: str | os.PathLike[str] | None = None, live: Any = None, fidelity: Any = None,
-           description: Mapping[str, str] | None = None) -> Run:
+           description: Mapping[str, str] | None = None, announce_live: bool = True, prethinned: bool = False) -> Run:
     """Open a new run folder. `kind` decides retention and upload (dev, fault, evidence, calibration, sim).
 
     `live` streams the same log calls to a viewer while the run records (data_recorder.live): None = `$ROBOT_RUNS_LIVE`
@@ -612,16 +696,19 @@ def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot
     `fidelity` (a robot_msgs.data.Fidelity) makes this a low-tier run: each topic thinned to `rate_hz`, events kept.
     `description` = {"ref": <robot_descriptions id or package path>, "version": <sha or semver>} names the hardware tree
     the run used, so a per-level robot viewer can open it.
+    `announce_live=False` keeps the live URLs off stderr (the caller prints them once itself); `prethinned=True` marks a
+    low tier whose producer already thinned to `fidelity.rate_hz` (run.json says "low", log() keeps every message).
     """
     return Run(name, kind=kind, deployment=deployment, robot=robot, backend=backend, tags=tags, keep=keep,
-               root=Path(root) if root else None, live=live, fidelity=fidelity, description=description)
+               root=Path(root) if root else None, live=live, fidelity=fidelity, description=description,
+               announce_live=announce_live, prethinned=prethinned)
 
 
 def _write_json(target: Path, payload: Mapping[str, Any]) -> None:
     # WHY a temp name per writer (2026-12-01): one shared run.json.tmp let two writers at once (the writer thread and
     # the caller; two processes calling update()) rename each other's temp away. Each rename is still atomic.
     tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp.write_text(dumps_json(payload, indent=2) + "\n")
     os.replace(tmp, target)
 
 

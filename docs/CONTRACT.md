@@ -112,6 +112,22 @@ rec.close()                                   # also a context manager
   at most `rate_hz` records per entity per second (`image_rate_hz` for images). `StateChange` and `TextLog` records are
   always kept. It rotates to a new file every `rotate_s`. When the directory passes `max_bytes`, it deletes the oldest of
   **its own** segment files (pattern `lowrate_*.rrd`) and nothing else.
+- `LowRateRunSink(root, robot=, rig=, backend="real", rate_hz=2.0, image_every_s=60, rotate_s=3600)` (added 2026-12-07,
+  adds-only; on when `[lowrate] mcap = true`) writes the same low tier as a **run/1.x low-tier run** (`run.json`
+  `fidelity = {"tier": "low", "rate_hz": 2.0}`, `robot` = the rig), one run per `rotate_s` of record time, under the runs
+  root. Thinning is per source entity, as `LowRateSink` (state changes and text lines always), with at most one camera
+  frame per `image_every_s` per camera. Topics and schema names are the live Foxglove backend's (`FoxgloveTopics`, below), so
+  one Foxglove layout reads the live robot and its history: `/servo/state` and `/servo/command` (`data_recorder/JointState`),
+  `/devices/<device>` (`data_recorder/DeviceFields`), `/devices/<camera>/image/<domain>` (`foxglove.CompressedImage`, JSON
+  with base64 `data`), `/events` (`data_recorder/Event`) and `/log` (`foxglove.Log`). `catalog.robot_of_run` puts it under the
+  robot (`bam-arm` + backend `real`), so `hub.sync` uploads it first, as the device's continuous timeline. The `.rrd` log
+  is unchanged beside it.
+- `FoxgloveSink(host="127.0.0.1", port=8765, name=, remote_access=False)` (added 2026-12-07) serves the records as Foxglove
+  channels over a WebSocket (and Remote Access with a device token). `FoxgloveTopics` is its record-to-topic mapping, shared with
+  `LowRateRunSink`. A TextLog (coded event, fault) becomes BOTH a `data_recorder/Event` on `/events` (name = the text's
+  leading dotted code, else `log`; fields `text`, `level`, `source`) and a `foxglove.Log` on `/log`, built by
+  `runs.event_message` / `runs.log_message`, the very functions `run.event()` uses. If `port` is taken it serves on a free
+  port; `status()` (the discovery doc's `foxglove` block) gives `url`, `port`, `requested_port`, `open`, `remote_access`.
 
 ## Offline adapters (files in, one `.rrd` out)
 
@@ -273,9 +289,9 @@ live stream as ONE recording on the `wall` timeline. Without it, `robot-view` re
 ```toml
 domain = "real"
 rig = "bam-arm"                       # the discovery doc's rig:<name>
-[live]    enabled = true, grpc_port = 9877, web_port = 9090, memory_limit = "2GiB"
+[live]    enabled = true, grpc_port = 9877, web_port = 9090, memory_limit = "2GiB", backends = ["rerun"], foxglove_host = "127.0.0.1", foxglove_port = 8765, foxglove_remote_access = true
 [ring]    seconds = 300, after_s = 5.0
-[lowrate] enabled = true, rate_hz = 2.0, image_rate_hz = 0.2, rotate_s = 3600, max_bytes = 5368709120
+[lowrate] enabled = true, rate_hz = 2.0, image_rate_hz = 0.2, rotate_s = 3600, max_bytes = 5368709120, mcap = false, mcap_root = "", mcap_robot = "", mcap_image_every_s = 60.0
 [output]  dir = "/archive/datasets/bam_rig/recorder", discovery = "~/.cache/data-recorder/rerun.json"
 [[tap]]   kind = "bam-joint-state", path = "~/.local/state/bam_viewer/joints.json", homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
 [[tap]]   kind = "udp", port = 47800
@@ -287,6 +303,20 @@ rig = "bam-arm"                       # the discovery doc's rig:<name>
 
 (Written one table per line here for brevity; the real file is normal multi-line TOML.) `~` expands. Every key
 has the default shown; an unknown key is refused with its name (a typo should fail loudly).
+
+`[live]` keys added 2026-12-07 (adds-only; a rig that says nothing keeps Rerun only):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `backends` | `["rerun"]` | Streaming backends of the one recorder front end: `"rerun"` (the web viewer above), `"foxglove"` (`FoxgloveSink`). Any other name is refused. |
+| `foxglove_host` | `"127.0.0.1"` | Where the Foxglove WebSocket server binds. Loopback: the LAN never sees the live robot. |
+| `foxglove_port` | `8765` | The port Foxglove's "Open connection > Foxglove WebSocket" prefills. Taken (a script's own server), the service takes a free port and the discovery doc says which. |
+| `foxglove_remote_access` | `true` | Foxglove Remote Access through the SDK's gateway; starts only when a device token exists (`FOXGLOVE_DEVICE_TOKEN` or `~/.config/foxglove/device_token`, mode 600). |
+
+`[lowrate]` keys added 2026-12-07 (adds-only): `mcap` (default `false`; `rigs/bam_arm.toml` sets `true`) adds
+`LowRateRunSink`; `mcap_root` (`""` = the runs root, `$ROBOT_RUNS_ROOT` or `/archive/datasets/runs`); `mcap_robot` (`""` =
+`rig`, the run.json `robot` the catalog maps to the device); `mcap_image_every_s` (60: at most one frame per camera per
+minute, WHY: Foxglove Pro stores 1 TB in all).
 
 ## Remote files `data-recorder-remote/1` (added 2026-12-07, adds-only)
 

@@ -300,7 +300,7 @@ def _hub(args: argparse.Namespace) -> int:
         name = hub.device_name(args.device)
         if args.hub_command == "status":
             rows = hub.ledger(name)
-            sent = sum(int(row.get("bytes") or 0) for row in rows if row.get("kind") in ("staged", "upload"))
+            sent = sum(int(row.get("bytes") or 0) for row in rows if row.get("kind") == "upload")
             print(f"device {name}: ledger {hub.ledger_path(name)}: {sum(r.get('kind') == 'staged' for r in rows)} staged, "
                   f"{sum(r.get('kind') == 'upload' for r in rows)} uploaded ({sent / 1e9:.2f} GB), "
                   f"{sum(r.get('kind') == 'event' for r in rows)} events posted")
@@ -313,8 +313,9 @@ def _hub(args: argparse.Namespace) -> int:
             for span in spans:
                 print(f"  {span.get('start')} -> {span.get('end')}  {span.get('importStatus') or ''}")
             return 0
-        budget = hub.Budget(**({"storage_bytes": args.budget_gb * 1e9, "monthly_indexing_bytes": args.budget_gb * 1e9}
-                               if args.budget_gb is not None else {}))
+        # WHY seeded from the ledger: a dry run must show the room really left (bytes already up), not a fresh 1 TB
+        budget = hub.ledger_budget(hub.Budget(**({"storage_bytes": args.budget_gb * 1e9, "monthly_indexing_bytes": args.budget_gb * 1e9}
+                                                 if args.budget_gb is not None else {})))
         key = hub.api_key()
         connection = hub.connect(key=key) if key and not args.dry_run else None
         if not args.dry_run and args.via == "api" and connection is None:
@@ -338,7 +339,8 @@ def _print_sync(result, show_all: bool) -> None:
     plan = result.plan
     verb = "would upload" if result.dry_run else ("staged for Foxlet" if result.staged or not result.uploaded else "uploaded")
     print(f"device {result.device}: {verb} {len(plan.uploads)} file(s), {plan.bytes / 1e6:.1f} MB "
-          f"(budget left {plan.budget.remaining_bytes / 1e9:.0f} GB)")
+          f"(budget left {plan.budget.remaining_bytes / 1e9:.0f} GB; already up per ledger: {plan.budget.stored_bytes / 1e9:.2f} GB "
+          f"stored, {plan.budget.indexed_this_month_bytes / 1e9:.2f} GB indexed this month)")
     for chosen in plan.uploads:
         recording = chosen.recording
         print(f"  {catalog.iso(recording.start)[:19]}  {recording.bytes / 1e6:9.2f} MB  {recording.tier:4}  {chosen.reason:28.28}  "

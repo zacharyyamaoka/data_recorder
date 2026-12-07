@@ -39,8 +39,9 @@ def _record_fixture(root: Path, profile: layouts.Profile, *, ndarray: bool) -> P
                 for index, joint in enumerate(profile.joints):  # one board per message, as FoxgloveSink sends it live
                     run.log(profile.joint_state_topic, {"name": [joint], "position": array([0.01 * index + 0.1 * step])}, t=t)
             run.log(profile.joint_command_topic, {"name": list(profile.joints), "position": array([0.2] * len(profile.joints))}, t=t)
-            if profile.image_topic:
-                run.log(profile.image_topic, {"format": "jpeg", "frame_id": "obsbot", "data": ""}, t=t)
+            if profile.image_topic:  # as sinks.LowRateRunSink writes a camera frame: JSON foxglove.CompressedImage
+                run.log(profile.image_topic, {"timestamp": runs.foxglove_time(t), "format": "jpeg", "frame_id": "obsbot", "data": ""},
+                        t=t, schema=runs.KNOWN_SCHEMAS[runs.IMAGE_TYPE])
             for topic in profile.extra_topics:
                 run.log(topic, {"step": step}, t=t)
         if ndarray:  # the sims send NaN for joints they did not sample (seen in every sppm five-bar message, 2026-12-03)
@@ -48,6 +49,21 @@ def _record_fixture(root: Path, profile: layouts.Profile, *, ndarray: bool) -> P
         run.event("checkpoint", t=1.2)
         path = run.path
     return path
+
+
+def _schemas(run_path: Path) -> dict[str, set[str]]:
+    """topic -> the schema names it was recorded with (the stock mcap reader)."""
+    found: dict[str, set[str]] = {}
+    for shard in sorted(run_path.glob("run.*.mcap")):
+        with shard.open("rb") as handle:
+            summary = make_reader(handle).get_summary()
+            for channel in summary.channels.values():
+                found.setdefault(channel.topic, set()).add(summary.schemas[channel.schema_id].name)
+    return found
+
+
+# What a panel type needs to draw anything (Foxglove picks by schema name); a panel on another schema is a dead panel.
+PANEL_NEEDS = {"Log": {"foxglove.Log"}, "Image": {"foxglove.CompressedImage", "foxglove.RawImage"}}
 
 
 def _channels(run_path: Path) -> set[str]:
@@ -137,6 +153,17 @@ def test_every_panel_topic_exists_in_a_recorded_mcap(layout, fixture_runs):
     assert layout.topics <= channels, f"{layout.name}: not recorded {sorted(layout.topics - channels)}"
 
 
+@pytest.mark.parametrize("layout", layouts.all_layouts(), ids=lambda layout: layout.slug)
+def test_no_dead_panel_every_panel_reads_the_schema_it_needs(layout, fixture_runs):
+    """A Log panel on /events (data_recorder/Event) drew nothing: Log panels need foxglove.Log, now on /log everywhere."""
+    schemas = _schemas(fixture_runs["sim" if layout.profile == layouts.SIM_FIVEBAR.name else "real"])
+    for panel_id, config in layout.data["configById"].items():
+        needs = PANEL_NEEDS.get(panel_id.split("!", 1)[0])
+        topic = config.get("topicToRender") or (config.get("imageMode") or {}).get("imageTopic")
+        if needs:
+            assert schemas.get(topic, set()) & needs, f"{layout.name} {panel_id}: {topic} recorded as {schemas.get(topic)}"
+
+
 def test_sim_device_topics_exist_in_a_real_archived_sim_run():
     """Not just our fixture: the sppm five-bar sims on /archive carry every topic the Sim device layout reads."""
     manifests = sorted(glob.glob(str(ARCHIVE_RUNS / "2026-12-0*/*sppm-robot3-fivebar*/run.json")))  # the newest three
@@ -146,7 +173,10 @@ def test_sim_device_topics_exist_in_a_real_archived_sim_run():
     for manifest in manifests[-3:]:
         for file in json.loads(Path(manifest).read_text()).get("files", []):
             recorded |= set(file.get("topics") or {})
-    assert layouts.sim_device().topics <= recorded, sorted(layouts.sim_device().topics - recorded)
+    # WHY minus /log: /log (foxglove.Log per event) starts with run/1.3 on 2026-12-07; the archived sims predate it, and the
+    # fixture test above checks it on runs written now
+    wanted = layouts.sim_device().topics - {layouts.SIM_FIVEBAR.log_topic}
+    assert wanted <= recorded, sorted(wanted - recorded)
 
 
 def test_real_arm_topics_are_what_the_recorders_foxglove_backend_publishes():
@@ -156,6 +186,7 @@ def test_real_arm_topics_are_what_the_recorders_foxglove_backend_publishes():
         pytest.skip("sinks.FoxgloveSink not in this tree")
     assert layouts.REAL_ARM.joint_state_topic == sinks.JOINT_STATE_TOPIC
     assert layouts.REAL_ARM.events_topic == sinks.EVENTS_TOPIC
+    assert layouts.REAL_ARM.log_topic == sinks.LOG_TOPIC == runs.LOG_TOPIC
     assert layouts.REAL_ARM.image_topic == schema.image_path("obsbot", "real")
 
 

@@ -4,6 +4,13 @@
 > MCAP cut into 60 s chunks `run.0001.mcap …` (`files[]` gain `t_start`/`t_end`), events on `/events` plus the sidecar
 > `events.jsonl`, and an optional `fidelity` tier. The schema string stays `"run/1"`; run/1 readers read 1.1 folders.
 
+> **run/1.3** (2026-12-07) is additive too, and `"minor"` stays 1 (as run/1.2 did): every `run.event()` also writes a
+> `foxglove.Log` message on `/log` (level from the event's `level` field, default INFO; message = its `text` field, else
+> the name and its fields), so a Foxglove Log panel reads a run exactly as it reads the live robot. Messages are strict JSON:
+> a NaN or ±Infinity is written as `null` (never a bare `NaN`, which strict readers such as Foxglove's reject).
+> `run.log(..., schema={...})` lets a producer register its own JSON schema (its `title` is the schema name).
+> The always-on recorder's low-rate tier is a run/1.x run too (`fidelity.tier = "low"`, `tags.source = "data-recorder lowrate"`).
+
 Every robot run (real, sim, script, calibration, fault dump) is **one folder** under **one root**. The recorder
 writes it. The storage monitor watches and retires it. The uploader copies it off the machine. The robot dashboard
 reads it. Each of those binds to this folder and to nothing else. Change it only as `run/2`, through a PEP.

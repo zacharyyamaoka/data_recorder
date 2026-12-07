@@ -26,6 +26,11 @@ Foxlet (Foxglove's daemon, formerly "Foxglove Agent": `.deb`, static binary or D
 every closed `.mcap` to one device, using a device token. It also retries, de-duplicates and can delete after import. It
 does **not** post events, and it does not choose what is worth paying for. So:
 
+- **Staged is not uploaded.** The ledger notes a staged file as `staged`; only a confirmed upload (`hub.note_upload`, the
+  REST path, or a confirmation of Foxlet's import) counts in `done_keys()` and in the budget. A staged file is skipped as
+  `staged, Foxlet not confirmed` (staging it again would change nothing). Without Foxlet installed (no `foxlet` /
+  `foxglove-agent` binary, no `/etc/foxglove/agent/envfile`), `hub sync --via foxlet` refuses in one line and stages
+  nothing. When the outbox is not on the runs' filesystem, `stage()` copies and logs each copy with its size.
 - **Foxlet** runs on the workstation with `STORAGE_ROOT=/archive/datasets/foxglove_outbox/bam-arm`. The mini PC runs
   balenaOS, so nothing installs there; `box_pull` already brings its sessions to `/archive/datasets/bam_rig/minipc`.
 - **`hub sync --device bam-arm`** (the default `--via foxlet`) runs the cost policy. It hard-links each chosen MCAP into
@@ -37,7 +42,21 @@ does **not** post events, and it does not choose what is worth paying for. So:
 
 Endpoints are taken from the official `foxglove-client` (`foxglove/client/api.py`, GitHub, 2026-12-07): base
 `https://api.foxglove.dev`, `Authorization: Bearer <key>`, `/v1/devices`, `/v1/devices/{name}`, `/v1/data/upload`,
-`/v1/events`, `/v1/data/coverage`. `tests/test_hub.py` runs every call against a local mock of those endpoints.
+`/v1/events`, `/v1/data/coverage`, `/v1/custom-properties`. `tests/test_hub.py` and `tests/test_hub_ledger.py` run every
+call against a local mock of those endpoints.
+
+What the API reference says (docs.foxglove.dev/api, read 2026-12-07; no OpenAPI file is published at api.foxglove.dev):
+
+- **Device names** match `^[A-Za-z0-9_.-]+$`, at most 100 characters. `device_name()` keeps to that (`sim:bam_fb_v2` →
+  `sim-bam_fb_v2`; an over-long id is cut and given a short hash).
+- **Device properties** are keys of the org's DEVICE custom properties; unknown keys are ignored. So `hub.device_properties()`
+  reads `GET /v1/custom-properties?resourceType=device` and sends only keys defined there (none, if the list cannot be read).
+  The sim example sends none on an org that defined none.
+- **Events** have no batch create (`POST /v1/events` makes one). Rate limiting answers 429 with `Retry-After`. So
+  `upload_events` retries each on 429/5xx with exponential backoff (1, 2, 4, 8 s, or `Retry-After`), and notes each success in
+  the ledger at once: a run that gives up resumes where it stopped.
+- **Budget**: `sync` (and the CLI) start from `ledger_budget()`: Pro's allowance less every confirmed upload in the ledgers
+  (stored) and those of this UTC month (indexed), so a dry run shows the room really left.
 
 ## Rerun `.rrd` or MCAP? Upload only MCAP
 
@@ -47,10 +66,11 @@ own decoder and re-encoder for every archetype. That is hand-rolling, so we don'
 **produce MCAP at the source**, and the run/1.x writer (`runs.py`) already does that:
 
 - run/1.x chunks (tiers `full` and `low`) upload as they are;
-- **gap, next step:** the always-on recorder's low-rate log is `.rrd` (`sinks.LowRateSink`). The device timeline only
-  becomes continuous once that log is also written as a run/1.x `low`-tier MCAP (one long run per rotation), with
-  pictures kept out of it or at most one per minute. That change is in `service.py`/`sinks.py` (another lane);
-  `plan_uploads` already gives the `low` tier first place;
+- **the continuous timeline (done 2026-12-07):** the always-on recorder writes its low-rate tier ALSO as a run/1.x
+  `low`-tier MCAP, one run per hourly rotation (`sinks.LowRateRunSink`, `[lowrate] mcap = true` in `rigs/bam_arm.toml`),
+  `robot = "bam-arm"`, on the live topics (`/servo/state`, `/servo/command`, `/devices/<device>`, `/events`, `/log`) with
+  at most one camera frame a minute. `plan_uploads` gives the `low` tier first place, so clicking the device shows all its
+  history. The `.rrd` low-rate log stays as it is, for Rerun;
 - fault dumps stay `.rrd` for Rerun. On Foxglove a fault is an **Event**, and the full-rate MCAP around it goes up through
   the event window rule;
 - box sessions (npz) need an MCAP writer, the same idea as `import repick` but writing run/1.x instead of `.rrd`.
@@ -127,8 +147,8 @@ Without a key, `hub devices` and `hub sync --via api` print one line saying wher
 
 ## Simulated robots as devices
 
-A sim robot is a Foxglove device like `bam-arm`: watched live over the same WebSocket server, and its history under its own
-device on the same timeline. `examples/sim_device.py` shows it end to end with the cheapest real sim on this machine.
+A sim robot is a Foxglove device like `bam-arm`: watched live over its OWN WebSocket connection (not the arm's server; port 8765
+if free, else the next free one), and its history under its own device on the same timeline. `examples/sim_device.py` shows it end to end with the cheapest real sim on this machine.
 
 - **The sim:** sim2real's `MjcfConfig` MuJoCo backend playing `bam_fb_v2_bare.xml` (cad2robot's export of the real arm: gravity,
   the drives' own torque limits, a host PD) behind a robot_msgs `HardwareInterface`. It runs in the sim2real venv inside
@@ -149,8 +169,8 @@ the minimum-jerk command by at most 6.8° per cycle. Tests: `tests/test_sim_devi
 checks the MCAP topics, joint names and events with the stock `mcap` reader, the live channels with a raw WebSocket client,
 and the upload against the REST mock.
 
-Watch it live: run this, then in Foxglove choose Open connection > Foxglove WebSocket `ws://127.0.0.1:8765` (the script
-also prints an app.foxglove.dev link). `--seconds 0` runs until Ctrl-C.
+Watch it live: run this, then open the one `ws://` URL it prints (its own server: 8765 only when the always-on recorder is
+not holding it) in Foxglove > Open connection > Foxglove WebSocket, or click the app.foxglove.dev link on the same line. `--seconds 0` runs until Ctrl-C.
 
 ```bash
 cd ~/bam_ws/src/core/data_recorder && .venv/bin/python examples/sim_device.py --seconds 60

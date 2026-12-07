@@ -105,18 +105,20 @@ def test_service_serves_joints_camera_and_events_to_a_foxglove_client(tmp_path: 
                     server_info.update(message)
                 if message.get("op") == "advertise":
                     channels.update({channel["topic"]: channel for channel in message["channels"]})
-            return {JOINT_STATE_TOPIC, CAMERA_TOPIC, "/events"} <= set(channels)
+            return {JOINT_STATE_TOPIC, CAMERA_TOPIC, "/events", "/log"} <= set(channels)
 
         _read(client, advertised)
         assert server_info.get("name") == "fake-arm"
         assert channels[JOINT_STATE_TOPIC]["encoding"] == "json"
         assert json.loads(channels[JOINT_STATE_TOPIC]["schema"])["title"] == "data_recorder/JointState"
         assert channels[CAMERA_TOPIC]["schemaName"] == "foxglove.CompressedImage"
-        assert channels["/events"]["schemaName"] == "foxglove.Log"
+        # one schema per topic, live and history alike: the run/1 MCAPs carry the same two (runs.event_message / log_message)
+        assert channels["/events"]["schemaName"] == "data_recorder/Event"
+        assert channels["/log"]["schemaName"] == "foxglove.Log" and channels["/log"]["encoding"] == "json"
 
         by_id = {}
         subscriptions = []
-        for number, topic in enumerate((JOINT_STATE_TOPIC, CAMERA_TOPIC, "/events"), start=1):
+        for number, topic in enumerate((JOINT_STATE_TOPIC, CAMERA_TOPIC, "/events", "/log"), start=1):
             by_id[number] = topic
             subscriptions.append({"id": number, "channelId": channels[topic]["id"]})
         client.send(json.dumps({"op": "subscribe", "subscriptions": subscriptions}))
@@ -126,7 +128,7 @@ def test_service_serves_joints_camera_and_events_to_a_foxglove_client(tmp_path: 
             if isinstance(frame, bytes) and frame[0] == 0x01:
                 topic = by_id[int.from_bytes(frame[1:5], "little")]
                 received.setdefault(topic, (int.from_bytes(frame[5:13], "little"), frame[13:]))
-            return len(received) == 3
+            return len(received) == 4
 
         _read(client, data)
     finally:
@@ -142,7 +144,32 @@ def test_service_serves_joints_camera_and_events_to_a_foxglove_client(tmp_path: 
     assert joints["position_deg"] == pytest.approx([28.6478897565, -14.3239448783])
     assert joints["velocity"][0] == pytest.approx(0.1) and joints["velocity"][1] is None  # unmeasured stays None
     assert JPEG in received[CAMERA_TOPIC][1]  # protobuf foxglove.CompressedImage carrying the frame verbatim
-    assert b"box.phase picking" in received["/events"][1]
+    event = json.loads(received["/events"][1])
+    assert event["_type"] == "data_recorder/Event" and event["name"] == "box.phase"
+    assert event["fields"]["text"].startswith("box.phase picking") and event["fields"]["level"] == "WARN"
+    log_line = json.loads(received["/log"][1])
+    assert log_line["message"].startswith("box.phase picking") and log_line["level"] == 3 and log_line["name"] == "box.phase"
+    assert set(log_line["timestamp"]) == {"sec", "nsec"}
+
+
+def test_a_taken_port_falls_back_to_a_free_one_and_the_discovery_doc_says_which(tmp_path: Path):
+    """A script holding 8765 must never cost the always-on robot its Foxglove backend."""
+    with socket.socket() as squatter:
+        squatter.bind(("127.0.0.1", 0))
+        squatter.listen()
+        taken = squatter.getsockname()[1]
+        service = _service(tmp_path, taken)
+        service.start()
+        try:
+            assert service.foxglove is not None, service.last_error
+            assert service.foxglove.port != taken and service.foxglove.requested_port == taken
+            service._write_discovery()
+            fox = json.loads((tmp_path / "discovery.json").read_text())["foxglove"]
+            with socket.create_connection(("127.0.0.1", service.foxglove.port), timeout=1):
+                pass
+        finally:
+            service.stop()
+    assert fox["url"] == f"ws://127.0.0.1:{fox['port']}" and fox["port"] != taken and fox["requested_port"] == taken
 
 
 def test_discovery_doc_names_the_foxglove_url_and_link(tmp_path: Path):

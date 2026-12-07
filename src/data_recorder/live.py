@@ -340,13 +340,25 @@ class FoxgloveLive(LiveSink):
             self._server = foxglove.start_server(name=name, host=LOOPBACK, port=_free_port(), context=self._context,
                                                  session_id=run_id)
         self.port = self._server.port
-        self.url = f"ws://{LOOPBACK}:{self.port} (Foxglove: Open connection)"
+        from data_recorder.sinks import open_in_foxglove
+
+        websocket_url = f"ws://{LOOPBACK}:{self.port}"
+        # WHY the link in the one announced line: it is this run's OWN server (never the always-on robot's), and the
+        # person needs exactly one place that says where to open it.
+        self.url = f"{websocket_url} (Foxglove: Open connection > Foxglove WebSocket, or {open_in_foxglove(websocket_url)})"
 
     def log(self, topic: str, seconds: float, tree: Any, value: Any) -> None:
+        from data_recorder.runs import KNOWN_SCHEMAS, dumps_json
+
         if topic not in self._channels:
-            self._channels[topic] = self._foxglove.Channel(topic, message_encoding="json", context=self._context)
+            # WHY the run's schema: a well-known type (foxglove.Log on /log, data_recorder/Event on /events) is published
+            # under the same schema name and JSON schema the run's MCAP carries, so one layout reads live and history.
+            known = KNOWN_SCHEMAS.get(str(tree.get("_type"))) if isinstance(tree, Mapping) else None
+            schema = (self._foxglove.Schema(name=known["title"], encoding="jsonschema", data=json.dumps(known).encode())
+                      if known else None)
+            self._channels[topic] = self._foxglove.Channel(topic, schema=schema, message_encoding="json", context=self._context)
         payload = tree if isinstance(tree, Mapping) else {"value": tree}
-        self._channels[topic].log(json.dumps(payload).encode(), log_time=int(round(seconds * 1e9)))
+        self._channels[topic].log(dumps_json(payload).encode(), log_time=int(round(seconds * 1e9)))
 
     def close(self) -> None:
         self._server.stop()

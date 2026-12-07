@@ -1,0 +1,194 @@
+"""hub.py fixes of 2026-12-07: a staged file is never "uploaded", Foxlet missing is refused, the copy fallback says so,
+events retry on 429/5xx and resume from the ledger, the budget starts from the ledger, device properties only when the org
+defined them, device names inside Foxglove's rule. Against test_hub's mock of the documented endpoints; no key, no network."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from pathlib import Path
+
+import pytest
+
+from data_recorder import cli, hub
+from test_hub import KEY, FoxgloveMock, _event, _recording
+
+
+@pytest.fixture
+def mock():
+    server = FoxgloveMock()
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def connection(mock):
+    return hub.Hub(mock.url, KEY)
+
+
+def _one_low(tmp_path: Path, monkeypatch) -> hub.Recording:
+    low = _recording(tmp_path, "low", 0, 3600, tier="low", size=2000)
+    monkeypatch.setattr(hub, "recordings", lambda robot, since, until: [low])
+    monkeypatch.setattr(hub, "hub_events", lambda robot, since, until: [])
+    return low
+
+
+# ---------------------------------------------------------------- staged is not uploaded
+
+
+def test_a_staged_file_never_counts_as_uploaded(tmp_path, monkeypatch):
+    low = _one_low(tmp_path, monkeypatch)
+    ledger = tmp_path / "ledger"
+    result = hub.sync("bam-arm", 0.0, until=10_000.0, via="foxlet", dry_run=False, outbox=tmp_path / "outbox",
+                      ledger_dir=ledger, foxlet=True)
+    assert [path.name for path in result.staged] == [low.path.name]
+    assert hub.done_keys("bam-arm", ledger) == frozenset()  # handed to Foxlet is not on Foxglove
+    assert hub.staged_keys("bam-arm", ledger) == {low.key}
+    assert hub.ledger_budget(None, ledger).stored_bytes == 0.0
+    again = hub.sync("bam-arm", 0.0, until=10_000.0, dry_run=True, ledger_dir=ledger)
+    assert [(skip.recording.key, skip.reason) for skip in again.plan.skipped] == [(low.key, "staged, Foxlet not confirmed")]
+    hub.note_upload("bam-arm", low.key, low.bytes, via="foxlet", directory=ledger)  # confirmed (Foxglove's coverage, Foxlet)
+    assert hub.done_keys("bam-arm", ledger) == {low.key} and hub.staged_keys("bam-arm", ledger) == frozenset()
+    assert [s.reason for s in hub.sync("bam-arm", 0.0, until=10_000.0, dry_run=True, ledger_dir=ledger).plan.skipped] == ["already up"]
+
+
+def test_sync_via_foxlet_without_foxlet_refuses_in_one_line_and_stages_nothing(tmp_path, monkeypatch, capsys):
+    _one_low(tmp_path, monkeypatch)
+    ledger = tmp_path / "ledger"
+    with pytest.raises(hub.HubError, match="Foxlet is not installed") as refused:
+        hub.sync("bam-arm", 0.0, until=10_000.0, via="foxlet", dry_run=False, outbox=tmp_path / "outbox", ledger_dir=ledger,
+                 foxlet=False)
+    assert "\n" not in str(refused.value) and "--via api" in str(refused.value)
+    assert not (tmp_path / "outbox").exists() and hub.ledger("bam-arm", ledger) == []
+    monkeypatch.setattr(hub, "foxlet_installed", lambda: False)
+    monkeypatch.setattr(hub, "OUTBOX", tmp_path / "outbox")
+    monkeypatch.setattr(hub, "LEDGER_DIR", ledger)
+    monkeypatch.delenv("FOXGLOVE_API_KEY", raising=False)
+    monkeypatch.setattr(hub, "KEY_FILE", tmp_path / "no_key")
+    assert cli.main(["hub", "sync", "--device", "bam-arm", "--outbox", str(tmp_path / "outbox")]) == 2
+    error = capsys.readouterr().err.strip()
+    assert error.count("\n") == 0 and "Foxlet is not installed" in error
+    assert not (tmp_path / "outbox").exists() and not ledger.exists()
+
+
+def test_stage_logs_the_copy_and_its_size_when_it_cannot_hard_link(tmp_path, monkeypatch, caplog):
+    chunk = _recording(tmp_path, "run.0001", 0, 60, size=2_500_000)
+    plan = hub.Plan((hub.Upload(chunk, "low tier"),), (), hub.Budget())
+
+    def no_link(*_args):
+        raise OSError(18, "Invalid cross-device link")
+
+    monkeypatch.setattr(hub.os, "link", no_link)
+    with caplog.at_level(logging.WARNING, logger="data_recorder.hub"):
+        staged = hub.stage(plan, tmp_path / "outbox", "bam-arm")
+    assert staged[0].read_bytes() == chunk.path.read_bytes()
+    assert os.stat(staged[0]).st_ino != os.stat(chunk.path).st_ino  # a real copy
+    assert any("copying 2.5 MB" in record.getMessage() and str(chunk.path) in record.getMessage() for record in caplog.records)
+
+
+# ---------------------------------------------------------------- events: retry, backoff, resume
+
+
+def test_upload_events_retries_429_and_5xx_with_backoff_honouring_retry_after(connection, mock, tmp_path):
+    device = hub.ensure_device(connection, "bam-arm")
+    mock.fail_events = [(429, "3"), (503, None), (500, None)]
+    sleeps: list[float] = []
+    posted = hub.upload_events(connection, [_event(10.0, text="one")], device, tmp_path, sleep=sleeps.append)
+    assert len(posted) == 1 and len(mock.events) == 1
+    assert sleeps == [3.0, 2.0, 4.0]  # Retry-After first, then exponential (attempt 1 -> 2 s, attempt 2 -> 4 s)
+
+
+def test_upload_events_never_retries_a_client_error(connection, mock, tmp_path):
+    device = hub.ensure_device(connection, "bam-arm")
+    mock.fail_events = [(400, None)]
+    sleeps: list[float] = []
+    with pytest.raises(hub.HubHTTPError) as error:
+        hub.upload_events(connection, [_event(10.0)], device, tmp_path, sleep=sleeps.append)
+    assert error.value.code == 400 and sleeps == []
+
+
+def test_upload_events_resumes_from_the_ledger_after_giving_up(connection, mock, tmp_path):
+    device = hub.ensure_device(connection, "bam-arm")
+    events = [_event(float(t), text=f"e{t}") for t in range(4)]
+    # the 3rd event meets a 503 that outlasts every retry: the first two are posted and noted, then it gives up
+    original = hub.request
+    calls = {"n": 0}
+
+    def flaky(hub_, method, path, body=None, params=None):
+        if path == "/v1/events":
+            calls["n"] += 1
+            if body["metadata"]["text"] == "e2" and calls["n"] < 3 + hub.RETRY_ATTEMPTS:
+                raise hub.HubHTTPError(503, "POST /v1/events: HTTP 503")
+        return original(hub_, method, path, body, params)
+
+    hub.request = flaky
+    try:
+        with pytest.raises(hub.HubHTTPError):
+            hub.upload_events(connection, events, device, tmp_path, sleep=lambda _s: None)
+        assert [event["metadata"]["text"] for event in mock.events] == ["e0", "e1"]
+        posted = hub.upload_events(connection, events, device, tmp_path, sleep=lambda _s: None)
+    finally:
+        hub.request = original
+    assert len(posted) == 2 and [event["metadata"]["text"] for event in mock.events] == ["e0", "e1", "e2", "e3"]
+
+
+# ---------------------------------------------------------------- the budget from the ledger
+
+
+def test_budget_is_seeded_from_the_ledger_so_a_dry_run_shows_the_room_left(tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger"
+    now = time.time()
+    hub.note_upload("bam-arm", "old/run.0001.mcap", 300_000_000_000, directory=ledger)
+    hub.note_upload("sim-bam_fb_v2", "sim/run.0001.mcap", 100_000_000_000, directory=ledger)
+    # an upload from a month ago: stored, but not indexed this month
+    with open(hub.ledger_path("bam-arm", ledger), "a") as handle:
+        handle.write('{"wall": %f, "kind": "upload", "key": "older/run.0001.mcap", "bytes": 50000000000}\n' % (now - 40 * 86400))
+    hub._note("bam-arm", {"kind": "staged", "key": "staged/run.0001.mcap", "bytes": 999_000_000_000}, ledger)
+    budget = hub.ledger_budget(None, ledger, now=now)
+    assert budget.stored_bytes == 450e9 and budget.indexed_this_month_bytes == 400e9
+    assert budget.remaining_bytes == pytest.approx(hub.PRO_STORAGE_INCLUDED - 450e9)
+    _one_low(tmp_path, monkeypatch)
+    dry = hub.sync("bam-arm", 0.0, until=10_000.0, dry_run=True, ledger_dir=ledger)
+    assert dry.plan.budget.stored_bytes == 450e9
+
+
+# ---------------------------------------------------------------- devices: properties and names
+
+
+def test_device_properties_only_sends_keys_the_org_defined(connection, mock):
+    wanted = {"robot": "bam_fb_v2", "backend": "mujoco", "kind": "sim"}
+    assert hub.device_properties(connection, wanted) == {}  # the endpoint is not there: send none
+    mock.custom_properties = [{"id": "p1", "key": "backend", "label": "Backend", "resourceType": "device", "valueType": "string"},
+                              {"id": "p2", "key": "kind", "label": "Kind", "resourceType": "event", "valueType": "string"}]
+    assert hub.device_properties(connection, wanted) == {"backend": "mujoco"}
+    query = [call for call in mock.calls if call[1] == "/v1/custom-properties"][-1][3]
+    assert query["resourceType"] == ["device"]
+
+
+def test_device_names_follow_foxglove_rule():
+    rule = re.compile(r"^[A-Za-z0-9_.-]+$")
+    for robot in ("bam-arm", "sim:bam_fb_v2", "sim:Robot3.FiveBar_CrabClaw", "a b/c", ":::", "x" * 300, "sim:" + "y" * 200):
+        name = hub.device_name(robot)
+        assert rule.match(name) and len(name) <= hub.DEVICE_NAME_MAX, (robot, name)
+    assert hub.device_name("sim:bam_fb_v2") == "sim-bam_fb_v2"
+    assert hub.device_name("x" * 300) != hub.device_name("x" * 299)  # truncation keeps names apart
+
+
+def test_note_upload_is_public_and_the_sim_example_uses_it():
+    example = (Path(__file__).resolve().parents[1] / "examples" / "sim_device.py").read_text()
+    assert "hub._note" not in example and "hub.note_upload(" in example
+    assert "hub.device_properties(" in example
+
+
+def test_a_staged_file_still_uploads_via_api(tmp_path, monkeypatch):
+    """A Foxlet-staged key blocks another Foxlet sync, never a REST backfill (verifier finding, Dec 7)."""
+    from data_recorder import hub
+
+    hub._note("bam-arm", {"kind": "staged", "key": "k1", "bytes": 10}, tmp_path)
+    monkeypatch.setattr(hub, "plan_uploads", lambda local, events, budget, done, staged: staged)
+    monkeypatch.setattr(hub, "recordings", lambda *a: [])
+    monkeypatch.setattr(hub, "hub_events", lambda *a: [])
+    assert "k1" in hub.sync("bam-arm", 0.0, via="foxlet", dry_run=True, ledger_dir=tmp_path).plan
+    assert "k1" not in hub.sync("bam-arm", 0.0, via="api", dry_run=True, ledger_dir=tmp_path).plan

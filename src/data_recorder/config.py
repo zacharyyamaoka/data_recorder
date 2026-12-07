@@ -72,6 +72,13 @@ class LowRateConfig:
     image_rate_hz: float = 0.2
     rotate_s: float = 3600.0
     max_bytes: int = 5368709120
+    # The same low tier as a run/1.x MCAP per rotation (sinks.LowRateRunSink, added 2026-12-07, adds-only): the device's
+    # continuous timeline on Foxglove (hub.sync uploads the low tier first). WHY off by default: a rig that says nothing keeps
+    # what it had (and a test's Service never writes into the real runs root); rigs/bam_arm.toml turns it on.
+    mcap: bool = False
+    mcap_root: str = ""  # "" = the runs root (runs.roots()[0], $ROBOT_RUNS_ROOT or /archive/datasets/runs)
+    mcap_robot: str = ""  # run.json `robot`; "" = the rig name (catalog.robot_of_run maps "bam-arm" + real to bam-arm)
+    mcap_image_every_s: float = 60.0  # at most one frame per camera per this many seconds (storage: Pro stores 1 TB in all)
 
 
 @dataclass(frozen=True)

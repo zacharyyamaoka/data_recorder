@@ -119,10 +119,10 @@
       "foxglovePanelTitle": "Tracking error, command - measured (deg)"
     },
     "Log!events": {
-      "topicToRender": "/events",
+      "topicToRender": "/log",
       "searchTerms": [],
       "minLogLevel": 1,
-      "foxglovePanelTitle": "Event log (/events)"
+      "foxglovePanelTitle": "Event log (/log)"
     },
     "RawMessages!events": {
       "topicPath": "/events",

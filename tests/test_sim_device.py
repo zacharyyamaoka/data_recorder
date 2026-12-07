@@ -92,6 +92,9 @@ def test_upload_sends_the_recording_and_its_events_to_the_sim_device(five_second
         result = sim_device.upload_run(run.path, connection=connection, dry_run=False, ledger_dir=tmp_path)
         assert not result.dry_run and result.device == "sim-bam_fb_v2"
         assert list(mock.devices) == ["sim-bam_fb_v2"]
+        # no device properties the org never defined (Foxglove drops unknown keys): the org here defines none, so none go
+        created = [call[3] for call in mock.calls if call[:2] == ("POST", "/v1/devices")]
+        assert created == [{"name": "sim-bam_fb_v2"}]
         device_id = mock.devices["sim-bam_fb_v2"]["id"]
         chunks = sorted(run.path.glob("run.*.mcap"))
         assert len(mock.uploads) == len(chunks) >= 1

@@ -4,18 +4,23 @@
     LiveSink     serve_grpc + the web viewer, on loopback, for the live cell view
     RingSink     the last N seconds at full density, in memory, dumped to an .rrd on demand (the flight recorder)
     LowRateSink  always on: a decimated log in rotating segments, bounded by a byte budget
+    LowRateRunSink  the same low tier as a run/1.x MCAP per rotation, on the live Foxglove topics (the device's timeline)
+    FoxgloveSink the live Foxglove WebSocket backend (FoxgloveTopics: the one Record -> Foxglove topic mapping)
 """
 
 from __future__ import annotations
 
+import base64
 import collections
 import os
+import re
 import shutil
 import socket
 import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -313,6 +318,25 @@ class RingSink(Sink):
         return path
 
 
+_RATE_EPS = 1e-6  # wall times near 1.7e9 s carry ~2e-7 s of float noise; an interval is never missed by it
+
+
+def keep_at_rate(last_kept: dict[str, float], record: Record, rate_hz: float, image_rate_hz: float) -> bool:
+    """The low tier's thinning, per entity: every state change and text line; else at most `rate_hz` records per second
+    (`image_rate_hz` for images; 0 drops them). Notes what it keeps in `last_kept`."""
+    primary = _as_tuple(record.archetype)[0]
+    if isinstance(primary, (rr.StateChange, rr.TextLog)):
+        return True
+    rate = image_rate_hz if isinstance(primary, (rr.EncodedImage, rr.Image)) else rate_hz
+    if rate <= 0:
+        return False
+    last = last_kept.get(record.entity)
+    if last is not None and record.clock - last < 1.0 / rate - _RATE_EPS:
+        return False
+    last_kept[record.entity] = record.clock
+    return True
+
+
 class LowRateSink(Sink):
     """The always-on log: at most `rate_hz` records per entity per second (`image_rate_hz` for images), every state change
     and text line kept, rotated every `rotate_s` of record time, the oldest of OUR segments deleted past `max_bytes`."""
@@ -348,15 +372,7 @@ class LowRateSink(Sink):
         self._writer.write(record)
 
     def _keep(self, record: Record) -> bool:
-        primary = _as_tuple(record.archetype)[0]
-        if isinstance(primary, (rr.StateChange, rr.TextLog)):
-            return True
-        rate = self.image_rate_hz if isinstance(primary, (rr.EncodedImage, rr.Image)) else self.rate_hz
-        last = self._last_kept.get(record.entity)
-        if last is not None and record.clock - last < 1.0 / rate - self._EPS:
-            return False
-        self._last_kept[record.entity] = record.clock
-        return True
+        return keep_at_rate(self._last_kept, record, self.rate_hz, self.image_rate_hz)
 
     def _rotate(self, clock: float) -> None:
         if self._writer is not None:
@@ -399,14 +415,20 @@ class LowRateSink(Sink):
 
 # ── Foxglove: the second streaming backend of the same recorder front end (added 2026-12-07, adds-only) ──────────────────
 
-# WHY these topics: the run/1 MCAPs (runs.py) already use `/servo/state` (robot_msgs ServoState) for joints and `/events` for
-# events, so a Foxglove layout built on a live robot opens a recorded run unchanged. Everything else keeps the recorder's own
-# entity path (`/devices/obsbot/image/real`), the same name Rerun shows, so both viewers say one thing.
+# WHY these topics: the run/1 MCAPs (runs.py) already use `/servo/state` for joints, `/events` (data_recorder/Event) for events
+# and, since run/1.3, `/log` (foxglove.Log); the live backend and the low-rate MCAP publish exactly those, with the same
+# schema names, so one Foxglove layout opens the live robot and its history unchanged. Everything else keeps the recorder's
+# own entity path (`/devices/obsbot/image/real`), the same name Rerun shows, so both viewers say one thing.
 JOINT_STATE_TOPIC = "/servo/state"
 EVENTS_TOPIC = "/events"
+LOG_TOPIC = "/log"
 FOXGLOVE_LOG_LEVELS = {"TRACE": "Debug", "DEBUG": "Debug", "INFO": "Info", "WARN": "Warning", "WARNING": "Warning",
                        "ERROR": "Error", "CRITICAL": "Fatal", "FATAL": "Fatal"}
 _JOINT_SAMPLE_QUIET_S = 0.02  # a joint sample with no new field for this long is complete and goes out
+# a coded event's text starts with its code ("box.phase picking #3", "pick.attempt ..."): that is the Event's name
+_CODE = re.compile(r"^([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)(?=\s|:|$)")
+_RERUN_LEVELS = {"TRACE": "DEBUG", "DEBUG": "DEBUG", "INFO": "INFO", "WARN": "WARN", "WARNING": "WARN", "ERROR": "ERROR",
+                 "CRITICAL": "FATAL", "FATAL": "FATAL"}
 
 JOINT_STATE_SCHEMA = {
     "type": "object",
@@ -435,16 +457,33 @@ def _first(batch: Any) -> Any:
     return values[0] if values else None
 
 
-class FoxgloveSink(Sink):
-    """The recorder's records as Foxglove channels on a WebSocket server (and, given a device token, Remote Access).
+@dataclass(frozen=True, slots=True)
+class TopicMessage:
+    """One message for a Foxglove-shaped backend. `kind` "json": `message` under `schema` (a JSON schema with a title);
+    "image": {frame_id, data (bytes), format} as foxglove.CompressedImage; "event": {name, fields}, published as the
+    data_recorder/Event on /events AND the foxglove.Log on /log (runs.event_message / runs.log_message)."""
 
-    One `foxglove.Context` per sink, so a script's own `record(live="foxglove")` in the same process never shares channels.
-    The mapping, by what the Recorder wrote:
+    topic: str
+    schema: Mapping[str, Any]
+    message: Mapping[str, Any]
+    stamp: float  # epoch s on live data (the record's wall), else the record's own t
+    kind: str = "json"
+
+
+def event_of_text(text: str, level: str, source: str) -> tuple[str, dict[str, Any]]:
+    """A recorder TextLog as an event: its code (the text's first dotted word) or "log", with text, level and source."""
+    match = _CODE.match(text)
+    return (match.group(1) if match else "log"), {"text": text, "level": level, "source": source}
+
+
+class FoxgloveTopics:
+    """The recorder's Records mapped onto Foxglove topics, the ONE mapping both the live backend (FoxgloveSink) and the low-rate
+    MCAP (LowRateRunSink) use. `emit` gets each TopicMessage. By what the Recorder wrote:
 
         /positions_deg/<joint>/<series> ... (Scalars)  ->  /servo/state  JSON, one message per joint sample (all joints)
                                                            /servo/target, /servo/command for the .target/.command series
         /devices/<camera>/image/<domain> (EncodedImage) ->  same topic, foxglove.CompressedImage (Image panel)
-        TextLog anywhere (coded events, faults)         ->  /events  foxglove.Log (Log panel); `name` = its entity path
+        TextLog anywhere (coded events, faults)         ->  /events data_recorder/Event + /log foxglove.Log
         /devices/<device>/<field>/<series> (Scalars)    ->  /devices/<device>  JSON {field: value} per sample
         StateChange (stage, flags, lanes)               ->  same topic, JSON {"state": ...}
         any other Scalars (metrics)                     ->  same topic, JSON {"value": ...}
@@ -453,20 +492,132 @@ class FoxgloveSink(Sink):
     to SI here (the Recorder hands Rerun degrees), and the degree copies ride along: Zach reads angles in degrees.
     """
 
+    def __init__(self, emit: Callable[[TopicMessage], None], *, stamp_now: bool = True) -> None:
+        from data_recorder.schema import JOINT_FIELDS
+
+        self._emit = emit
+        self._stamp_now = stamp_now  # live: a record without a wall is stamped now; a file keeps the record's own t
+        self._field_by_path = {path_name: field for field, path_name in JOINT_FIELDS.items()}
+        self._lock = threading.RLock()
+        self._pending: dict[str, dict[str, Any]] = {}  # joint topic or device topic -> the sample being gathered
+        self.skipped = 0
+
+    def _stamp(self, record: Record) -> float:
+        if record.wall is not None:
+            return record.wall
+        return time.time() if self._stamp_now else record.t
+
+    def write(self, record: Record) -> None:
+        if record.kind != "log" or record.static:
+            return
+        for archetype in _as_tuple(record.archetype):
+            kind = type(archetype).__name__
+            if kind == "Scalars":
+                self._scalar(record, _first(archetype.scalars))
+            elif kind == "EncodedImage":
+                blob = _first(archetype.blob)
+                if blob is not None:
+                    parts = record.entity.strip("/").split("/")
+                    self._emit(TopicMessage(record.entity, {}, {
+                        "frame_id": parts[1] if len(parts) > 1 else "", "data": bytes(blob),
+                        "format": str(_first(archetype.media_type) or "image/jpeg").split("/")[-1]}, self._stamp(record), "image"))
+            elif kind == "TextLog":
+                level = _RERUN_LEVELS.get(str(_first(archetype.level) or "INFO").upper(), "INFO")
+                name, fields = event_of_text(str(_first(archetype.text) or ""), level, record.entity)
+                self._emit(TopicMessage(EVENTS_TOPIC, {}, {"name": name, "fields": fields}, self._stamp(record), "event"))
+            elif kind == "StateChange":
+                self._emit(TopicMessage(record.entity, _STATE_SCHEMA, {"state": str(_first(archetype.state))}, self._stamp(record)))
+            else:
+                self.skipped += 1
+
+    def _scalar(self, record: Record, value: Any) -> None:
+        if value is None:
+            return
+        parts = record.entity.strip("/").split("/")
+        field = self._field_by_path.get(parts[0]) if len(parts) == 3 else None
+        if field is not None:
+            from data_recorder.schema import JOINT_DISPLAY
+
+            joint, series = parts[1], parts[2]
+            kind = series.split(".", 1)[1] if "." in series else "state"
+            scale = JOINT_DISPLAY[field][0]
+            self._gather(f"/servo/{kind}", record, joint, field, float(value) / scale)
+        elif len(parts) == 4 and parts[0] == "devices":
+            device, path_name, series = parts[1], parts[2], parts[3]
+            key = path_name if "." not in series else f"{path_name}.{series.split('.', 1)[1]}"
+            self._gather(f"/devices/{device}", record, key, None, float(value))
+        else:
+            self._emit(TopicMessage(record.entity, _VALUE_SCHEMA, {"value": float(value)}, self._stamp(record)))
+
+    def _gather(self, topic: str, record: Record, key: str, field: str | None, value: float) -> None:
+        """Gather one sample's fields (a tap logs a whole joint document under one stamp) and send it when the stamp moves
+        on, or when nothing new came for `quiet_s` (`flush`)."""
+        with self._lock:
+            pending = self._pending.get(topic)
+            if pending is not None and pending["clock"] != record.clock:
+                self._publish(topic, self._pending.pop(topic))
+                pending = None
+            if pending is None:
+                pending = self._pending[topic] = {"clock": record.clock, "stamp": self._stamp(record), "values": {}}
+            pending["values"][(key, field)] = value
+            pending["touched"] = time.monotonic()
+
+    def _publish(self, topic: str, pending: dict[str, Any]) -> None:
+        values = pending["values"]
+        stamp = pending["stamp"]
+        if field_names := {field for _key, field in values if field is not None}:
+            from data_recorder.schema import RAD_TO_DEG
+
+            joints = list(dict.fromkeys(key for key, _field in values))
+            message: dict[str, Any] = {"name": joints, "header": {"stamp": stamp}}
+            singular = {"positions": "position", "velocities": "velocity", "efforts": "effort", "currents": "current",
+                        "tracking_errors": "tracking_error"}
+            for field in sorted(field_names):
+                message[singular[field]] = [values.get((joint, field)) for joint in joints]
+            # WHY degree copies: the message stays SI (robot_msgs' ServoState), Zach reads angles in degrees
+            for si, shown in (("position", "position_deg"), ("velocity", "velocity_deg_s")):
+                if si in message:
+                    message[shown] = [None if v is None else v * RAD_TO_DEG for v in message[si]]
+            self._emit(TopicMessage(topic, JOINT_STATE_SCHEMA, message, stamp))
+        else:
+            self._emit(TopicMessage(topic, _FIELDS_SCHEMA, {key: value for (key, _f), value in values.items()}, stamp))
+
+    def flush(self, quiet_s: float = 0.0) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for topic in [t for t, p in self._pending.items() if now - p["touched"] >= quiet_s]:
+                self._publish(topic, self._pending.pop(topic))
+
+
+def _bind_server(foxglove: Any, *, name: str, host: str, port: int, context: Any) -> Any:
+    """foxglove.start_server on `port`, else on a free port. WHY (as live.FoxgloveLive): a script holding 8765 must never cost
+    the always-on robot its Foxglove backend; the discovery doc reports the port it really got."""
+    try:
+        return foxglove.start_server(name=name, host=host, port=port, context=context)
+    except Exception:  # noqa: BLE001 - the port is taken (or refused): any free one
+        with socket.socket() as probe:
+            probe.bind((host if host not in ("", "0.0.0.0") else LOOPBACK, 0))
+            free = probe.getsockname()[1]
+        return foxglove.start_server(name=name, host=host, port=free, context=context)
+
+
+class FoxgloveSink(Sink):
+    """The recorder's records as Foxglove channels (FoxgloveTopics) on a WebSocket server and, given a device token, Remote
+    Access. One `foxglove.Context` per sink, so a script's own `record(live="foxglove")` in the same process never shares
+    channels. If `port` is taken, a free one is used and `port` / the status say which."""
+
     def __init__(self, host: str = LOOPBACK, port: int = 8765, *, name: str = "data-recorder",
                  remote_access: bool = False, device_token: str | None = None, api_url: str | None = None) -> None:
         import foxglove
 
-        from data_recorder.schema import JOINT_FIELDS
-
         self._foxglove = foxglove
         self.context = foxglove.Context()
-        self._field_by_path = {path_name: field for field, path_name in JOINT_FIELDS.items()}
         self._channels: dict[str, Any] = {}
         self._lock = threading.RLock()  # WHY re-entrant: a flush sends, and a send may create its channel under the same lock
-        self._pending: dict[str, dict[str, Any]] = {}  # joint topic or device topic -> the sample being gathered
         self.stats = {"messages": 0, "skipped": 0}
-        self.server = foxglove.start_server(name=name, host=host, port=port, context=self.context)
+        self.topics = FoxgloveTopics(self._send)
+        self.requested_port = port
+        self.server = _bind_server(foxglove, name=name, host=host, port=port, context=self.context)
         self.port = self.server.port
         self.url = f"ws://{host if host not in ('0.0.0.0', '') else LOOPBACK}:{self.port}"
         self.gateway = None
@@ -504,122 +655,43 @@ class FoxgloveSink(Sink):
                 remote = str(self.gateway.connection_status()).rsplit(".", 1)[-1]
             except Exception:  # noqa: BLE001
                 pass
-        return {"url": self.url, "open": open_in_foxglove(self.url), "remote_access": remote,
-                "channels": sorted(self._channels), **self.stats}
-
-    # ── records -> channels ────────────────────────────────────────────────────────────────────────────────────────
+        return {"url": self.url, "port": self.port, "requested_port": self.requested_port, "open": open_in_foxglove(self.url),
+                "remote_access": remote, "channels": sorted(self._channels), **self.stats,
+                "skipped": self.stats["skipped"] + self.topics.skipped}
 
     def write(self, record: Record) -> None:
-        if record.kind != "log" or record.static:
-            return
-        archetypes = _as_tuple(record.archetype)
-        for archetype in archetypes:
-            kind = type(archetype).__name__
-            if kind == "Scalars":
-                self._scalar(record, _first(archetype.scalars))
-            elif kind == "EncodedImage":
-                self._image(record, archetype)
-            elif kind == "TextLog":
-                self._text(record, archetype)
-            elif kind == "StateChange":
-                self._send(record.entity, _STATE_SCHEMA, {"state": str(_first(archetype.state))}, record)
-            else:
-                self.stats["skipped"] += 1
-
-    def _scalar(self, record: Record, value: Any) -> None:
-        if value is None:
-            return
-        parts = record.entity.strip("/").split("/")
-        field = self._field_by_path.get(parts[0]) if len(parts) == 3 else None
-        if field is not None:
-            from data_recorder.schema import JOINT_DISPLAY
-
-            joint, series = parts[1], parts[2]
-            kind = series.split(".", 1)[1] if "." in series else "state"
-            scale = JOINT_DISPLAY[field][0]
-            self._gather(f"/servo/{kind}", record, joint, field, float(value) / scale)
-        elif len(parts) == 4 and parts[0] == "devices":
-            device, path_name, series = parts[1], parts[2], parts[3]
-            key = path_name if "." not in series else f"{path_name}.{series.split('.', 1)[1]}"
-            self._gather(f"/devices/{device}", record, key, None, float(value))
-        else:
-            self._send(record.entity, _VALUE_SCHEMA, {"value": float(value)}, record)
-
-    def _gather(self, topic: str, record: Record, key: str, field: str | None, value: float) -> None:
-        """Gather one sample's fields (a tap logs a whole joint document under one stamp) and send it when the stamp moves
-        on, or when nothing new came for _JOINT_SAMPLE_QUIET_S (the flusher thread)."""
-        with self._lock:
-            pending = self._pending.get(topic)
-            if pending is not None and pending["clock"] != record.clock:
-                self._publish(topic, self._pending.pop(topic))
-                pending = None
-            if pending is None:
-                pending = self._pending[topic] = {"clock": record.clock, "wall": record.wall, "values": {}}
-            pending["values"][(key, field)] = value
-            pending["touched"] = time.monotonic()
-
-    def _publish(self, topic: str, pending: dict[str, Any]) -> None:
-        values = pending["values"]
-        stamp = pending["wall"] if pending["wall"] is not None else time.time()
-        if field_names := {field for _key, field in values if field is not None}:
-            from data_recorder.schema import RAD_TO_DEG
-
-            joints = list(dict.fromkeys(key for key, _field in values))
-            message: dict[str, Any] = {"name": joints, "header": {"stamp": stamp}}
-            singular = {"positions": "position", "velocities": "velocity", "efforts": "effort", "currents": "current",
-                        "tracking_errors": "tracking_error"}
-            for field in field_names:
-                message[singular[field]] = [values.get((joint, field)) for joint in joints]
-            # WHY degree copies: the message stays SI (robot_msgs' ServoState), Zach reads angles in degrees
-            for si, shown in (("position", "position_deg"), ("velocity", "velocity_deg_s")):
-                if si in message:
-                    message[shown] = [None if v is None else v * RAD_TO_DEG for v in message[si]]
-            self._send_now(topic, JOINT_STATE_SCHEMA, message, stamp)
-        else:
-            self._send_now(topic, _FIELDS_SCHEMA, {key: value for (key, _f), value in values.items()}, stamp)
+        self.topics.write(record)
 
     def _flush_loop(self) -> None:
         while not self._stop.wait(_JOINT_SAMPLE_QUIET_S / 2):
             self.flush(quiet_s=_JOINT_SAMPLE_QUIET_S)
 
     def flush(self, quiet_s: float = 0.0) -> None:
-        now = time.monotonic()
-        with self._lock:
-            for topic in [t for t, p in self._pending.items() if now - p["touched"] >= quiet_s]:
-                self._publish(topic, self._pending.pop(topic))
+        self.topics.flush(quiet_s)
 
-    def _image(self, record: Record, archetype: Any) -> None:
-        from foxglove.messages import CompressedImage, Timestamp
+    def _send(self, out: TopicMessage) -> None:
+        from data_recorder.runs import EVENT_TYPE, KNOWN_SCHEMAS, LOG_TYPE, dumps_json, event_message, log_message
 
-        blob = _first(archetype.blob)
-        media_type = str(_first(archetype.media_type) or "image/jpeg")
-        if blob is None:
+        log_time = int(out.stamp * 1e9)
+        if out.kind == "image":
+            from foxglove.messages import CompressedImage, Timestamp
+
+            seconds = int(out.stamp)
+            self._channel(out.topic, "image").log(
+                CompressedImage(timestamp=Timestamp(sec=seconds, nsec=int((out.stamp - seconds) * 1e9)),
+                                frame_id=out.message["frame_id"], data=out.message["data"], format=out.message["format"]),
+                log_time=log_time)
+            self.stats["messages"] += 1
             return
-        stamp = record.wall if record.wall is not None else time.time()
-        channel = self._channel(record.entity, "image")
-        seconds = int(stamp)
-        channel.log(CompressedImage(timestamp=Timestamp(sec=seconds, nsec=int((stamp - seconds) * 1e9)),
-                                    frame_id=record.entity.strip("/").split("/")[1] if record.entity.count("/") > 1 else "",
-                                    data=bytes(blob), format=media_type.split("/")[-1]), log_time=int(stamp * 1e9))
-        self.stats["messages"] += 1
-
-    def _text(self, record: Record, archetype: Any) -> None:
-        from foxglove.messages import Log, LogLevel, Timestamp
-
-        stamp = record.wall if record.wall is not None else time.time()
-        level = FOXGLOVE_LOG_LEVELS.get(str(_first(archetype.level) or "INFO").upper(), "Info")
-        seconds = int(stamp)
-        self._channel(EVENTS_TOPIC, "log").log(
-            Log(timestamp=Timestamp(sec=seconds, nsec=int((stamp - seconds) * 1e9)), level=getattr(LogLevel, level),
-                message=str(_first(archetype.text) or ""), name=record.entity, file="", line=0), log_time=int(stamp * 1e9))
-        self.stats["messages"] += 1
-
-    def _send(self, topic: str, schema: dict, message: dict, record: Record) -> None:
-        self._send_now(topic, schema, message, record.wall if record.wall is not None else time.time())
-
-    def _send_now(self, topic: str, schema: dict, message: dict, stamp: float) -> None:
-        self._channel(topic, schema).log(message, log_time=int(stamp * 1e9))
-        self.stats["messages"] += 1
+        if out.kind == "event":
+            name, fields = out.message["name"], out.message["fields"]
+            pairs = ((EVENTS_TOPIC, KNOWN_SCHEMAS[EVENT_TYPE], event_message(name, out.stamp, out.stamp, fields)),
+                     (LOG_TOPIC, KNOWN_SCHEMAS[LOG_TYPE], log_message(name, out.stamp, fields)))
+        else:
+            pairs = ((out.topic, out.schema, out.message),)
+        for topic, schema, message in pairs:
+            self._channel(topic, schema).log(dumps_json(message).encode(), log_time=log_time)
+            self.stats["messages"] += 1
 
     def _channel(self, topic: str, schema: Any) -> Any:
         with self._lock:  # the flusher thread and the taps' threads create channels: one per topic, never two
@@ -630,12 +702,12 @@ class FoxgloveSink(Sink):
             from foxglove.channels import CompressedImageChannel
 
             channel = CompressedImageChannel(topic, context=self.context)
-        elif schema == "log":
-            from foxglove.channels import LogChannel
-
-            channel = LogChannel(topic, context=self.context)
         else:
-            channel = self._foxglove.Channel(topic, schema=schema, context=self.context)
+            import json
+
+            channel = self._foxglove.Channel(
+                topic, schema=self._foxglove.Schema(name=schema["title"], encoding="jsonschema", data=json.dumps(schema).encode()),
+                message_encoding="json", context=self.context)
         self._channels[topic] = channel
         return channel
 
@@ -649,6 +721,96 @@ class FoxgloveSink(Sink):
             except Exception:  # noqa: BLE001
                 pass
         self.server.stop()
+
+
+# ── the low-rate tier as run/1.x MCAP (added 2026-12-07, adds-only) ───────────────────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class LowTier:
+    """What runs.record(fidelity=...) reads: the low tier's per-entity rate (run.json fidelity {"tier": "low", rate_hz})."""
+
+    rate_hz: float
+
+
+class LowRateRunSink(Sink):
+    """The always-on low-rate log ALSO as a run/1.x low-tier run, one per `rotate_s` of record time, on the live topics.
+
+    WHY (Zach, 2026-12-07, "click the device, see all its history"): Foxglove indexes MCAP only, and the .rrd low-rate log
+    cannot be converted with stock tools; so the recorder writes the same thinned stream as MCAP at the source. The topics
+    and schema names are FoxgloveTopics', the live backend's, so one layout reads the live robot and its timeline:
+    /servo/state, /servo/command, /servo/target, /devices/<device>, /events + /log, cameras. `robot` makes the catalog
+    (catalog.robot_of_run) put it under the robot's device, where hub.sync uploads it as the continuous low tier.
+
+    Thinning is per SOURCE entity before the mapping (each board, each camera, as LowRateSink thins): `rate_hz` for values,
+    one frame per `image_every_s` per camera. WHY one picture a minute at most: images were ~97 % of the 0.2 Hz .rrd, and
+    Foxglove Pro stores 1 TB in all; a frame a minute keeps a camera glance on the timeline for ~0.1 GB/day per camera.
+    Events and state changes are never thinned. The .rrd LowRateSink is unchanged beside it.
+    """
+
+    def __init__(self, root: str | Path, *, robot: str, rig: str = "", backend: str = "real", kind: str = "dev",
+                 rate_hz: float = 2.0, image_every_s: float = 60.0, rotate_s: float = 3600.0) -> None:
+        self.root = Path(root)
+        self.robot = robot
+        self.rig = rig or robot
+        self.backend = backend
+        self.kind = kind
+        self.rate_hz = float(rate_hz)
+        self.image_rate_hz = 1.0 / float(image_every_s) if image_every_s > 0 else 0.0
+        self.rotate_s = float(rotate_s)
+        self.topics = FoxgloveTopics(self._log, stamp_now=False)
+        self._last_kept: dict[str, float] = {}
+        self._run: Any = None
+        self._run_start = 0.0
+        self.runs: list[Path] = []
+        self._lock = threading.RLock()
+
+    def write(self, record: Record) -> None:
+        if record.kind != "log" or record.static:
+            return
+        with self._lock:
+            if not keep_at_rate(self._last_kept, record, self.rate_hz, self.image_rate_hz):
+                return
+            if self._run is None or record.clock - self._run_start >= self.rotate_s:
+                self._rotate(record.clock)
+            self.topics.write(record)
+
+    def _rotate(self, clock: float) -> None:
+        from data_recorder import runs
+
+        self._close_run()
+        # WHY kind "dev" and tier low: retention follows fidelity.tier, and a low-tier chunk is never retired (RUN_FOLDER.md)
+        self._run = runs.record(f"lowrate {self.rig}", kind=self.kind, robot=self.robot, backend=self.backend, root=self.root,
+                                live=False, fidelity=LowTier(self.rate_hz), prethinned=True,
+                                tags={"source": "data-recorder lowrate", "rig": self.rig,
+                                      "image_every_s": f"{1.0 / self.image_rate_hz:g}" if self.image_rate_hz else "off"})
+        self._run_start = clock
+        self.runs.append(self._run.path)
+
+    def _log(self, out: TopicMessage) -> None:
+        from data_recorder import runs
+
+        run = self._run
+        if run is None:
+            return
+        if out.kind == "event":
+            run.event(out.message["name"], t=out.stamp, **out.message["fields"])
+        elif out.kind == "image":
+            run.log(out.topic, {"timestamp": runs.foxglove_time(out.stamp), "frame_id": out.message["frame_id"],
+                                "data": base64.b64encode(out.message["data"]).decode("ascii"), "format": out.message["format"]},
+                    t=out.stamp, schema=runs.KNOWN_SCHEMAS[runs.IMAGE_TYPE])
+        else:
+            run.log(out.topic, dict(out.message), t=out.stamp, schema=out.schema)
+
+    def _close_run(self) -> None:
+        if self._run is not None:
+            self.topics.flush()
+            self._run.close()
+            self._run = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_run()
 
 
 def open_in_foxglove(websocket_url: str, layout_id: str | None = None) -> str:

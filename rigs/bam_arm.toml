@@ -10,7 +10,8 @@ web_port = 9090
 memory_limit = "1GiB"
 # One recorder front end, two streaming backends (2026-12-07): Rerun's web viewer on :9090 and a Foxglove WebSocket server on
 # ws://127.0.0.1:8765 (app.foxglove.dev: Open connection -> Foxglove WebSocket). Topics: /servo/state (joints, SI + _deg copies),
-# /devices/<camera>/image/real (CompressedImage), /events (Log). Drop "foxglove" to turn it off.
+# /devices/<camera>/image/real (CompressedImage), /events (data_recorder/Event) + /log (foxglove.Log). Drop "foxglove" to turn
+# it off. A taken port falls back to a free one (the discovery doc and `robot-view --foxglove` say which).
 backends = ["rerun", "foxglove"]
 foxglove_port = 8765
 # Foxglove Remote Access: starts only when a device token exists (FOXGLOVE_DEVICE_TOKEN or ~/.config/foxglove/device_token, 600)
@@ -28,6 +29,12 @@ rate_hz = 2.0
 image_rate_hz = 0.2
 rotate_s = 3600
 max_bytes = 5368709120
+# The same low tier as a run/1.x MCAP, one run per rotation, on the live Foxglove topics (sinks.LowRateRunSink): the arm's
+# continuous timeline on its Foxglove device (`data-recorder hub sync --device bam-arm` uploads it as the low tier).
+mcap = true
+mcap_root = ""              # "" = the runs root, /archive/datasets/runs
+mcap_robot = ""             # "" = rig, "bam-arm" (catalog robot bam-arm)
+mcap_image_every_s = 60.0   # at most one frame per camera per minute (storage: Pro stores 1 TB in all)
 
 [output]
 dir = "/archive/datasets/bam_rig/recorder"

@@ -29,15 +29,19 @@ class FoxgloveMock:
         self.uploads: dict[str, dict] = {}  # token -> upload request body
         self.received: dict[str, bytes] = {}  # token -> PUT bytes
         self.calls: list[tuple[str, str, dict, dict]] = []  # method, path, headers, body
+        self.fail_events: list[tuple[int, str | None]] = []  # the next POST /v1/events answers (code, Retry-After) first
+        self.custom_properties: list[dict] | None = None  # GET /v1/custom-properties; None = 404 (an API without it)
         mock = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):  # quiet
                 pass
 
-            def _reply(self, code: int, payload) -> None:
+            def _reply(self, code: int, payload, headers: dict | None = None) -> None:
                 raw = json.dumps(payload).encode()
                 self.send_response(code)
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -63,6 +67,9 @@ class FoxgloveMock:
                     name = unquote(url.path.removeprefix("/v1/devices/"))
                     found = mock.devices.get(name) or next((d for d in mock.devices.values() if d["id"] == name), None)
                     return self._reply(200, found) if found else self._reply(404, {"error": "device not found"})
+                if url.path == "/v1/custom-properties" and mock.custom_properties is not None:
+                    wanted = parse_qs(url.query).get("resourceType", [None])[0]
+                    return self._reply(200, [row for row in mock.custom_properties if wanted in (None, row["resourceType"])])
                 if url.path == "/v1/data/coverage":
                     return self._reply(200, [{"deviceId": "dev_1", "start": "2026-12-07T00:00:00Z", "end": "2026-12-07T01:00:00Z"}])
                 self._reply(404, {"error": "no route"})
@@ -85,6 +92,9 @@ class FoxgloveMock:
                     mock.uploads[token] = body
                     host, port = self.server.server_address[:2]
                     return self._reply(200, {"link": f"http://{host}:{port}/signed/{token}", "requestId": f"req_{token}"})
+                if self.path == "/v1/events" and mock.fail_events:
+                    code, retry_after = mock.fail_events.pop(0)
+                    return self._reply(code, {"error": "slow down"}, {"Retry-After": retry_after} if retry_after else None)
                 if self.path == "/v1/events":
                     if not (body.get("deviceId") or body.get("deviceName")) or "start" not in body or "end" not in body:
                         return self._reply(400, {"error": "device, start and end are required"})

@@ -21,13 +21,18 @@ Where the topic names come from (read from the producers, 2026-12-07):
   - the real arm, live: `sinks.FoxgloveSink` (the always-on recorder's Foxglove backend) maps the box tap's joints to
     `/servo/state` ({name[], position[] rad, position_deg[]}, ONE board per message: each board has its own stamp),
     `.command` series to `/servo/command`, the OBSBOT frames to `/devices/obsbot/image/real` (foxglove.CompressedImage),
-    coded events and faults to `/events` (foxglove.Log);
+    coded events and faults to `/events` (data_recorder/Event) AND `/log` (foxglove.Log). The always-on recorder's low-rate
+    tier is ALSO written as run/1.x MCAP on exactly these topics and schemas (`sinks.LowRateRunSink`), so the device's
+    history timeline opens in the same layouts;
   - run/1 MCAPs (`runs.record`, what hub.py uploads): `/servo/state`, `/servo/command` (robot_msgs ServoState/ServoCommand,
     arrays as {dtype, shape, data}), `/events` (data_recorder/Event: name, start, end, fields), `/world/object`,
-    `/camera/look`, `/plan/servo_command_trajectory` (the sppm pick sims, 1528 runs on /archive by 12-07).
-    KNOWN GAP (measured 2026-12-07): every /servo/state and /servo/command message of the newest five-bar sim run holds a
-    bare `NaN` (a joint not sampled that tick). That is Python's json.dumps, not JSON: a strict JSON reader such as
-    Foxglove's may reject those messages. The fix belongs in runs.py (NaN -> null); the script here already skips NaN.
+    `/camera/look`, `/plan/servo_command_trajectory` (the sppm pick sims, 1528 runs on /archive by 12-07), and since
+    run/1.3 (2026-12-07) `/log` (foxglove.Log, one per run.event()). Runs written before 2026-12-07 hold bare `NaN` in
+    /servo/state and /servo/command (Python's json.dumps); runs.py now writes null (strict JSON), and the script skips both.
+
+One schema per topic, live and history alike: every Log panel reads `/log` (foxglove.Log, which the Log panel needs), every
+event marker reads `/events` (data_recorder/Event, the run/1.1 event). WHY (Zach, 2026-12-07): the same layout must work on
+the live robot and on its history timeline.
 
 Joints are shown in DEGREES by name through one Foxglove user script per layout (`/joints_deg`), carried inside the
 layout. WHY a user script rather than message-path math alone: Foxglove's `.degrees()` converts a value, but `position`
@@ -79,6 +84,7 @@ class Profile:
     joint_state_topic: str = "/servo/state"
     joint_command_topic: str = "/servo/command"
     events_topic: str = "/events"
+    log_topic: str = "/log"  # foxglove.Log: what the Log panel renders (run/1.3 runs and the live backend both write it)
     image_topic: str | None = None
     extra_topics: tuple[str, ...] = ()  # shown raw (RawMessages), e.g. a sim's object pose
 
@@ -189,7 +195,7 @@ def image(title: str, topic: str) -> dict[str, Any]:
 
 
 def log(title: str, topic: str) -> dict[str, Any]:
-    """Foxglove's Log panel: needs foxglove.Log messages (what FoxgloveSink writes on /events live)."""
+    """Foxglove's Log panel: needs foxglove.Log messages (`/log`: FoxgloveSink live, runs.event() in every run/1.3 MCAP)."""
     return {"topicToRender": topic, "searchTerms": [], "minLogLevel": 1, "foxglovePanelTitle": title}
 
 
@@ -232,7 +238,7 @@ def live_arm(profile: Profile = REAL_ARM, name: str = "Live arm") -> Layout:
     """The running robot: every joint in degrees, the camera, the event log and event markers."""
     config: dict[str, Any] = {"Plot!joints": plot("Joints measured (deg)", _joint_series(profile, "measured_deg", "deg")),
                               "StateTransitions!events": event_markers(f"Events ({profile.events_topic})", profile.events_topic),
-                              "Log!events": log(f"Event log ({profile.events_topic})", profile.events_topic)}
+                              "Log!events": log(f"Event log ({profile.log_topic})", profile.log_topic)}
     right = ["Log!events"]
     if profile.image_topic:
         config["Image!camera"] = image(f"Camera ({profile.image_topic})", profile.image_topic)
@@ -252,7 +258,7 @@ def fault_review(profile: Profile = REAL_ARM, name: str = "Fault review") -> Lay
         "StateTransitions!events": event_markers(f"Events ({profile.events_topic})", profile.events_topic),
         "Plot!joints": plot("Joints measured (deg)", _joint_series(profile, "measured_deg", "deg")),
         "Plot!error": plot("Tracking error, command - measured (deg)", _joint_series(profile, "error_deg", "error deg")),
-        "Log!events": log(f"Event log ({profile.events_topic})", profile.events_topic),
+        "Log!events": log(f"Event log ({profile.log_topic})", profile.log_topic),
         "RawMessages!events": raw(f"Event detail ({profile.events_topic})", profile.events_topic),
     }
     right = ["Log!events", "RawMessages!events"]

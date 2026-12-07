@@ -1,6 +1,6 @@
 """A simulated robot as a Foxglove device: watch it live, then find its history under the device, next to bam-arm.
 
-    .venv/bin/python examples/sim_device.py                    # 60 s of the bam_fb_v2 MuJoCo twin, live at ws://127.0.0.1:8765
+    .venv/bin/python examples/sim_device.py                    # 60 s of the bam_fb_v2 MuJoCo twin, live on its OWN server
     .venv/bin/python examples/sim_device.py --seconds 0        # until Ctrl-C
     .venv/bin/python examples/sim_device.py --dry-run          # upload: only print what would go to the device
 
@@ -21,6 +21,10 @@ has MuJoCo, robot_msgs and sim2real.hardware.MjcfConfig, which plays robot_contr
 of the real arm) with gravity, the drives' own torque limits and a host PD. Its joints carry the REAL arm's names (revolute_3 ...
 revolute_5, data_recorder.layouts.REAL_ARM), so Foxglove's "Live arm" and "Joint tracking" layouts open on the sim unchanged.
 It steps ~40x faster than real time; a live run is paced to the wall clock.
+
+Live, the sim is its OWN Foxglove WebSocket connection (live.FoxgloveLive: 8765 if free, else the next free port), never the
+always-on arm's server: the always-on recorder holds 8765 on the workstation, so the sim usually gets another port. The one
+line it prints names the real ws:// URL and the app.foxglove.dev link that opens it.
 
 WHY a child process speaking JSON lines (the box tap's shape): the sim's venv and the recorder's venv are separate (no package is
 installed into either), and the sim must run inside the device-free sandbox while the recorder writes its run under /archive
@@ -238,14 +242,15 @@ def record_sim(seconds: float = 60.0, *, realtime: bool = True, live: Any = ("fo
     last_t = 0.0
     live_url = None
     try:
+        # WHY announce_live=False: the run would print its live URL too; this prints it once, saying it is the sim's own server
         with runs.record(f"{device} cycle", kind="sim", robot=ROBOT, deployment=ROBOT, backend=BACKEND, root=root, live=live,
-                         tags={"device": device, "example": "sim_device"}) as run:
+                         tags={"device": device, "example": "sim_device"}, announce_live=False) as run:
             for sink in run.live:
                 if sink.url and sink.url.startswith("ws://"):
                     live_url = sink.url.split()[0]
             if announce and live_url:
-                print(f"[sim-device] {device} live: {live_url}  (Foxglove: Open connection > Foxglove WebSocket, or "
-                      f"{sinks.open_in_foxglove(live_url)})", file=announce)
+                print(f"[sim-device] {device} live on its own Foxglove server: {live_url}  (Foxglove: Open connection > "
+                      f"Foxglove WebSocket, or {sinks.open_in_foxglove(live_url)})", file=announce)
             t0 = run.started  # WHY absolute epoch stamps: the live Foxglove view gets the producer's t as its log time
             try:
                 for row in _lines(process):
@@ -351,12 +356,15 @@ def upload_run(path: Path, *, connection: Any = None, dry_run: bool | None = Non
         dry_run = connection is None
     if dry_run or connection is None:
         return DeviceUpload(device_name, plan, tuple(events), dry_run=True, reason=reason or "--dry-run")
-    device = hub.ensure_device(connection, device_name, {"robot": ROBOT, "backend": BACKEND, "kind": "sim"})
+    # WHY filtered: Foxglove ignores device properties the org has not defined as custom properties, and defining them is an
+    # admin's call; only keys that already exist are sent (none, on an org that defined none)
+    wanted = {"robot": ROBOT, "backend": BACKEND, "kind": "sim"}
+    device = hub.ensure_device(connection, device_name, hub.device_properties(connection, wanted))
     uploaded = []
     for chosen in plan.uploads:
         result = hub.upload(connection, chosen.recording, device)
-        hub._note(device_name, {"kind": "upload", "key": chosen.recording.key, "bytes": chosen.recording.bytes,
-                                "request_id": result.get("request_id")}, ledger_dir)
+        hub.note_upload(device_name, chosen.recording.key, chosen.recording.bytes, request_id=result.get("request_id"),
+                        directory=ledger_dir)
         uploaded.append(result)
     posted = hub.upload_events(connection, events, device, ledger_dir)
     return DeviceUpload(device_name, plan, tuple(events), tuple(uploaded), len(posted), False)

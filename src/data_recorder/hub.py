@@ -18,7 +18,11 @@ Verbs are plain functions over those values:
                                               or in keep runs; never raw camera at full rate; within the budget)
     stage(plan, outbox)                       hand the plan to Foxlet: hard-link each MCAP into its watched folder
     upload(hub, recording, device)            the REST path (signed URL): backfill, sims, no Foxlet
-    upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key)
+    upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key), retried on
+                                              429/5xx with backoff (no batch endpoint), resumable from the ledger
+    note_upload(device, key, bytes)           the ledger's one CONFIRMED-upload row; "staged" (Foxlet's outbox) never counts
+    ledger_budget(base)                       the Budget less what the ledgers say is already up (stored, this month)
+    device_properties(hub, wanted)            only the keys the org defined as device custom properties
     devices(hub) / ensure_device(hub, name)   GET/POST /v1/devices (ensure is idempotent)
     sync(robot, since, ...)                   all of the above for one robot; `dry_run` reads only local files
 
@@ -40,6 +44,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -67,6 +72,19 @@ CAMERA_TOPIC = re.compile(r"camera|image|jpe?g|rgb|depth|video|frame|cloud|obsbo
 RAW_CAMERA_BYTES_PER_S = 50_000
 GB = 1e9
 TB = 1e12
+LOG = logging.getLogger("data_recorder.hub")
+# Foxglove's device name rule (docs.foxglove.dev/api POST /v1/devices, 2026-12-07): ^[A-Za-z0-9_.-]+$, at most 100 characters
+DEVICE_NAME_MAX = 100
+# WHY retries: the API answers 429 when rate-limited and asks for backoff (docs.foxglove.dev/api "Rate limits"); a 5xx is
+# transient. Events have no batch endpoint (POST /v1/events creates one), so each is retried on its own, and the ledger
+# notes each success at once: an interrupted run resumes where it stopped.
+RETRY_CODES = frozenset({429, 500, 502, 503, 504})
+RETRY_ATTEMPTS = 5
+RETRY_BASE_S = 1.0
+RETRY_MAX_S = 60.0
+# Foxlet (formerly "Foxglove Agent"): its binary and its envfile (docs.foxglove.dev/docs/fleet/foxlet/installation)
+FOXLET_BINARIES = ("foxlet", "foxglove-agent")
+FOXLET_ENVFILES = (Path("/etc/foxglove/agent/envfile"), Path("/etc/foxlet/envfile"))
 
 
 def no_key_message() -> str:
@@ -200,8 +218,12 @@ class MissingKey(HubError):
 def device_name(robot: str) -> str:
     """The Foxglove device for a catalog robot id. WHY one-to-one and readable: clicking "bam-arm" in Foxglove is the
     same robot as `robot-view bam-arm`. A sim keeps its robot in the name ("sim:bam_fb_v2" -> "sim-bam_fb_v2"): ':'
-    is a separator in Foxglove's search syntax, so it is avoided."""
-    return re.sub(r"[^A-Za-z0-9_.-]+", "-", robot).strip("-") or "unknown"
+    is a separator in Foxglove's search syntax, so it is avoided. Always within Foxglove's rule (POST /v1/devices):
+    ^[A-Za-z0-9_.-]+$, at most DEVICE_NAME_MAX characters."""
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", robot).strip("-") or "unknown"
+    if len(name) > DEVICE_NAME_MAX:  # keep it unique: a short hash of the full id replaces the tail
+        name = name[:DEVICE_NAME_MAX - 9] + "-" + hashlib.sha1(robot.encode()).hexdigest()[:8]
+    return name
 
 
 def rfc3339(epoch: float) -> str:
@@ -255,14 +277,38 @@ def request(hub: Hub, method: str, path: str, body: Any = None, params: Mapping[
             message = json.loads(error.read() or b"{}").get("error", "")
         except ValueError:
             message = ""
-        raise HubHTTPError(error.code, f"{method} {path}: HTTP {error.code} {message}".rstrip()) from None
+        raise HubHTTPError(error.code, f"{method} {path}: HTTP {error.code} {message}".rstrip(),
+                           _retry_after(error.headers.get("Retry-After") if error.headers else None)) from None
     return json.loads(raw) if raw else None
 
 
+def _retry_after(value: str | None) -> float | None:
+    try:
+        return max(0.0, float(value)) if value is not None else None
+    except ValueError:
+        return None
+
+
+def retrying(call: Any, *, attempts: int = RETRY_ATTEMPTS, base_s: float = RETRY_BASE_S, sleep: Any = time.sleep) -> Any:
+    """`call()`, retried on 429 and 5xx with exponential backoff (1, 2, 4 ... s, capped), honouring Retry-After. Any other
+    error, or the last attempt's, is raised."""
+    for attempt in range(attempts):
+        try:
+            return call()
+        except HubHTTPError as error:
+            if error.code not in RETRY_CODES or attempt == attempts - 1:
+                raise
+            wait = error.retry_after if error.retry_after is not None else base_s * 2**attempt
+            LOG.warning("%s; retry %d of %d in %.1f s", error, attempt + 1, attempts - 1, min(wait, RETRY_MAX_S))
+            sleep(min(wait, RETRY_MAX_S))
+    raise AssertionError("unreachable")
+
+
 class HubHTTPError(HubError):
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(self, code: int, message: str, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.retry_after = retry_after
 
 
 def _device(row: Mapping[str, Any], robot: str = "") -> Device:
@@ -274,8 +320,23 @@ def devices(hub: Hub) -> list[Device]:
     return [_device(row) for row in request(hub, "GET", "/v1/devices") or []]
 
 
+def device_properties(hub: Hub, wanted: Mapping[str, Any]) -> dict[str, Any]:
+    """The subset of `wanted` the org has defined as DEVICE custom properties (GET /v1/custom-properties?resourceType=device).
+    WHY: the API ignores keys that are not defined custom properties, so sending them is silent data loss; and defining one
+    is an org admin's call. Nothing is sent if the list cannot be read (a project-limited key, an older API)."""
+    if not wanted:
+        return {}
+    try:
+        defined = request(hub, "GET", "/v1/custom-properties", params={"resourceType": "device"}) or []
+    except HubHTTPError:
+        return {}
+    keys = {row.get("key") for row in defined if row.get("resourceType", "device") == "device"}
+    return {key: value for key, value in wanted.items() if key in keys}
+
+
 def ensure_device(hub: Hub, name: str, properties: Mapping[str, Any] | None = None) -> Device:
-    """The device named `name`, created on first use. Idempotent: GET /v1/devices/{name}, POST /v1/devices on 404."""
+    """The device named `name`, created on first use. Idempotent: GET /v1/devices/{name}, POST /v1/devices on 404.
+    `properties` are sent only as given: pass them through `device_properties` first (only defined keys are kept)."""
     try:
         return _device(request(hub, "GET", f"/v1/devices/{urllib.parse.quote(name, safe='')}"))
     except HubHTTPError as error:
@@ -290,7 +351,7 @@ def upload(hub: Hub, recording: Recording, device: Device) -> dict[str, Any]:
     `link` (no Authorization header: the link is pre-signed for the storage bucket). `key` dedupes re-uploads."""
     target = {"deviceId": device.id} if device.id else {"deviceName": device.name}
     filename = recording.key.replace("/", "__")  # Foxglove infers the format from the extension; the key keeps it unique
-    answer = request(hub, "POST", "/v1/data/upload", {**target, "filename": filename, "key": recording.key})
+    answer = retrying(lambda: request(hub, "POST", "/v1/data/upload", {**target, "filename": filename, "key": recording.key}))
     link = answer["link"]
     with open(recording.path, "rb") as handle:
         put = urllib.request.Request(link, data=handle, method="PUT",
@@ -330,8 +391,21 @@ def ledger(device: str, directory: Path | None = None) -> list[dict[str, Any]]:
     return rows
 
 
+# What a ledger row's `kind` means. WHY "staged" is apart: a file hard-linked into Foxlet's outbox is NOT on Foxglove yet
+# (Foxlet may be stopped, its token wrong, the import may fail); counting it as up would skip it forever.
+CONFIRMED_KINDS = ("upload", "event")
+
+
 def done_keys(device: str, directory: Path | None = None) -> frozenset[str]:
-    return frozenset(row["key"] for row in ledger(device, directory) if row.get("key"))
+    """Keys Foxglove has confirmed (a REST upload answered, an event created). Never a merely staged file."""
+    return frozenset(row["key"] for row in ledger(device, directory) if row.get("key") and row.get("kind") in CONFIRMED_KINDS)
+
+
+def staged_keys(device: str, directory: Path | None = None) -> frozenset[str]:
+    """Keys handed to Foxlet and not (yet) confirmed uploaded."""
+    rows = ledger(device, directory)
+    staged = {row["key"] for row in rows if row.get("key") and row.get("kind") == "staged"}
+    return frozenset(staged - done_keys(device, directory))
 
 
 def _note(device: str, row: Mapping[str, Any], directory: Path | None = None) -> None:
@@ -339,6 +413,32 @@ def _note(device: str, row: Mapping[str, Any], directory: Path | None = None) ->
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as handle:
         handle.write(json.dumps({"wall": time.time(), **row}) + "\n")
+
+
+def note_upload(device: str, key: str, size: int, *, request_id: str | None = None, via: str = "api",
+                directory: Path | None = None) -> None:
+    """Record one CONFIRMED upload of `key` (`size` bytes) to `device` in the ledger: what done_keys and the budget read."""
+    _note(device, {"kind": "upload", "key": key, "bytes": int(size), "request_id": request_id, "via": via}, directory)
+
+
+def ledger_budget(base: Budget | None = None, directory: Path | None = None, now: float | None = None) -> Budget:
+    """`base` with what the ledgers say is already on Foxglove: `stored_bytes` = every confirmed upload from this machine (all
+    devices: the 1 TB is the org's), `indexed_this_month_bytes` = those in the current UTC month. WHY: a dry run must show
+    the room that is really left, not a fresh 1 TB every time. Retention or deletes on Foxglove are not seen here."""
+    base = base or Budget()
+    folder = LEDGER_DIR if directory is None else directory
+    month = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).strftime("%Y-%m")
+    stored = indexed = 0.0
+    for path in sorted(folder.glob("*.jsonl")) if folder.is_dir() else ():
+        for row in ledger(path.stem, folder):
+            if row.get("kind") != "upload":
+                continue
+            size = float(row.get("bytes") or 0)
+            stored += size
+            if datetime.fromtimestamp(float(row.get("wall") or 0), timezone.utc).strftime("%Y-%m") == month:
+                indexed += size
+    return dataclasses.replace(base, stored_bytes=base.stored_bytes + stored,
+                               indexed_this_month_bytes=base.indexed_this_month_bytes + indexed)
 
 
 # ---------------------------------------------------------------- events
@@ -369,14 +469,16 @@ def hub_events(robot: str, since: float, until: float | None = None) -> list[Hub
     return [event_of(moment, name) for moment in catalog.events(robot, since, until)]
 
 
-def upload_events(hub: Hub, events: Iterable[HubEvent], device: Device, directory: Path | None = None) -> list[dict[str, Any]]:
-    """POST /v1/events for each event the ledger has not seen; each success is noted, so a re-run posts nothing."""
+def upload_events(hub: Hub, events: Iterable[HubEvent], device: Device, directory: Path | None = None, *,
+                  sleep: Any = time.sleep) -> list[dict[str, Any]]:
+    """POST /v1/events for each event the ledger has not seen (the API has no batch create). Each is retried on 429/5xx
+    with backoff; each success is noted at once, so a re-run, or one resumed after a failure, posts nothing twice."""
     seen = done_keys(device.name, directory)
     posted = []
     for event in events:
         if f"event:{event.key}" in seen:
             continue
-        answer = request(hub, "POST", "/v1/events", event.body(device.id))
+        answer = retrying(lambda: request(hub, "POST", "/v1/events", event.body(device.id)), sleep=sleep)
         _note(device.name, {"kind": "event", "key": f"event:{event.key}", "id": (answer or {}).get("id")}, directory)
         posted.append(answer)
     return posted
@@ -441,10 +543,11 @@ def _tree_size(path: Path) -> int:
 
 
 def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], budget: Budget = Budget(),
-                 already: Iterable[str] = ()) -> Plan:
+                 already: Iterable[str] = (), staged: Iterable[str] = ()) -> Plan:
     """Which recordings go up, in priority order, within the budget. Pure: same inputs, same plan.
 
-    1. never what Foxglove cannot index (.rrd, session folders) or what is already up (`already` keys);
+    1. never what Foxglove cannot index (.rrd, session folders), what is already up (`already` keys) or what waits in
+       Foxlet's outbox (`staged` keys: not up, but handed over; staging it again would change nothing);
     2. never raw camera at full rate (a full-tier chunk with a camera topic);
     3. the low tier, always (newest first);
     4. runs marked keep, and sim runs whole (a sim device shows nothing otherwise; they are small);
@@ -455,6 +558,7 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
     is paid for only where something happened; cameras at full rate would dominate everything (measured: images are
     ~97 % of the 2 Hz low-rate log even at 0.2 Hz)."""
     already = frozenset(already)
+    staged = frozenset(staged) - already
     windows = [(event.start - budget.pad_s, event.end + budget.pad_s, event) for event in events if worth_full_rate(event)]
     windows.sort(key=lambda window: window[0])
     wanted: list[tuple[int, float, Upload]] = []
@@ -462,6 +566,8 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
     for recording in recordings:
         if recording.key in already:
             skipped.append(Skip(recording, "already up"))
+        elif recording.key in staged:
+            skipped.append(Skip(recording, "staged, Foxlet not confirmed"))
         elif not recording.uploadable:
             skipped.append(Skip(recording, f"not MCAP ({recording.format})"))
         elif recording.tier == "low" and not recording.has_camera:
@@ -545,11 +651,20 @@ def stage(plan: Plan, outbox: Path, device: str) -> list[Path]:
         temporary = target.with_name(target.name + ".active")  # Foxlet ignores *.active until the rename
         try:
             os.link(chosen.recording.path, temporary)
-        except OSError:
+        except OSError as error:
+            # WHY say so: the outbox is meant to share the runs' filesystem (a link costs no disk); a copy doubles the bytes
+            LOG.warning("stage: cannot hard-link %s (%s); copying %.1f MB into %s", chosen.recording.path,
+                        type(error).__name__, chosen.recording.bytes / 1e6, target.parent)
             shutil.copyfile(chosen.recording.path, temporary)
         os.replace(temporary, target)
         staged.append(target)
     return staged
+
+
+def foxlet_installed() -> bool:
+    """Foxlet's binary on PATH, or its envfile in place. WHY a check: staging into a folder nothing watches would look done
+    and upload nothing."""
+    return any(shutil.which(binary) for binary in FOXLET_BINARIES) or any(path.exists() for path in FOXLET_ENVFILES)
 
 
 def foxlet_env(device: str, outbox: Path = OUTBOX) -> str:
@@ -576,17 +691,27 @@ class SyncResult:
     dry_run: bool = True
 
 
-def sync(robot: str, since: float, *, until: float | None = None, budget: Budget = Budget(), via: str = "foxlet",
-         dry_run: bool = True, hub: Hub | None = None, outbox: Path = OUTBOX, ledger_dir: Path | None = None) -> SyncResult:
+def sync(robot: str, since: float, *, until: float | None = None, budget: Budget | None = None, via: str = "foxlet",
+         dry_run: bool = True, hub: Hub | None = None, outbox: Path = OUTBOX, ledger_dir: Path | None = None,
+         foxlet: bool | None = None) -> SyncResult:
     """One robot's history to its device: plan from local files, then (not dry_run) stage MCAPs for Foxlet or upload
-    them over REST (`via="api"`), and post its events. A dry run reads only local files and needs no key."""
+    them over REST (`via="api"`), and post its events. A dry run reads only local files and needs no key.
+    `budget` None = Pro's allowance less what the ledgers say is already up (`ledger_budget`). Staging for Foxlet when
+    Foxlet is not installed (`foxlet` None = `foxlet_installed()`) is refused with one line: nothing staged, nothing noted."""
     if via not in ("foxlet", "api"):
         raise ValueError(f"via must be foxlet or api, not {via!r}")
+    if not dry_run and via == "foxlet" and not (foxlet_installed() if foxlet is None else foxlet):
+        raise HubError("Foxlet is not installed here (no foxlet/foxglove-agent binary, no /etc/foxglove/agent/envfile): "
+                       "install it (docs.foxglove.dev/docs/fleet/foxlet/installation) or use --via api")
+    budget = ledger_budget(None, ledger_dir) if budget is None else budget
     name = device_name(robot)
     until = time.time() if until is None else until
     local = recordings(robot, since, until)
     events = hub_events(robot, since, until)
-    plan = plan_uploads(local, events, budget, done_keys(name, ledger_dir))
+    # WHY staged only blocks a Foxlet sync: a REST (--via api) upload is the backfill for whatever Foxlet never confirmed,
+    # so a file merely hard-linked into the outbox must not be skipped forever (verifier, Dec 7).
+    staged = staged_keys(name, ledger_dir) if via == "foxlet" else frozenset()
+    plan = plan_uploads(local, events, budget, done_keys(name, ledger_dir), staged)
     if dry_run:
         return SyncResult(name, plan, tuple(events))
     if hub is None and via == "api":
@@ -603,8 +728,8 @@ def sync(robot: str, since: float, *, until: float | None = None, budget: Budget
         if via == "api":
             for chosen in plan.uploads:
                 result = upload(hub, chosen.recording, device)
-                _note(name, {"kind": "upload", "key": chosen.recording.key, "bytes": chosen.recording.bytes,
-                             "request_id": result.get("request_id")}, ledger_dir)
+                note_upload(name, chosen.recording.key, chosen.recording.bytes, request_id=result.get("request_id"),
+                            directory=ledger_dir)
                 uploaded.append(result)
         posted = len(upload_events(hub, events, device, ledger_dir))
     return SyncResult(name, plan, tuple(events), tuple(staged), tuple(uploaded), posted, False)

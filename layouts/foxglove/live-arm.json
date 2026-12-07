@@ -66,10 +66,10 @@
       "foxglovePanelTitle": "Events (/events)"
     },
     "Log!events": {
-      "topicToRender": "/events",
+      "topicToRender": "/log",
       "searchTerms": [],
       "minLogLevel": 1,
-      "foxglovePanelTitle": "Event log (/events)"
+      "foxglovePanelTitle": "Event log (/log)"
     },
     "Image!camera": {
       "imageMode": {
