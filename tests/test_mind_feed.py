@@ -416,3 +416,19 @@ def test_tree_events_share_the_attempt_records_clock(tmp_path: Path):
     tree_finish = [o.wall for o in observations if o.source == "tree" and o.record.get("kind") == "jtc"
                    and o.record.get("event") == "finished" and o.record["name"].startswith("pick")]
     assert tree_finish == pytest.approx(ends)
+
+
+def test_the_light_five_bar_closes_the_loop_like_the_heavy_path():
+    """five_bar_hinges (stdlib five_bar core) against bam_cad_descriptions' FullArm + forward_pose, captured once offline
+    (docs/five_bar_hinge_oracle.py): same poses close, the passive hinges agree to 0.01 deg."""
+    import math
+
+    from data_recorder.five_bar_hinges import passive_hinges
+
+    rows = json.loads((FIXTURES / "five_bar_hinges_oracle.json").read_text())["rows"]
+    assert len(rows) > 200 and any(r["q"] is None for r in rows) and any(r["q"] for r in rows)
+    for row in rows:
+        got = passive_hinges(row["j2"], row["c1"])
+        assert (got is None) == (row["q"] is None), row
+        for name, value in (got or {}).items():
+            assert abs(math.degrees(math.remainder(value - row["q"][name], 2 * math.pi))) < 0.01, (row, name)

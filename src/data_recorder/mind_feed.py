@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from data_recorder import cell_state, mind_state, rerun_layouts
+from data_recorder import cell_state, five_bar_hinges, mind_state, rerun_layouts
 from data_recorder.box_pull import BOX_RUNS
 from data_recorder.box_tap import SSH_OPTIONS, _Lines
 from data_recorder.config import REMOTE_HOMED, REMOTE_JOINTS
@@ -62,10 +62,8 @@ JOINTS_HZ = 5.0
 FEED_STALE_S = 30.0
 REASSERT_AFTER_S = (4.0, 15.0, 30.0)  # after a viewer or a new series: robot-view sends its layout once history has loaded
 LIGHT_URDF = Path.home() / ".cache/cad2robot-build/light/09374d7/bam_fb_v2/urdf/bam_fb_v2.urdf"
-BAM_CAD_PYTHON = Path(os.environ.get("BAM_CAD_DESCRIPTIONS", "/home/bam/bam_ws/src/dev/bam_cad_descriptions")) / ".venv/bin/python"
 RUNTIME = Path("/home/bam/bam_rig_runtime")
 PROVISIONING = Path("/home/bam/bam-cell-provisioning")
-FIVE_BAR_OFFSETS = (-math.pi / 2, -math.radians(137.459))  # adapters.pick_loop J2_OFFSET_RAD, C1_OFFSET_RAD (revolute = Craig + this)
 J2, C1 = "revolute_6", "revolute_7"
 
 
@@ -257,16 +255,13 @@ def draw_system(stream: Any, graph: cell_state.SystemGraph, wall: float) -> None
 
 class ArmDrawer:
     """The Body tab's data: each driven joint at `/robot/<part path>/{position,velocity}/real` (degrees, compose's paths) and
-    the 3D arm at /world/real/robot, the five-bar's passive hinges closed by the FK worker (adapters/bam_fb_v2_fk_stream.py
-    in bam_cad_descriptions' venv). Without that venv the hinges are left where they are and the card says so."""
+    the 3D arm at /world/real/robot, the five-bar's passive hinges closed in-process by five_bar_hinges (the stdlib five_bar
+    core; WHY not bam_cad_descriptions' FullArm: ~1.1 GB as a worker, five_bar_hinges.py's WHY)."""
 
-    def __init__(self, body: rerun_layouts.BodyParts, urdf: Path | None, fk_python: Path | None = BAM_CAD_PYTHON) -> None:
+    def __init__(self, body: rerun_layouts.BodyParts, urdf: Path | None) -> None:
         self.body = body
         self.urdf = urdf if urdf is not None and urdf.exists() else None
-        self.fk_python = fk_python
         self._tree: Any = None
-        self._fk: subprocess.Popen | None = None
-        self._fk_ok = False
         self.note = ""
         self._last_3d = 0.0
 
@@ -290,47 +285,15 @@ class ArmDrawer:
         import rerun as rr
 
         stream.log(rerun_layouts.WORLD_ROOT, rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
-        self._start_fk()
-
-    def _start_fk(self) -> None:
-        if self._fk is not None or self.fk_python is None or not Path(self.fk_python).exists():
-            if self._fk is None:
-                self.note = "five-bar not closed (no bam_cad_descriptions venv): its passive hinges are not drawn moving"
-            return
-        worker = Path(__file__).with_name("adapters") / "bam_fb_v2_fk_stream.py"
-        self._fk = subprocess.Popen([str(self.fk_python), str(worker), repr(FIVE_BAR_OFFSETS[0]), repr(FIVE_BAR_OFFSETS[1])],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-                                    env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
-        ready = self._fk_reply(30.0)
-        self._fk_ok = bool(ready and ready.get("ready"))
-        self.note = "" if self._fk_ok else "five-bar FK worker did not start: passive hinges not drawn moving"
-
-    def _fk_reply(self, timeout_s: float) -> dict[str, Any] | None:
-        if self._fk is None or self._fk.stdout is None:
-            return None
-        selector = selectors.DefaultSelector()
-        selector.register(self._fk.stdout, selectors.EVENT_READ)
-        try:
-            if not selector.select(timeout_s):
-                return None
-            line = self._fk.stdout.readline()
-            return json.loads(line) if line else None
-        except (OSError, ValueError):
-            return None
-        finally:
-            selector.close()
 
     def close_hinges(self, joints: Mapping[str, float]) -> dict[str, float]:
-        if not self._fk_ok or J2 not in joints or C1 not in joints or self._fk is None or self._fk.stdin is None:
+        if J2 not in joints or C1 not in joints:
             return {}
         try:
-            self._fk.stdin.write(json.dumps({"j2": joints[J2], "c1": joints[C1]}) + "\n")
-            self._fk.stdin.flush()
-        except OSError:
-            self._fk_ok = False
+            return five_bar_hinges.passive_hinges(joints[J2], joints[C1]) or {}
+        except ImportError as error:  # no five_bar core on this machine: the hinges stay where they are, and the card says so
+            self.note = f"five-bar not closed ({error.name} not importable): its passive hinges are not drawn moving"
             return {}
-        reply = self._fk_reply(2.0) or {}
-        return dict(reply.get("q") or {})
 
     def draw(self, stream: Any, samples: Sequence[tuple[float, str, float, float | None]], latest: Mapping[str, float]) -> None:
         import rerun as rr
@@ -355,15 +318,7 @@ class ArmDrawer:
                        joint.compute_transform(float(values[joint.name]), clamp=False))
 
     def close(self) -> None:
-        if self._fk is not None:
-            with contextlib.suppress(OSError):
-                if self._fk.stdin is not None:
-                    self._fk.stdin.close()
-            try:
-                self._fk.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                self._fk.kill()
-            self._fk = None
+        pass
 
 
 # ── the mind publisher (used live and in replay) ─────────────────────────────────────────────────────────────────────────

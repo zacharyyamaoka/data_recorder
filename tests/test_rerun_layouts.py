@@ -83,7 +83,7 @@ def feed_entities(body: rerun_layouts.BodyParts, trees: dict) -> set[str]:
         outlet.lane(rerun_layouts.system_lane(service), "running", now)
     outlet.note(rerun_layouts.LAUNCHED_NOTE, "x", now)
     mind_feed.draw_system(stream, cell_state.system_graph(None, discovery(now), {}, now=now), now)
-    arm = mind_feed.ArmDrawer(body, None, fk_python=None)
+    arm = mind_feed.ArmDrawer(body, None)
     arm.draw(stream, [(now, joint, 0.1, 0.01) for joint in JOINT_LABELS], {joint: 0.1 for joint in JOINT_LABELS})
     stream.entities.add(rerun_layouts.WORLD_ROOT)  # ArmDrawer.start_stream draws the URDF under it (needs a real stream)
     return outlet.entities | stream.entities
