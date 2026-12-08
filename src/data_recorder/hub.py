@@ -21,6 +21,8 @@ Verbs are plain functions over those values:
     upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key, and Foxglove
                                               asked what it already holds), retried on 429/5xx with backoff (no batch endpoint)
     note_upload(device, key, bytes)           the ledger's one CONFIRMED-upload row; "staged" (Foxlet's outbox) never counts
+    staged_keys / expired_staged_keys         files waiting on Foxlet, and those whose wait ran out (staged again next sync)
+    ledger_status(device)                     the one line `hub status` prints about the ledger
     ledger_budget(base)                       the Budget less what the ledgers say is already up (stored, this month)
     device_properties(hub, wanted)            only the keys the org defined as device custom properties
     devices(hub) / ensure_device(hub, name)   GET/POST /v1/devices (ensure is idempotent)
@@ -417,11 +419,49 @@ def done_keys(device: str, directory: Path | None = None) -> frozenset[str]:
     return frozenset(row["key"] for row in ledger(device, directory) if row.get("key") and row.get("kind") in CONFIRMED_KINDS)
 
 
-def staged_keys(device: str, directory: Path | None = None) -> frozenset[str]:
-    """Keys handed to Foxlet and not (yet) confirmed uploaded."""
+# WHY a staged row expires (2026-12-08): nothing here learns that Foxlet uploaded a file (that needs Foxlet's import status
+# or a per-file coverage check, worth building only once Foxlet is adopted), so a "staged" row used to hold its file back
+# from every later Foxlet sync for good. A day is far longer than Foxlet takes with a file it can upload; after it the
+# file is handed over again: the hard link is idempotent and Foxglove dedupes an upload by its key.
+STAGED_EXPIRY_S = 24 * 3600.0
+
+
+def _staged(device: str, directory: Path | None, now: float | None) -> tuple[frozenset[str], frozenset[str]]:
+    """(waiting, expired) keys handed to Foxlet and never confirmed, by the age of each key's NEWEST staged row."""
+    now = time.time() if now is None else now
+    newest: dict[str, float] = {}
+    for row in ledger(device, directory):
+        if row.get("key") and row.get("kind") == "staged":
+            # a row without its wall time cannot be aged: it counts as expired, so its file is offered again, not held
+            newest[row["key"]] = max(newest.get(row["key"], float("-inf")), float(row.get("wall") or float("-inf")))
+    done = done_keys(device, directory)
+    waiting = {key for key, wall in newest.items() if key not in done and now - wall < STAGED_EXPIRY_S}
+    return frozenset(waiting), frozenset(set(newest) - done - waiting)
+
+
+def staged_keys(device: str, directory: Path | None = None, now: float | None = None) -> frozenset[str]:
+    """Keys handed to Foxlet in the last STAGED_EXPIRY_S and not (yet) confirmed uploaded: what a Foxlet sync holds back."""
+    return _staged(device, directory, now)[0]
+
+
+def expired_staged_keys(device: str, directory: Path | None = None, now: float | None = None) -> frozenset[str]:
+    """Keys handed to Foxlet over STAGED_EXPIRY_S ago and never confirmed: the next Foxlet sync stages them again."""
+    return _staged(device, directory, now)[1]
+
+
+def ledger_status(device: str, directory: Path | None = None, now: float | None = None) -> str:
+    """The one line `hub status` prints about this machine's ledger: files waiting on Foxlet, files whose wait expired,
+    confirmed uploads and their bytes, events posted. Files are counted once however often they were staged."""
     rows = ledger(device, directory)
-    staged = {row["key"] for row in rows if row.get("key") and row.get("kind") == "staged"}
-    return frozenset(staged - done_keys(device, directory))
+    waiting, expired = _staged(device, directory, now)
+    uploads = [row for row in rows if row.get("kind") == "upload"]
+    events = sum(row.get("kind") == "event" for row in rows)
+    sent = sum(int(row.get("bytes") or 0) for row in uploads)
+    hours = STAGED_EXPIRY_S / 3600
+    late = (f" + {len(expired)} more expired (staged over {hours:g} h ago, never confirmed: the next Foxlet sync stages "
+            f"{'it' if len(expired) == 1 else 'them'} again)") if expired else ""
+    return (f"device {device}: ledger {ledger_path(device, directory)}: {len(waiting)} staged for Foxlet, not confirmed{late}, "
+            f"{len(uploads)} uploaded ({sent / 1e9:.2f} GB), {events} event{'' if events == 1 else 's'} posted")
 
 
 def _note(device: str, row: Mapping[str, Any], directory: Path | None = None) -> None:
