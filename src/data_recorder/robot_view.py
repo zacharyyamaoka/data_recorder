@@ -122,12 +122,14 @@ def plan(robot: str, *, live: bool | None = None, at: str | None = None, run: st
         # WHY a session's end: its plots look back 4 min (the whole ~2 min session) and its last look's frame is on screen
         cursor = item.end if item.kind == "session" else item.start
     elif last_fault:
-        item = catalog.last_fault(robot, specs)
+        # WHY the listed entry: a box dump and the workstation's copy of it are one fault; the header says the box's own
+        # reason and when the BOX dumped (the copy is written 13 s later), and the window spans both rings
+        item = catalog.last_fault_listed(robot, specs)
         if item is None:
             raise LookupError(f"{robot}: no fault dump in the catalog")
         start, end, focus = item.start - FAULT_PAD_S, item.end + FAULT_PAD_S, (item.start, item.end)
-        mode, title = "last-fault", f"last fault: {item.label} ({iso(item.end)})"
-        cursor = item.end - AFTERMATH_S
+        mode, title = "last-fault", fault_title(item)
+        cursor = float(item.extra.get("written", item.end)) - AFTERMATH_S
     elif between:
         start, end = parse_time(between[0], now), parse_time(between[1], now)
         focus, mode, title = (start, end), "between", f"{iso(start)} -> {iso(end)}"
@@ -142,6 +144,39 @@ def plan(robot: str, *, live: bool | None = None, at: str | None = None, run: st
         cursor = None if endpoint else end
     items = catalog.timeline(robot, start, end, specs=specs, runs=runs) if history else []
     return ViewPlan(robot, mode, start, end, focus, tuple(items), endpoint, f"{robot} · {title}", cursor)
+
+
+def is_real_fault(item: Item) -> bool | None:
+    """The catalog's verdict on a dump: True a fault (a board's fault code, a trip, a coded ERROR), False not one (an
+    operator pause, an empty streak, a dump somebody asked for), None flagged but its cause is not recorded here. An item
+    from before the flag existed falls back to what its recorder flagged."""
+    return item.extra.get("real_fault", bool(item.extra.get("fault")))
+
+
+def dump_words(item: Item) -> str:
+    """What a dump is called in a lane or a listing. Only a real fault is a "fault dump": the box dumps its ring on every
+    operator PAUSE too, flagged the same way, and calling those faults buried the real ones."""
+    return {True: "fault dump", False: "dump", None: "dump (cause not recorded here)"}[is_real_fault(item)]
+
+
+def fault_title(item: Item) -> str:
+    """The --last-fault header: the reason, and when the dump was written (a box dump pair: when the BOX wrote its own).
+    When the catalog holds no real fault it says so, and names what it is showing instead."""
+    pair = bool(item.extra.get("files"))
+    reason = item.label.removesuffix(" (box ring + workstation ring)")
+    written = iso(float(item.extra.get("written", item.end)))
+    when = f"the box dumped at {written}; box ring + workstation ring" if pair else f"dumped at {written}"
+    real = is_real_fault(item)
+    if real is True:
+        return f"last fault: {reason} ({when})"
+    if real is None:
+        return f"no known fault in the catalog; newest flagged dump, cause not recorded here: {reason} ({when})"
+    return f"no real fault in the catalog; newest flagged dump: {reason} ({when})"
+
+
+def _short(text: str, limit: int) -> str:
+    """`text`, or its first `limit` characters and an ellipsis (a cut is shown, never silent)."""
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 # ---------------------------------------------------------------- the live recording's id
@@ -226,7 +261,7 @@ def write_overlay(view: ViewPlan, path: Path, *, cache: Path | None = None) -> P
             stream.log("/stage/run", rr.StateChange(state="no run"))
         elif item.kind == "dump":
             at(item.start)
-            stream.log("/stage/dump", rr.StateChange(state=("fault dump: " if item.extra.get("fault") else "dump: ") + item.label[:60]))
+            stream.log("/stage/dump", rr.StateChange(state=f"{dump_words(item)}: {_short(item.label, 60)}"))
             at(item.end)
             stream.log("/stage/dump", rr.StateChange(state="no dump"))
     for moment in catalog.events(view.robot, view.start, view.end, items=view.items):
@@ -985,18 +1020,28 @@ def describe(view: ViewPlan, moments: bool = True) -> str:
                 gates = _gates(catalog.spec(view.robot))
                 text = control_cycle.describe(item.id, control_cycle.session_record(item.path, gates), gates)
                 lines += ["  control " + text.splitlines()[0], *("  " + line for line in text.splitlines()[1:])]
-    for item in view.items:
+    # WHY folded here and nowhere a file is loaded: a box dump and the workstation's copy of it are one event, so a
+    # listing shows one row; `view.items` keeps both, because the viewer and the hub read each ring's file
+    for item in catalog.fold_box_dump_pairs(view.items):
         size = f"{item.extra['bytes'] / 2**20:.0f} MB" if item.extra.get("bytes") else ""
-        lines.append(f"  {item.kind:8} {iso(item.start)} -> {iso(item.end)[11:]}  {item.label[:90]}  {size}".rstrip())
+        lines.append(f"  {item.kind:8} {iso(item.start)} -> {iso(item.end)[11:]}  {_short(item.label, 110)}  {size}".rstrip())
     if moments:
-        found = catalog.events(view.robot, view.start, view.end, items=view.items)
-        if found:
-            lines.append(f"  moments ({len(found)}):")
-            for moment in found[:40]:
-                lines.append(f"    {iso(moment.t)}  {moment.level:5}  {moment.text[:160]}")
-            if len(found) > 40:
-                lines.append(f"    ... {len(found) - 40} more (--json for all)")
+        happened = catalog.events(view.robot, view.start, view.end, items=view.items)
+        if happened:
+            lines.append(f"  moments ({len(happened)}):")
+            for moment in happened[:40]:
+                lines.append(f"    {iso(moment.t)}  {moment.level:5}  {_short(moment.text, 160)}")
+            if len(happened) > 40:
+                lines.append(f"    ... {len(happened) - 40} more (--json for all)")
     return "\n".join(lines)
+
+
+def found(view: ViewPlan) -> dict[str, Any]:
+    """`--find --json`: the window, its items as a listing shows them (a box dump pair is ONE item holding both files in
+    `extra["files"]`) and its moments."""
+    return {"robot": view.robot, "start": view.start, "end": view.end, "live": view.live.url if view.live else None,
+            "items": [item.as_json() for item in catalog.fold_box_dump_pairs(view.items)],
+            "moments": [dataclasses.asdict(m) for m in catalog.events(view.robot, view.start, view.end, items=view.items)]}
 
 
 def describe_robots(summaries: Sequence[catalog.RobotSummary]) -> str:
@@ -1006,7 +1051,9 @@ def describe_robots(summaries: Sequence[catalog.RobotSummary]) -> str:
         live = f"LIVE {summary.live.url}" if summary.live else "not live"
         lines.append(f"{summary.id:28} {live:44} {iso(summary.first)} -> {iso(summary.last)}  {counts}")
         if summary.last_fault:
-            lines.append(f"{'':28} last fault {iso(summary.last_fault.end)}: {summary.last_fault.label[:80]}")
+            head = {True: "last fault", False: "newest flagged dump (not a fault)",
+                    None: "newest flagged dump (cause not recorded here)"}[is_real_fault(summary.last_fault)]
+            lines.append(f"{'':28} {head} {iso(summary.last_fault.end)}: {_short(summary.last_fault.label, 80)}")
     return "\n".join(lines)
 
 
@@ -1126,8 +1173,9 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
             outcomes[PLANNING_END] = len(plan_ends)
         # WHY every row or a counted remainder: the rows must sum to the headline (2026-12-08 they showed 18 of 19)
         ranked = outcomes.most_common()
+        said = {code: words for item in items for code, words in (item.extra.get("failure_said") or {}).items()}
         for outcome, count in ranked[:OUTCOME_ROWS]:
-            lines.append(f"    {count:5d}  {_outcome_words(outcome)}")
+            lines.append(f"    {count:5d}  {_outcome_words(outcome, said)}")
         if ranked[OUTCOME_ROWS:]:
             lines.append(f"    {sum(count for _o, count in ranked[OUTCOME_ROWS:]):5d}  ended {len(ranked) - OUTCOME_ROWS} other ways, each rarer than the rows above")
         rcs = Counter("unknown" if item.extra.get("rc") is None else str(item.extra.get("rc")) for item in items)
@@ -1274,9 +1322,11 @@ def _last_ten_minutes(robot_spec: catalog.RobotSpec, items: Sequence[Item], now:
     plan_ends = [end for end in plan_ends if end.end >= start]
     attempts = held = 0
     reasons: Counter[tuple[str, str]] = Counter()
+    said: dict[str, str] = {}  # an attempt failure's code -> the box's own words for it
     for item in active:
         tried, kept = _window_attempts(item, start, now)
         attempts, held = attempts + tried, held + kept
+        said.update(item.extra.get("failure_said") or {})
         for code, count in (item.extra.get("refusals") or {}).items():
             reasons[(code, "looks")] += count
         for code, count in (item.extra.get("failures") or {}).items():
@@ -1284,7 +1334,8 @@ def _last_ten_minutes(robot_spec: catalog.RobotSpec, items: Sequence[Item], now:
     for end in plan_ends:
         reasons[(end.reason, "sessions ended at planning")] += 1
     ranked = sorted(reasons.items(), key=lambda row: (-row[1], row[0]))[:NOW_REASONS]
-    rows = [f"{count} x {box_sessions.reason_words(code)}  [{code}] ({unit})" for (code, unit), count in ranked]
+    rows = [f"{count} x {box_sessions.failure_words(code, said.get(code)) if unit == 'attempts' else box_sessions.reason_words(code)}"
+            f"  [{code}] ({unit})" for (code, unit), count in ranked]
     return f"{len(active) + len(plan_ends)} sessions, {attempts} attempts, {held} held", rows
 
 
@@ -1360,9 +1411,17 @@ def now_screen(robot: str, *, now: float | None = None, status: dict[str, Any] |
     if status is not None and arm:
         phase = str(arm.get("phase") or arm.get("mode") or "?")
         since = _number(live.get("phase_since")) if live.get("phase") == phase else None
-        if since is None:  # the pulled arm log has the line that opened this phase
-            since = next((line.t for line in reversed(arm_log) if line.text == phase), None)
-        held_for = f"for {_age_s(max(0.0, now - since))}" if since is not None else f"for how long: {NOT_REPORTED}"
+        if since is not None:
+            held_for = f"for {_age_s(max(0.0, now - since))}"
+        else:  # the box recorder does not time this phase: the pulled arm log may hold the line that opened it
+            opened, after = _phase_start(arm_log, phase)
+            if opened is not None:
+                held_for = f"for {_age_s(max(0.0, now - opened))} by the pulled arm log"
+            elif after is not None:
+                held_for = (f"began after {_clock(after)} (under {_ago(now - after)}); its own line is not in the pulled arm log yet, "
+                            f"only an older identical phase")
+            else:
+                held_for = f"for how long: {NOT_REPORTED}"
         lines.append(_fact("Phase", f"{phase}, {held_for}", arm_age, STATUS_FRESH_S, "box heartbeat", bool(arm.get("stale"))))
         why = str(arm.get("why") or "").strip()
         lines.append(_fact("Why", why or "not stated by the box", arm_age, STATUS_FRESH_S, "the box's own words", bool(arm.get("stale"))))
@@ -1474,6 +1533,28 @@ def now_screen(robot: str, *, now: float | None = None, status: dict[str, Any] |
     return "\n".join(lines)
 
 
+def _phase_start(arm_log: Sequence[Any], phase: str) -> tuple[float | None, float | None]:
+    """When the phase the heartbeat names began, read from the pulled arm log (time order): (start, None) when the log
+    ENDS on that phase (the first line of its closing run: a hold logged twice 40 s apart is one hold); (None, t of the
+    newest pulled line) when the log only holds an OLDER identical phase and has moved on since; (None, None) when the
+    log never names it.
+
+    WHY not just the newest line with the same text: after PAUSE -> a session -> PAUSE with the second PAUSE not pulled
+    yet, that line is the earlier hold, and its age was printed as this one's (2026-12-08)."""
+    if not arm_log:
+        return None, None
+    if arm_log[-1].text == phase:
+        opened = arm_log[-1].t
+        for line in reversed(arm_log):
+            if line.text != phase:
+                break
+            opened = line.t
+        return opened, None
+    if any(line.text == phase for line in arm_log):
+        return None, arm_log[-1].t
+    return None, None
+
+
 def _gates(robot_spec: catalog.RobotSpec) -> Any:
     from data_recorder.config import ConfigError, ControlCycleConfig, load_config
 
@@ -1512,8 +1593,9 @@ def control_lines(robot_spec: catalog.RobotSpec, items: Sequence[Item], worst: i
     return lines
 
 
-def _outcome_words(outcome: str) -> str:
-    """`nothing admissible (TOO_WIDE)` -> `nothing admissible to pick: item wider than the open jaws  [pick.nothing_admissible: TOO_WIDE]`."""
+def _outcome_words(outcome: str, said: Mapping[str, str] | None = None) -> str:
+    """`nothing admissible (TOO_WIDE)` -> `nothing admissible to pick: item wider than the open jaws  [pick.nothing_admissible: TOO_WIDE]`.
+    `said`: each attempt failure code's own words from the box, for a failure nobody has given a phrase."""
     from data_recorder import box_sessions
 
     match = re.match(r"nothing admissible \((\w+)\)", outcome)
@@ -1521,7 +1603,8 @@ def _outcome_words(outcome: str) -> str:
         return f"nothing it could pick, mostly {box_sessions.reason_words(match.group(1))}  [pick.nothing_admissible: {match.group(1)}]"
     match = re.match(r"attempted, nothing held \((\w+)\)", outcome)
     if match:
-        return f"tried to pick, held nothing: mostly {box_sessions.reason_words(match.group(1))}  [pick.attempts: {match.group(1)}]"
+        return (f"tried to pick, held nothing: mostly {box_sessions.failure_words(match.group(1), (said or {}).get(match.group(1)))}"
+                f"  [pick.attempts: {match.group(1)}]")
     words = {"picked": "picked at least one item  [pick.attempts]", "attempted, nothing held": "tried to pick, held nothing  [pick.attempts]",
              "nothing seen": "saw no item  [pick.nothing_seen]", "running": "still running  [session.start]",
              PLANNING_END: "ended at planning: nothing admissible to plan  [look.nothing_admissible]"}
@@ -1662,10 +1745,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.find:
         if args.json:
-            print(json.dumps({"robot": view.robot, "start": view.start, "end": view.end, "live": view.live.url if view.live else None,
-                              "items": [item.as_json() for item in view.items],
-                              "moments": [dataclasses.asdict(m) for m in catalog.events(view.robot, view.start, view.end, items=view.items)]},
-                             indent=1, default=str))
+            print(json.dumps(found(view), indent=1, default=str))
         else:
             print(describe(view))
         return 0
