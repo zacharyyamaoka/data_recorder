@@ -2,7 +2,8 @@
 
 Zach, 2026-12-07 ("# Teleoperation"): "it is just data and then you can have different viewers, whether that is foxglove,
 rerun, viser, a customer's web dashboard, a phone ... It would be nice if multiple things can connect to the robot live at the
-same time". Teleop levels: start/stop the robot; control its end effector; move the camera around.
+same time". Teleop levels: start/stop the robot; control its end effector; move the camera around. Start/stop, joint jog
+and the claw drag (end effector) are proven on the simulated bam_fb_v2; the real arm stays view only.
 
 ## The shape
 
@@ -54,7 +55,20 @@ ws://127.0.0.1:8765 keep running unchanged beside it):
 env -u VIRTUAL_ENV uv run --directory /home/bam/bam_ws/src/dev/bam_live_viewer --no-sync python /home/bam/data_recorder/examples/teleop_viser.py --url ws://127.0.0.1:8765 --view-only --camera
 ```
 
-The whole proof (sim, then real), recorded into `reports/media/teleop-three-viewers-2026-12-07/`:
+The claw-drag proof (sim only: real pointer drags on the gizmo in Chrome on a private Xvfb display, asked vs actual claw in
+mm), recorded into `reports/media/teleop-three-viewers-2026-12-07/ee/`:
+
+```bash
+/home/bam/data_recorder/.venv/bin/python /home/bam/data_recorder/scripts/teleop_ee_proof.py
+```
+
+The claw IK's tests (bam_live_viewer venv, which has numpy and MuJoCo):
+
+```bash
+env -u VIRTUAL_ENV uv run --directory /home/bam/bam_ws/src/dev/bam_live_viewer --no-sync --with pytest python -m pytest /home/bam/data_recorder/tests/test_teleop_claw.py -q
+```
+
+The whole three-viewers proof (sim, then real), recorded into `reports/media/teleop-three-viewers-2026-12-07/`:
 
 ```bash
 /home/bam/data_recorder/.venv/bin/python /home/bam/data_recorder/scripts/teleop_proof.py sim --seconds 80
@@ -97,7 +111,7 @@ server restart; it never replays or invents what was missed. Wire facts it relie
 | `enable` | `source` | arms the robot; it starts holding where it is |
 | `stop` | `source` | always wins: drops every jog and target, holds where the robot is (a robot_msgs `hold`, never the board's driver-off `stop`: a five-bar arm would fall) |
 | `jog` | `source`, `joint`, `velocity` (rad/s) | moves one joint; expires 0.5 s after its last refresh (deadman) |
-| `joint_target` | `source`, `positions` {joint: rad}, optional `speed` (rad/s, default 45 deg/s) | ramps to the target, clamped to the joint's range from the robot's own model |
+| `joint_target` | `source`, `positions` {joint: rad, one or several}, optional `speed` (rad/s, default 45 deg/s), optional `follow` (bool), optional `claw_pose` {`position` [x, y, z] m, `wxyz`} | ramps to the target, clamped to the joint's range from the robot's own model; a `follow` target moving any joint more than the per-command limit (sim: 10 deg) is refused; `claw_pose` is recorded, never acted on |
 
 ```json
 {"source": "phone", "kind": "jog", "joint": "revolute_3", "velocity": 0.35}
@@ -106,10 +120,37 @@ server restart; it never replays or invents what was missed. Wire facts it relie
 Every accepted motion command is also written as the robot_msgs `JointCommand` it is (`velocity`, `position`, `hold`), with
 the drive's `max_effort` from the model, in the record's `joint_commands`.
 
-**ee_target (a claw pose) is not in the envelope.** The sim's robot side has no inverse kinematics for bam_fb_v2 (it lives in
-robot_reach / bam_cad_descriptions, outside the recorder's venv), so a pose command could only be faked. A client with an IK
-can solve the pose and send a `joint_target`. "Move the camera around" is each viewer's own camera (Rerun, Foxglove and
-Viser each orbit locally); the PTZ camera is not wired to this door.
+A dragged claw is ONE `joint_target` for the six arm joints (the claw joint revolute_5 is left alone); this one is a real
+send from the 2026-12-07 proof run:
+
+```json
+{"source": "viser-gui", "kind": "joint_target", "positions": {"revolute_3": -0.446, "revolute_6": 0.6751, "revolute_7": 1.2706, "revolute_11": 1.1013, "revolute_14": 1.8189, "revolute_17": 2.204}, "speed": 1.0472, "follow": true, "claw_pose": {"position": [-0.3038, 0.0746, -0.5372], "wxyz": [0.0011, 0.8665, 0.4992, 0.0019]}}
+```
+
+**There is no robot-side pose command (ee_target).** The sim's robot side has no inverse kinematics for bam_fb_v2; the
+cockpit solves the pose (the stock Viser pattern: gizmo -> IK -> joint targets) and sends joints. "Move the camera around" is
+each viewer's own camera (Rerun, Foxglove and Viser each orbit locally); the PTZ camera is not wired to this door.
+
+## The claw gizmo (examples/teleop_viser.py + examples/teleop_claw.py)
+
+* **IK: bam_ws `docs/robot_reach_bam_fb_v2/arm.py`** (robot_reach's five_bar_pan, the pick planner's maths, generalised to any
+  claw orientation, all 32 branches, the pan planner's admit rule), imported with `/home/bam/robot_reach/src` on the path,
+  never copied. `examples/teleop_claw.py` only picks the admitted branch nearest the arm's current setpoint and says in words
+  why a pose has none.
+* **Freedom: full 6-DoF** (position and orientation of the grasp centre, arm.py's tool frame: +Z the claw's approach, +Y
+  the moving finger's opening). Limits that bite while dragging: J1 (the pan) is admitted over [-90, 0] deg only, so the claw
+  reaches one side of the arm's plane; the wrist stops (W1 +-160, W2 / W3 +-166 deg) and the wrist self-collision rule cut many
+  orientations. "Lock claw orientation" turns the gizmo's rotation rings off.
+* **Hold-to-move:** a command goes out only while the gizmo is held AND /teleop/state says enabled, at most every 0.1 s and
+  only when the pose changed, plus once at release; an unreachable pose sends nothing and the panel says "unreachable: ..."
+  in words; on release and on Stop the gizmo snaps back to the claw's actual pose (forward kinematics of the measured joints);
+  with "Follow claw" on it rides the real claw while free.
+* **Robot side:** the arbiter refuses a `follow` target that would move any joint more than `--max-follow-step-deg` (default
+  10 deg) from its current setpoint, as `teleop.joint_target` accepted=false "step too large: ..." (same event + record as
+  every refusal, with the sender). An accepted follow target ramps at its speed (the cockpit asks 60 deg/s).
+* **Ground truth for the proof:** the sim publishes `/sim/claw`, the grasp centre where MuJoCo has it (wrist 3's body pose
+  in the physics x the IK's tool offset, `TOOL_IN_WRIST_BODY`, pinned by `tests/test_teleop_claw.py` against arm.py and against
+  MuJoCo on the sim's own MJCF), and `/teleop/claw_target` for every accepted asked pose; the sim's Rerun plots both in mm.
 
 ## The arbiter (teleop.Arbiter, robot side)
 

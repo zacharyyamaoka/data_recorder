@@ -173,3 +173,74 @@ def test_feed_documents_pass_the_viewers_own_validators_when_available():
     feed.offer("/servo/state", REAL_SERVO_STATE, 1796686557.2)
     schemas.validate_joint_state(feed.joint_state())
     schemas.validate_homed(feed.homed(), list(BAM_FB_V2_CAN))
+
+
+# ---------------------------------------------------------------- several joints in one command, and the follow step limit
+
+ARM = ("revolute_3", "revolute_6", "revolute_7", "revolute_11", "revolute_14", "revolute_17")
+ARM_HERE = dict.fromkeys(ARM, 0.0)
+
+
+def _arm_arbiter(**kwargs) -> teleop.Arbiter:
+    arbiter = teleop.Arbiter(ARM, max_follow_step=math.radians(10.0), **kwargs)
+    arbiter.setpoint = dict(ARM_HERE)
+    arbiter.handle({"source": "viser", "kind": "enable"}, 0.0, ARM_HERE)
+    arbiter.tick(0.0)
+    return arbiter
+
+
+def test_one_joint_target_carries_every_joint_of_a_solved_claw_pose_and_the_old_single_joint_form_still_works():
+    arbiter = _arm_arbiter()
+    solved = {joint: math.radians(5.0 + index) for index, joint in enumerate(ARM)}
+    document = {"source": "viser", "kind": "joint_target", "positions": solved, "speed": 1.0, "follow": True,
+                "claw_pose": {"position": [-0.35, -0.07, -0.53], "wxyz": [0.0, 1.0, 0.0, 0.0]}}
+    decision = arbiter.handle(document, 0.0, ARM_HERE)
+    assert decision.accepted and arbiter.goal == solved and len(decision.joint_commands) == 6
+    assert {command["joint"] for command in decision.joint_commands} == set(ARM)
+    arbiter.tick(1.0)
+    assert arbiter.setpoint == pytest.approx(solved)  # every joint arrived from the one command
+    fields = teleop.event_fields(decision, 7)
+    assert fields["follow"] is True and fields["claw_target_mm"] == "-350.0, -70.0, -530.0"
+    record = teleop.record(decision, document=document, client_id=7, enabled=True)
+    assert record["command"]["claw_pose"]["position"] == [-0.35, -0.07, -0.53]  # the asked pose is in the record, as sent
+    # the old one-joint form, no follow, no claw_pose: unchanged
+    old = arbiter.handle({"source": "fox-1", "kind": "joint_target", "positions": {"revolute_3": 0.2}, "speed": 0.5}, 1.0, ARM_HERE)
+    assert old.accepted and arbiter.goal == {"revolute_3": 0.2} and old.command.follow is False and old.command.claw_pose is None
+    assert "follow" not in teleop.event_fields(old, 1)
+
+
+def test_a_follow_step_over_the_limit_is_refused_logged_and_moves_nothing():
+    arbiter = _arm_arbiter()
+    small = {**ARM_HERE, "revolute_6": math.radians(9.0), "revolute_17": math.radians(-9.5)}
+    assert arbiter.handle({"source": "viser", "kind": "joint_target", "positions": small, "follow": True}, 0.0, ARM_HERE).accepted
+    arbiter.tick(1.0)
+    before = dict(arbiter.setpoint)
+    flip = {**small, "revolute_17": math.radians(-9.5 + 170.0)}  # a wrist branch flip: 170 deg in one command
+    decision = arbiter.handle({"source": "viser", "kind": "joint_target", "positions": flip, "follow": True}, 1.0, ARM_HERE)
+    assert not decision.accepted and decision.code == "teleop.joint_target"
+    assert "step too large" in decision.reason and "revolute_17" in decision.reason and "170.0 deg" in decision.reason
+    assert arbiter.goal == small  # the old goal stands
+    arbiter.tick(2.0)
+    assert arbiter.setpoint == before  # nothing moved
+    fields = teleop.event_fields(decision, 2)
+    assert fields["accepted"] is False and fields["source"] == "viser" and fields["follow"] is True
+    # measured against the setpoint, not the refused target: the same far target stays refused however often it is sent
+    assert not arbiter.handle({"source": "viser", "kind": "joint_target", "positions": flip, "follow": True}, 2.1, ARM_HERE).accepted
+    # a one-shot target (no follow) to the same place is NOT step-limited: it ramps at its speed, as before
+    assert arbiter.handle({"source": "viser", "kind": "joint_target", "positions": flip}, 2.2, ARM_HERE).accepted
+    # just under the limit passes
+    arbiter.goal.clear()
+    arbiter.setpoint = dict(ARM_HERE)
+    edge = {**ARM_HERE, "revolute_3": math.radians(9.99)}
+    assert arbiter.handle({"source": "viser", "kind": "joint_target", "positions": edge, "follow": True}, 3.0, ARM_HERE).accepted
+
+
+def test_follow_and_claw_pose_fields_are_checked_by_name():
+    arbiter = _arm_arbiter()
+    for bad, why in (({"follow": "yes"}, "follow must be true or false"), ({"claw_pose": [1, 2, 3]}, "claw_pose must be an object"),
+                     ({"claw_pose": {"position": [1, 2]}}, "claw_pose.position must be 3 numbers"),
+                     ({"claw_pose": {"position": [0, 0, math.nan]}}, "finite"),
+                     ({"claw_pose": {"position": [0, 0, 0], "wxyz": [1, 0, 0]}}, "claw_pose.wxyz must be 4 numbers")):
+        document = {"source": "viser", "kind": "joint_target", "positions": {"revolute_3": 0.1}, **bad}
+        decision = arbiter.handle(document, 0.0, ARM_HERE)
+        assert not decision.accepted and why in decision.reason, (bad, decision.reason)

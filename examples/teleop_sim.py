@@ -50,6 +50,22 @@ SERVO_COMMAND_TOPIC = "/servo/command"
 LOG_RATE_HZ = 50.0
 TICK_S = 0.02  # the arbiter's tick (50 Hz): setpoint updates to the plant
 TELEOP_STATE_EVERY_S = 0.1
+CLAW_TOPIC = "/sim/claw"  # the grasp centre where MuJoCo HAS it (ground truth for the claw-drag proof), base_link, m
+CLAW_TARGET_TOPIC = "/teleop/claw_target"  # what an accepted follow command asked for (its claw_pose), base_link, m
+# WHY 10 deg: a follow target is re-sent at ~10 Hz from a dragged gizmo, so one command is a small step; 10 deg per command
+# still lets the wrist follow a brisk drag (100 deg/s worth of commands, ramped at the target's speed) while an IK branch
+# flip or a wrist singularity (tens of degrees in one solve) is refused. Zach asked for a per-command clamp; the number is
+# this file's pick and a flag (--max-follow-step-deg), not a datasheet limit.
+MAX_FOLLOW_STEP_DEG = 10.0
+WRIST_BODY = "hard_stop_3"  # wrist 3's body in bam_fb_v2_bare.xml (its joint is revolute_17)
+# The grasp centre in WRIST_BODY's frame: arm.py's tool point (bam_ws docs/robot_reach_bam_fb_v2, the open claw's grasp
+# centre, the cockpit IK's tool) expressed in the sim MJCF's own wrist body. WHY a constant here: this file's venv has no
+# arm.py; tests/test_teleop_claw.py recomputes it from arm.py AND from MuJoCo on this MJCF (measured rigid to 3e-6 mm over 167
+# random poses, 2026-12-07) and fails if either drifts.
+TOOL_IN_WRIST_BODY = ((-1.0, 0.0, 0.0, -0.003914),
+                      (0.0, -0.350943, 0.936397, 0.148883),
+                      (0.0, 0.936397, 0.350943, 0.034998),
+                      (0.0, 0.0, 0.0, 1.0))
 
 
 # ================================================================ the producer: sim2real venv, inside the sandbox
@@ -85,6 +101,14 @@ def produce_teleop(seconds: float, *, out: TextIO = sys.stdout, model: Path = MO
         if mj_model.jnt_actfrclimited[index]:
             max_effort[joint] = float(mj_model.jnt_actfrcrange[index][1])
     setpoint = interface.read().position.copy()
+    backend = getattr(interface, "backend", None)
+    claw_from = None  # (MjData, base body id, wrist body id) when the backend is MuJoCo's: the claw's ground-truth pose
+    if hasattr(backend, "model") and hasattr(backend, "data"):
+        base_id = mujoco.mj_name2id(backend.model, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+        wrist_id = mujoco.mj_name2id(backend.model, mujoco.mjtObj.mjOBJ_BODY, WRIST_BODY)
+        if base_id >= 0 and wrist_id >= 0:
+            claw_from = (backend.data, base_id, wrist_id)
+    tool = np.array(TOOL_IN_WRIST_BODY)
     _emit(out, {"kind": "hello", "t": time.time(), "robot": ROBOT, "backend": BACKEND, "joints": list(JOINTS), "period_s": period,
                 "sandboxed": os.environ.get("BAM_LANE_NO_DEVICES") == "1", "model": str(model), "limits": limits,
                 "max_effort": max_effort, "start": setpoint.tolist()})
@@ -125,6 +149,14 @@ def produce_teleop(seconds: float, *, out: TextIO = sys.stdout, model: Path = MO
                 _emit(out, {"kind": "command", "t": wall, "name": list(JOINTS), "position": setpoint.tolist()})
                 _emit(out, {"kind": "state", "t": wall, "name": list(state.name), "position": state.position.tolist(),
                             "velocity": state.velocity.tolist(), "effort": state.effort.tolist()})
+                if claw_from is not None:
+                    data, base_id, wrist_id = claw_from
+                    base_rotation = data.xmat[base_id].reshape(3, 3)
+                    wrist = np.eye(4)
+                    wrist[:3, :3] = base_rotation.T @ data.xmat[wrist_id].reshape(3, 3)
+                    wrist[:3, 3] = base_rotation.T @ (data.xpos[wrist_id] - data.xpos[base_id])
+                    claw = wrist @ tool
+                    _emit(out, {"kind": "claw", "t": wall, "position": claw[:3, 3].tolist(), "rotation": claw[:3, :3].ravel().tolist()})
             ahead = step * period - (time.monotonic() - wall_start)
             if ahead > 0:
                 time.sleep(ahead)
@@ -166,7 +198,8 @@ def joint_state(row: Mapping[str, Any]) -> dict[str, Any]:
 # What the Rerun view keeps of each topic. WHY a filter: the live sink logs every JSON leaf as its own entity (7 joints x 6
 # arrays at 50 Hz = ~2000 entities/s), and the Rerun WEB viewer crashed its tab after ~5 min of that (measured 2026-12-07,
 # Chrome "Aw, Snap! 9"). People read degrees: the rad copies, efforts and the plant's command stay in the MCAP and on Foxglove.
-RERUN_KEEP: dict[str, tuple[str, ...]] = {STATE_TOPIC: ("position_deg",), SERVO_COMMAND_TOPIC: ()}
+RERUN_KEEP: dict[str, tuple[str, ...]] = {STATE_TOPIC: ("position_deg",), SERVO_COMMAND_TOPIC: (), CLAW_TOPIC: ("position_mm",),
+                                          CLAW_TARGET_TOPIC: ("position_mm",)}
 
 
 class RerunView:
@@ -188,6 +221,13 @@ class RerunView:
         self.inner.close()
 
 
+CLAW_SCHEMA = {"title": "data_recorder/SimClaw", "type": "object",
+               "properties": {"position": {"type": "array"}, "position_mm": {"type": "array"}, "rotation": {"type": "array"}}}
+CLAW_TARGET_SCHEMA = {"title": "data_recorder/ClawTarget", "type": "object",
+                      "properties": {"source": {"type": "string"}, "position": {"type": "array"}, "position_mm": {"type": "array"},
+                                     "wxyz": {"type": "array"}}}
+
+
 def send_blueprint(stream: Any) -> None:
     """The sim's Rerun layout: joints (deg) and the arbiter's setpoint over time, who-commanded-what as a log."""
     import rerun.blueprint as rrb
@@ -196,13 +236,15 @@ def send_blueprint(stream: Any) -> None:
         rrb.Vertical(
             rrb.Horizontal(rrb.TimeSeriesView(origin="/servo/state/position_deg", name="joint angles (deg): 0=J1 revolute_3 ... 6=claw"),
                            rrb.TimeSeriesView(origin="/teleop/state/setpoint_deg", name="arbiter setpoint (deg)")),
-            rrb.Horizontal(rrb.TextLogView(origin="/log", name="events: teleop.<kind> (who, accepted, why)"),
-                           rrb.TimeSeriesView(origin="/teleop/state/enabled", name="enabled")),
-            row_shares=[3, 2]),
+            rrb.Horizontal(rrb.TimeSeriesView(origin="/", contents=[f"{CLAW_TOPIC}/position_mm/**", f"{CLAW_TARGET_TOPIC}/position_mm/**"],
+                                              name="claw: asked (claw_target) vs actual (sim/claw), mm, base_link x y z"),
+                           rrb.TextLogView(origin="/log", name="events: teleop.<kind> (who, accepted, why)")),
+            row_shares=[1, 1]),
         collapse_panels=True))
 
 
-def serve(seconds: float, *, root: Path | None, status_file: Path | None, announce: TextIO = sys.stderr) -> int:
+def serve(seconds: float, *, root: Path | None, status_file: Path | None, announce: TextIO = sys.stderr,
+          max_follow_step_deg: float = MAX_FOLLOW_STEP_DEG) -> int:
     from data_recorder import runs, teleop
     from data_recorder.live import Background, FoxgloveLive, RerunLive
     from data_recorder.sinks import JOINT_STATE_SCHEMA
@@ -243,7 +285,8 @@ def serve(seconds: float, *, root: Path | None, status_file: Path | None, announ
             if not hello or hello.get("kind") != "hello":
                 raise RuntimeError(f"the sim did not start (got {hello!r}); is the sim2real venv at {SIM_PYTHON}?")
             limits = {joint: tuple(pair) for joint, pair in hello["limits"].items()}
-            arbiter = teleop.Arbiter(JOINTS, limits=limits, max_effort=hello["max_effort"])
+            arbiter = teleop.Arbiter(JOINTS, limits=limits, max_effort=hello["max_effort"],
+                                     max_follow_step=math.radians(max_follow_step_deg))
             measured = dict(zip(JOINTS, hello["start"]))
             arbiter.setpoint = dict(measured)
             run.event("sim.start", t=float(hello["t"]), robot=ROBOT, backend=BACKEND, model=Path(hello["model"]).name,
@@ -276,6 +319,10 @@ def serve(seconds: float, *, root: Path | None, status_file: Path | None, announ
                                                       "position": row["position"],
                                                       "position_deg": [math.degrees(v) for v in row["position"]]},
                                 t=float(row["t"]), schema=JOINT_STATE_SCHEMA)
+                    elif row["kind"] == "claw":
+                        run.log(CLAW_TOPIC, {"header": {"stamp": float(row["t"])}, "position": row["position"],
+                                             "position_mm": [1000.0 * v for v in row["position"]], "rotation": row["rotation"]},
+                                t=float(row["t"]), schema=CLAW_SCHEMA)
                 while True:  # the clients' commands
                     try:
                         topic, document, client = inbox.get_nowait()
@@ -291,6 +338,11 @@ def serve(seconds: float, *, root: Path | None, status_file: Path | None, announ
                     run.event(decision.code, t=now, **teleop.event_fields(decision, client))
                     run.log(teleop.COMMAND_TOPIC, teleop.record(decision, document=document, client_id=client,
                                                                 enabled=arbiter.enabled), t=now, schema=teleop.RECORD_SCHEMA)
+                    asked = decision.command.claw_pose if decision.accepted and decision.command is not None else None
+                    if asked and "position" in asked:
+                        run.log(CLAW_TARGET_TOPIC, {"source": decision.command.source, "position": list(asked["position"]),
+                                                    "position_mm": [1000.0 * v for v in asked["position"]],
+                                                    "wxyz": list(asked.get("wxyz", ()))}, t=now, schema=CLAW_TARGET_SCHEMA)
                 for expired in arbiter.tick(now):
                     counts["expired"] += 1
                     run.event(expired.code, t=now, **teleop.event_fields(expired, None))
@@ -330,10 +382,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seconds", type=float, default=0.0, help="sim seconds to run (0 = until Ctrl-C)")
     parser.add_argument("--root", type=Path, default=None, help="runs root (default $ROBOT_RUNS_ROOT or /archive/datasets/runs)")
     parser.add_argument("--status-file", type=Path, default=None, help="write the live URLs and pids here as JSON once up")
+    parser.add_argument("--max-follow-step-deg", type=float, default=MAX_FOLLOW_STEP_DEG,
+                        help="refuse a follow target that moves any joint more than this in one command (deg)")
     args = parser.parse_args(argv)
     if args.mode == "produce":
         return produce_teleop(args.seconds)
-    return serve(args.seconds, root=args.root, status_file=args.status_file)
+    return serve(args.seconds, root=args.root, status_file=args.status_file, max_follow_step_deg=args.max_follow_step_deg)
 
 
 if __name__ == "__main__":

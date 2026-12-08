@@ -10,6 +10,8 @@ The envelope (JSON; SI on the wire: rad, rad/s):
     {"source": "phone",  "kind": "stop"}
     {"source": "viser",  "kind": "jog", "joint": "revolute_3", "velocity": 0.35}          # refresh within DEADMAN_S
     {"source": "fox-1",  "kind": "joint_target", "positions": {"revolute_3": 0.2}, "speed": 0.5}
+    {"source": "viser",  "kind": "joint_target", "positions": {"revolute_3": -0.1, "revolute_6": 0.6, ...}, "speed": 1.0,
+     "follow": true, "claw_pose": {"position": [-0.35, -0.07, -0.53], "wxyz": [0, 1, 0, 0]}}             # a dragged claw
 
 `source` says who sent it (free text; the server also stamps the WebSocket client id). Each accepted motion command is also
 written as the robot_msgs `JointCommand` it is (mode velocity / position / hold), so the record speaks the house types.
@@ -25,10 +27,19 @@ The arbiter's rules (WHY each is the standard one):
 * deadman: a jog expires DEADMAN_S after its last refresh (the cmd_vel timeout rule): a client that crashes, loses its
   link or its person lets go stops the joint within half a second, without anyone sending stop.
 * positions are clamped to the robot's own joint range (`limits`, read from its model, never picked here).
+* a `follow` target (a hold-to-move stream: the cockpit's dragged claw, re-solved to joints at ~10 Hz) is refused when any
+  joint would move more than `max_follow_step` from the current setpoint in that one command ("step too large", logged like
+  every refusal). WHY: a streamed target is a small step by construction; a big one is an IK branch flip, a wrist passing a
+  singularity or a dragged-away gizmo, and those must not become a fast sweep. A one-shot joint_target (no `follow`) still
+  ramps at its speed from anywhere, as before.
 
-ee_target (a claw pose) is NOT in the envelope: the robot side of the sim has no inverse kinematics (bam_fb_v2's IK lives in
-robot_reach / bam_cad_descriptions, outside this venv), so a pose command could only be faked. A client that has an IK may
-solve it and send a joint_target.
+`joint_target` has always carried several joints (`positions` is {joint: rad}), so a solved claw pose is ONE command; the
+additive fields are `follow` (bool) and `claw_pose` (what the sender asked for: grasp centre `position` m and `wxyz` in the
+robot's base frame; the robot never acts on it, it is recorded so every viewer can plot asked vs actual).
+
+ee_target (a claw pose to be solved robot-side) is NOT in the envelope: the robot side of the sim has no inverse kinematics
+(bam_fb_v2's IK lives in bam_ws docs/robot_reach_bam_fb_v2, outside this venv). The cockpit solves the pose (the stock Viser
+pattern: gizmo -> IK -> joint targets) and sends a `follow` joint_target carrying its `claw_pose` (examples/teleop_claw.py).
 """
 
 from __future__ import annotations
@@ -57,6 +68,10 @@ SCHEMA: dict[str, Any] = {
         "velocity": {"type": "number", "description": "jog: rad/s"},
         "positions": {"type": "object", "additionalProperties": {"type": "number"}, "description": "joint_target: joint -> rad"},
         "speed": {"type": "number", "description": "joint_target: rad/s (default 45 deg/s)"},
+        "follow": {"type": "boolean", "description": "joint_target: a hold-to-move stream (refused past the per-command step limit)"},
+        "claw_pose": {"type": "object", "description": "joint_target: what the sender asked for, recorded only: position (m), wxyz",
+                      "properties": {"position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                                     "wxyz": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}},
     },
 }
 
@@ -92,12 +107,30 @@ class Command:
     velocity: float | None = None
     positions: Mapping[str, float] = field(default_factory=dict)
     speed: float | None = None
+    follow: bool = False
+    claw_pose: Mapping[str, tuple[float, ...]] | None = None  # recorded only: {"position": (x, y, z) m, "wxyz": (...)}
 
 
 def _finite(value: Any, where: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
         raise CommandError(f"{where} must be a finite number, got {value!r}")
     return float(value)
+
+
+def _claw_pose(value: Any) -> dict[str, tuple[float, ...]] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise CommandError("claw_pose must be an object {position: [x, y, z] m, wxyz: [w, x, y, z]}")
+    out: dict[str, tuple[float, ...]] = {}
+    for key, size in (("position", 3), ("wxyz", 4)):
+        items = value.get(key)
+        if items is None and key == "wxyz":
+            continue
+        if not isinstance(items, (list, tuple)) or len(items) != size:
+            raise CommandError(f"claw_pose.{key} must be {size} numbers")
+        out[key] = tuple(_finite(item, f"claw_pose.{key}") for item in items)
+    return out
 
 
 def parse(document: Any, joints: tuple[str, ...] | list[str] | None = None) -> Command:
@@ -129,7 +162,11 @@ def parse(document: Any, joints: tuple[str, ...] | list[str] | None = None) -> C
         speed = None if speed is None else _finite(speed, "speed")
         if speed is not None and speed <= 0:
             raise CommandError("speed must be > 0")
-        return Command(source, kind, positions={str(j): _finite(v, f"positions.{j}") for j, v in positions.items()}, speed=speed)
+        follow = document.get("follow", False)
+        if not isinstance(follow, bool):
+            raise CommandError(f"follow must be true or false, got {follow!r}")
+        return Command(source, kind, positions={str(j): _finite(v, f"positions.{j}") for j, v in positions.items()}, speed=speed,
+                       follow=follow, claw_pose=_claw_pose(document.get("claw_pose")))
     return Command(source, kind)
 
 
@@ -158,8 +195,10 @@ class Arbiter:
     """
 
     def __init__(self, joints: tuple[str, ...] | list[str], *, limits: Mapping[str, tuple[float, float]] | None = None,
-                 max_effort: Mapping[str, float] | None = None, deadman_s: float = DEADMAN_S) -> None:
+                 max_effort: Mapping[str, float] | None = None, deadman_s: float = DEADMAN_S,
+                 max_follow_step: float | None = None) -> None:
         self.joints = tuple(joints)
+        self.max_follow_step = max_follow_step  # rad per follow command; None = no step check
         self.limits = dict(limits or {})
         self.max_effort = dict(max_effort or {})
         self.deadman_s = deadman_s
@@ -222,8 +261,18 @@ class Arbiter:
             return Decision(True, code, f"jog until {self.deadman_s:g} s after the last refresh", command,
                             (self._joint_command(command.joint, "velocity", velocity=command.velocity),))
         # joint_target
+        goal = {joint: self._clamp(joint, value) for joint, value in command.positions.items()}
+        if command.follow and self.max_follow_step is not None:
+            # WHY against the setpoint (what the robot is told now), not the old goal: a refused step must stay refused until
+            # the sender comes back near where the arm actually is, however many commands it sends meanwhile
+            over = {joint: abs(value - self.setpoint[joint]) for joint, value in goal.items()
+                    if joint in self.setpoint and abs(value - self.setpoint[joint]) > self.max_follow_step}
+            if over:
+                worst = max(over, key=over.get)
+                return Decision(False, code, f"step too large: {worst} would move {math.degrees(over[worst]):.1f} deg in one follow "
+                                f"command (limit {math.degrees(self.max_follow_step):.1f} deg); nothing moved", command)
         self.jogs.clear()
-        self.goal = {joint: self._clamp(joint, value) for joint, value in command.positions.items()}
+        self.goal = goal
         self.goal_speed = command.speed or DEFAULT_SPEED_RAD_S
         clamped = sorted(joint for joint, value in command.positions.items() if self.goal[joint] != value)
         self._wrote(command)
@@ -291,4 +340,8 @@ def event_fields(decision: Decision, client_id: int | None) -> dict[str, Any]:
         fields["velocity_deg_s"] = round(math.degrees(command.velocity), 3)
     if command is not None and command.positions:
         fields["target_deg"] = ", ".join(f"{joint}={math.degrees(value):+.1f}" for joint, value in command.positions.items())
+    if command is not None and command.follow:
+        fields["follow"] = True
+    if command is not None and command.claw_pose and "position" in command.claw_pose:
+        fields["claw_target_mm"] = ", ".join(f"{1000 * value:+.1f}" for value in command.claw_pose["position"])
     return fields
