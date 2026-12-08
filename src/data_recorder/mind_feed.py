@@ -977,8 +977,11 @@ class MindFeed:
             data, written_box = self.fetch_look(folder, name)
         except urllib.error.HTTPError as error:
             self._look_refused_until = time.monotonic() + LOOK_REFUSED_BACKOFF_S
-            return settle(f"look frames: the box's file server answered HTTP {error.code} for {folder}/looks/{name} "
-                          f"(a file it does not serve); not asking again for {_age_words(LOOK_REFUSED_BACKOFF_S)}", "looks_refused")
+            # WHY only 404 is "does not serve": a 403 or a 503 is the server refusing or failing, and its own code and
+            # reason are the fact. The back-off is the same: every refused GET bumps the box server's counter.
+            said = "HTTP 404 (a file it does not serve)" if error.code == 404 else f"HTTP {error.code} {error.reason}".rstrip()
+            return settle(f"look frames: the box's file server answered {said} for {folder}/looks/{name}; "
+                          f"not asking again for {_age_words(LOOK_REFUSED_BACKOFF_S)}", "looks_refused")
         except (OSError, ValueError) as error:  # the box did not answer: the next look is asked for as usual
             return settle(f"look frames: {name} not fetched ({type(error).__name__}: {error})", "looks_errors")
         now = time.time()
