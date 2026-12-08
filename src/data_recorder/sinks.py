@@ -830,6 +830,9 @@ class LowRateRunSink(Sink):
         # WHY kind "dev" and tier low: retention follows fidelity.tier, and a low-tier chunk is never retired (RUN_FOLDER.md)
         self._run = runs.record(f"lowrate {self.rig}", kind=self.kind, robot=self.robot, backend=self.backend, root=self.root,
                                 live=False, fidelity=LowTier(self.rate_hz), prethinned=True,
+                                # WHY the first record's clock when it is a wall time: the run belongs to the day its data
+                                # is from (a backfill, a lagging tap), not the day it was written; a sim's own t is not a date
+                                started=clock if clock >= runs.RELATIVE_BELOW_S else None,
                                 tags={"source": "data-recorder lowrate", "rig": self.rig,
                                       "image_every_s": f"{1.0 / self.image_rate_hz:g}" if self.image_rate_hz else "off"})
         self._run_start = clock
