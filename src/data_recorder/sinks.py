@@ -388,8 +388,10 @@ class LowRateSink(Sink):
         # WHY a long tick on THIS stream only: Rerun cuts a chunk per entity every batcher tick, and at the default 0.2 s a
         # 2 Hz tier never has two rows of one entity in a tick, so every row became its own ~2 KB chunk (330-720 MB an hour,
         # measured 2026-12-08). The live view, the ring and its dumps own other streams and keep the default.
-        # The cost: this file's tail trails by up to LOWRATE_FLUSH_S, and a kill -9 or power cut loses that tail
-        # (close() and rotation flush; the ring dump and the low-rate MCAP run are separate copies).
+        # The cost: this file's tail trails by up to LOWRATE_FLUSH_S, and a kill -9 or power cut loses that tail: at most
+        # one tick, but up to TWO in a segment's first minute (Rerun's first flush to disk comes two ticks after the stream
+        # opens; measured 2026-12-08). close() and rotation flush everything; the ring dump and the low-rate MCAP run are
+        # separate copies.
         batcher = rr.ChunkBatcherConfig.DEFAULT()
         batcher.flush_tick = LOWRATE_FLUSH_S
         self._writer = StreamWriter(_new_stream(self._segment, batcher))

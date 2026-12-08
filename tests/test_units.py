@@ -225,7 +225,8 @@ def test_lowrate_rotation_and_close_lose_no_row(tmp_path: Path):
 
 def test_a_killed_lowrate_recorder_loses_at_most_one_tick(tmp_path: Path):
     """kill -9 (or a power cut) loses what the batcher still holds: at most one tick of the low-rate log, never the file.
-    Measured with the tick set to 1 s: 20 rows/s for 3.5 s, then SIGKILL with no close()."""
+    Measured with the tick set to 1 s: 20 rows/s for 3.5 s, then SIGKILL with no close(). (Killed inside a segment's first
+    two ticks it loses up to two: Rerun's first flush to disk comes two ticks after the stream opens.)"""
     import os
     import subprocess
     import sys
