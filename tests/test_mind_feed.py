@@ -602,9 +602,12 @@ def test_tracking_rows_read_each_move_of_a_finished_cycle():
     assert ("hover settle.hold", "j1_deg") not in first_cycle  # a hold reports no J1 error: nothing is made up for it
     # each move sits at the moment IT ended (the record's own leg clock), not all at the cycle's end
     record = next(o.record for o in observations if o.record.get("cycle") == 1)
-    hover_end = record["wall_start"] + (record["legs"][0]["t1"] - record["plant_t_start_s"])
+    # (the plant clock is tied to unix time at the cycle's END: wall_end - plant_t_end_s is the same to 0.5 ms in all 10
+    # cycles of this session, 1796751777.238; wall_start - plant_t_start_s wanders by seconds)
+    assert {round(o.record["wall_end"] - o.record["plant_t_end_s"], 2) for o in observations if "legs" in o.record} == {1796751777.24}
+    hover_end = record["wall_end"] - (record["plant_t_end_s"] - record["legs"][0]["t1"])
     assert first_cycle[("park->hover", "max_mm")].wall == pytest.approx(hover_end)
-    assert first_cycle[("park->hover", "max_mm")].wall < first_cycle[("lift->park", "max_mm")].wall <= record["wall_end"]
+    assert record["wall_start"] < hover_end < first_cycle[("lift->park", "max_mm")].wall <= record["wall_end"]
     looks = [row for row in rows if row.move == "look" and row.quantity == "j1_deg"]
     assert len(looks) == 13 and looks[0].value == pytest.approx(0.32307795029709113)  # the 13 j1_tracking lines
 
@@ -627,7 +630,7 @@ def test_tracking_rows_are_drawn_as_series_at_their_own_time():
     observations = mind_feed.folder_observations(TODAY_FOLDER)
     rows = [row for o in observations for row in mind_state.tracking_rows(o)]
     stream = Captured()
-    mind_feed.TrackingDrawer().draw(stream, rows)
+    mind_feed.draw_tracking(stream, rows)
     timed = {entity: wall for entity, wall in stream.logged if wall is not None}
     assert "/tracking_errors/max_mm/park-_hover/real" in timed and "/tracking_errors/end_mm/lift-_park/real" in timed
     assert "/tracking_errors/j1_deg/look/real" in timed
@@ -771,6 +774,23 @@ def test_the_look_file_and_the_box_file_server_come_from_the_rig():
             mind_feed.look_url(config, folder, name)
 
 
+def test_the_ssh_way_to_a_look_frame_only_reads(tmp_path: Path):
+    """--looks-over-ssh (for a box whose file server does not serve looks/): one `cat` at the tail's priority, nothing else."""
+    config = mind_feed.FeedConfig(host="box", ssh_key=None)
+    argv = mind_feed.ssh_look_argv(config, "pick_loop_x_real_20261208T174137Z", "look_0003.jpg")
+    assert argv[0] == "ssh" and argv[-2] == "root@box"
+    from data_recorder.box_pull import BOX_RUNS  # the host path of the arm container's run folders
+
+    assert argv[-1] == f"exec nice -n 19 ionice -c3 cat {BOX_RUNS}/pick_loop_x_real_20261208T174137Z/looks/look_0003.jpg"
+    with pytest.raises(ValueError):
+        mind_feed.ssh_look_argv(config, "pick_loop_x", "look_1.jpg; reboot")
+    frame = tmp_path / "look_0003.jpg"
+    frame.write_bytes(JPEG)
+    assert mind_feed.ssh_look(["cat", str(frame)]) == (JPEG, None)  # no clock comes with it
+    with pytest.raises(OSError):
+        mind_feed.ssh_look(["cat", str(tmp_path / "missing.jpg")])
+
+
 # (4) the tree's rows as coded events
 
 
@@ -784,15 +804,21 @@ def test_tree_rows_become_step_events(bt_tree):
 
     events = [event for _, coded in tree_fixture(bt_tree, TODAY_FOLDER) for event in coded]
     codes = [code for code, *_ in events]
-    assert codes.count("pick.step.entered") == 21  # one per controller play that started
+    assert codes.count("pick.step.entered") == 21  # one per controller play that started: 10 ready, 10 pick, 1 place
     left = [(args["step"], args["result"]) for code, _, _, args in events if code == "pick.step.left"]
-    assert left.count(("ExecuteGraspMotion", "ok")) == 10 and left.count(("GoToReady", "ok")) == 11
+    assert left.count(("ExecuteGraspMotion", "ok")) == 10
+    # 9 ready plays on the pick path and the one after the loop said stop, which is WindDown's (derive_bt's rule)
+    assert left.count(("GoToReady", "ok")) == 9 and left.count(("WindDown", "ok")) == 1
+    # the place play: the tree description names no node for it, so the event keeps the play's name and invents no step
+    assert [args["play"].split("-")[0] for code, _, _, args in events if code == "pick.step.left" and args["step"] == ""] == ["place"]
     assert left.count(("DetectGrasps", "ok")) == 13 and left.count(("ChooseGrasp", "ok")) == 13  # each leaf call that returned
     decisions = [(level, args) for code, level, _, args in events if code == "pick.decision"]
     assert len(decisions) == 21 and all(args["result"] in ("fail", "pending", "success") for _, args in decisions)
     assert all(level == (logging.WARNING if args["result"] == "fail" else logging.INFO) for level, args in decisions)
-    assert codes[-2:] == ["pick.loop.stop", "pick.loop.finished"]
-    assert all(args.get("node_path") for code, _, _, args in events if code.startswith("pick.step."))  # where in the tree
+    # the loop says stop, winds down (the last decisions, a ready play), then says finished
+    assert codes.count("pick.loop.stop") == 1 and codes[-1] == "pick.loop.finished"
+    assert codes.index("pick.loop.stop") < len(codes) - 1
+    assert all(args.get("node_path") for code, _, _, args in events if code.startswith("pick.step.") and args["step"])  # where in the tree
 
 
 def test_a_failed_play_is_one_warning_event_that_names_its_node(bt_tree):
@@ -837,9 +863,8 @@ def test_no_tree_event_can_fire_a_dump_but_the_stock_failure_code_would(bt_tree)
 def test_a_line_is_published_once_as_its_coded_event_or_else_as_a_plain_line(bt_tree):
     out = Captured()
     steps = mind_state.TreeSteps(bt_tree)
-    tracking = mind_feed.TrackingDrawer()
     for observation in mind_feed.folder_observations(TODAY_FOLDER):
-        mind_feed.publish_line(out, out, observation, steps, tracking, run=TODAY_FOLDER.name)
+        mind_feed.publish_line(out, out, observation, steps, run=TODAY_FOLDER.name)
     assert len(out.coded) == 131  # every tree row of the session, once
     assert all(args["run"] == TODAY_FOLDER.name for _, _, _, args, _ in out.coded)
     assert len(out.plain) == 31 and all(text.startswith("mind: ") for _, text in out.plain)  # the attempts lines
@@ -850,7 +875,7 @@ def test_a_line_is_published_once_as_its_coded_event_or_else_as_a_plain_line(bt_
     out = Captured()
     steps = mind_state.TreeSteps(bt_tree)
     for observation in mind_feed.folder_observations(TODAY_FOLDER)[:20]:
-        mind_feed.publish_line(out, out, observation, steps, tracking, run=TODAY_FOLDER.name, coded=False)
+        mind_feed.publish_line(out, out, observation, steps, run=TODAY_FOLDER.name, coded=False)
     assert out.coded == [] and len(out.plain) == 20
 
 
@@ -865,7 +890,7 @@ def test_coded_events_leave_through_the_recorders_own_tap(bt_tree):
         door.settimeout(2.0)
         outlet = mind_feed.TapOutlet(door.getsockname()[1])
         observation, coded = next((o, c) for o, c in tree_fixture(bt_tree, TRIP_FOLDER) if o.record.get("event") == "aborted")
-        mind_feed.publish_line(outlet, None, observation, _Fixed(coded), mind_feed.TrackingDrawer(), run=TRIP_FOLDER.name)
+        mind_feed.publish_line(outlet, None, observation, _Fixed(coded), run=TRIP_FOLDER.name)
         message = json.loads(door.recvfrom(65535)[0])
         door.settimeout(0.2)
         with pytest.raises(TimeoutError):

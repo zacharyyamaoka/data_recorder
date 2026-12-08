@@ -4,6 +4,8 @@
     snapshot = derive_bt(tree, observations)                     # tree_events.jsonl lines  -> node statuses + "now"
     snapshot = derive_v1(observations)                           # attempts.jsonl -> the v1 cycle as a tree
     card = now_card(snapshot, now_wall=time.time(), feed_age_s=0.4)
+    rows = tracking_rows(observation)                            # a finished cycle's per-move tracking error (mm, deg)
+    events = TreeSteps(tree).events(observation)                 # a tree_events.jsonl line -> coded step events
 
 Two programs run on the box (`arm.program` in its /api/status):
 
@@ -22,11 +24,15 @@ is replayed over real run folders in tests/test_mind_feed.py. The shell (mind_fe
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+
+from data_recorder.triggers import bt_row_event  # WHY here: a pure adapter (stdlib only), it lives with the rules that read it
 
 IDLE, RUNNING, SUCCESS, FAILURE = "idle", "running", "success", "failure"
 STATUSES = (IDLE, RUNNING, SUCCESS, FAILURE)
@@ -315,6 +321,18 @@ def _parse_play(name: str) -> str:
     return name.split("-", 1)[0]
 
 
+def _find_node(index: _Index, lanes: Collection[str], name: str, stopping: bool) -> str | None:
+    """The node an event names: the first in tree order that answers to it, on the pick path unless the loop stops."""
+    candidates = [n.node_id for n in index.order if name in n.names() and n.node_id in lanes]
+    if not candidates:
+        return None
+    if stopping:
+        preferred = [c for c in candidates if index.under(c, ("WindDown",))]
+    else:
+        preferred = [c for c in candidates if not index.under(c, BT_OFF_PATH)]
+    return (preferred or candidates)[0]
+
+
 def derive_bt(tree: TreeNode, observations: Iterable[Observation], *, session: str = "") -> MindSnapshot:
     """PickLoopSequential's node statuses from tree_events.jsonl lines (the module doc's rules), in time order."""
     index = _Index(tree)
@@ -327,15 +345,7 @@ def derive_bt(tree: TreeNode, observations: Iterable[Observation], *, session: s
     cycle, reason, last_position = 0, "", -1
 
     def find(name: str) -> str | None:
-        """The node an event names: the first in tree order that answers to it, on the pick path unless the loop stops."""
-        candidates = [n.node_id for n in index.order if name in n.names() and n.node_id in lanes]
-        if not candidates:
-            return None
-        if stopping:
-            preferred = [c for c in candidates if index.under(c, ("WindDown",))]
-        else:
-            preferred = [c for c in candidates if not index.under(c, BT_OFF_PATH)]
-        return (preferred or candidates)[0]
+        return _find_node(index, lanes, name, stopping)
 
     def mark(node: str, status: str, wall: float) -> None:
         nonlocal now_id, running, since, last_position, cycle
@@ -400,6 +410,179 @@ def derive_bt(tree: TreeNode, observations: Iterable[Observation], *, session: s
                         cycle + (1 if last_position >= 0 else 0), reason)
 
 
+# ── a finished cycle's tracking error, move by move ──────────────────────────────────────────────────────────────────────
+
+# what the box measured -> the unit shown (the code id is the box's own field name, so the series reads back to the record)
+TRACKING_QUANTITIES = {"max_mm": "mm", "end_mm": "mm", "j1_deg": "°"}
+
+
+@dataclass(frozen=True)
+class TrackingRow:
+    """One number the box reported for one move: how far the arm was from where it was told to be.
+
+    `quantity`: "max_mm" / "end_mm" = the move's `tracking.max_mm` / `.end_mm` (largest error during the move, error when it
+    ended; mm, the five-bar's end point: the record's `j4_end_error_mm` is the same number as `tracking.end_mm`); "j1_deg" =
+    the pan joint's error in degrees (a move's `j1_end_error_deg`, or a `j1_tracking` line's `error_deg` at the look)."""
+
+    wall: float  # when the move ended (unix s)
+    move: str  # the box's own name for the move: "park->hover", "hover->grasp (slow)"; "look" for a j1_tracking line
+    quantity: str
+    value: float
+    cycle: int | None = None
+
+
+def _finite(value: Any) -> float | None:
+    number = _number(value)
+    return number if number is not None and math.isfinite(number) else None
+
+
+def tracking_rows(observation: Observation) -> list[TrackingRow]:
+    """The tracking errors one attempts.jsonl line carries (a `j1_tracking` line, or a finished cycle's `moves`); [] for
+    every other line. A number the record does not carry (a refused leg has `tracking: null`, a hold has no J1 error) gives
+    no row: nothing is drawn as 0.
+
+    WHY each move at its own end: the record arrives once, when the cycle ends, but its `legs` give every move's plant-clock
+    window, so the hover's error is plotted at the hover, not ten seconds later with the park's. A move with no leg window
+    falls back to the line's own time.
+    WHY `wall_end` - `plant_t_end_s` ties the plant clock to unix time, never `wall_start` - `plant_t_start_s`: over the 10
+    cycles of session 20261208T174137Z the end pair agrees to 0.5 ms, while the start pair wanders by 0.2 to 7 s
+    (`plant_t_start_s` is the look, `wall_start` is taken once the plan is in hand)."""
+    record = observation.record
+    if observation.source != "attempts":
+        return []
+    if record.get("event") == "j1_tracking":
+        error = _finite(record.get("error_deg"))
+        return [] if error is None else [TrackingRow(observation.wall, str(record.get("stage") or "look"), "j1_deg", error)]
+    moves = record.get("moves")
+    if record.get("event") is not None or not isinstance(moves, Mapping):
+        return []
+    cycle = record.get("cycle") if isinstance(record.get("cycle"), int) else None
+    wall_end, plant_end = _finite(record.get("wall_end")), _finite(record.get("plant_t_end_s"))
+    leg_ends: dict[str, list[float]] = {}
+    for leg in record.get("legs") or ():
+        end = _finite(leg.get("t1")) if isinstance(leg, Mapping) else None
+        if end is not None and wall_end is not None and plant_end is not None:
+            leg_ends.setdefault(str(leg.get("name")), []).append(wall_end - (plant_end - end))
+    rows: list[TrackingRow] = []
+    for move in moves.values():
+        tracking = move.get("tracking") if isinstance(move, Mapping) else None
+        if not isinstance(tracking, Mapping) or not tracking.get("name"):
+            continue
+        name = str(tracking["name"])
+        ends = leg_ends.get(name) or []
+        wall = ends.pop(0) if ends else observation.wall  # a name used twice in a cycle: its windows in order
+        values = {"max_mm": tracking.get("max_mm"), "end_mm": tracking.get("end_mm"), "j1_deg": move.get("j1_end_error_deg")}
+        for quantity, value in values.items():
+            number = _finite(value)
+            if number is not None:
+                rows.append(TrackingRow(wall, name, quantity, number, cycle))
+    return rows
+
+
+# ── the tree's rows as coded events ──────────────────────────────────────────────────────────────────────────────────────
+
+CodedEvent = tuple[str, int, str, dict]  # code, level (a logging number), text, args: data_recorder.triggers' adapters' shape
+# WHY the sim loop's codes (pick_loop_agent pick20/coded_events.py): one vocabulary, so `robot-view --find pick.step` reads
+# the same on the real arm and in sim.
+STEP_ENTERED, STEP_LEFT = "pick.step.entered", "pick.step.left"
+DECISION, LOOP_STOP, LOOP_FINISHED, LOOP_EVENT, TREE_ERROR = "pick.decision", "pick.loop.stop", "pick.loop.finished", \
+    "pick.loop.event", "pick.tree.error"
+PLAY_FAILED = ("aborted", "refused", "failed")
+
+
+class TreeSteps:
+    """tree_events.jsonl lines, in order, as coded events: which step was entered or left, with what result.
+
+        steps = TreeSteps(tree)
+        for observation in lines: events = steps.events(observation)
+
+    | the box's row | event | level |
+    |---|---|---|
+    | a leaf call returned (`kind: event` with `fields.leaf`) | `pick.step.left` (step, result ok / fail, took_s, error) | INFO, WARN on fail |
+    | a controller play started (`jtc` activated) | `pick.step.entered` (step = the subtree that plays it, play) | INFO |
+    | a play ended (`jtc` finished / aborted / refused / failed) | `pick.step.left` (step, play, result, detail) | INFO, WARN on fail |
+    | a grasp check (`decision`) | `pick.decision` (plan, point, grasp, result) | INFO, WARN on fail |
+    | a loop event with no leaf (`wrist_trip_retaken`) | `pick.loop.event` (state + the row's own fields) | WARN |
+    | `loop` stop / finished | `pick.loop.stop` / `pick.loop.finished` (reason, picks) | INFO |
+    | `error` | `pick.tree.error` | WARN |
+
+    A leaf call is reported once, when it returns, so it has no "entered" event: none is invented for it.
+
+    WHY a failed node is `pick.step.left` at WARN and NOT the stock `bt.node_failure` (triggers.bt_row_event, which this
+    still runs to name the node: node, node_path, kind): the rig dumps its ring on that code at any level, and on the real
+    arm every missed grasp fails ExecuteGraspMotion. Measured over the 52 real sessions of 2026-12-08 (1.76 h of running):
+    468 failed-node rows, which under the service's 30 s coalescing would have been 135 ring dumps (77 per hour of running,
+    ~145 MB each: the 20 GiB dump ceiling in a day). tests/test_mind_feed.py holds these events to the rig's own rules: none
+    may match.
+    WHY a class: which node an event names depends on whether the loop is stopping (derive_bt's rule), so rows are read in order."""
+
+    def __init__(self, tree: TreeNode) -> None:
+        self._index = _Index(tree)
+        self._lanes = {node.node_id for _, node in lane_nodes(tree)}
+        self._stopping = False
+
+    def _node(self, name: str) -> TreeNode | None:
+        node_id = _find_node(self._index, self._lanes, name, self._stopping)
+        return None if node_id is None else self._index.by_id[node_id]
+
+    @staticmethod
+    def _where(node: TreeNode | None, failed: bool) -> dict:
+        """Where in the tree: from robot_bt's own row shape, through the stock adapter when the node failed."""
+        if node is None:
+            return {}
+        row = {"type": "tick", "node": node.label, "path": node.node_id, "kind": node.kind, "status": "FAILURE" if failed else "SUCCESS"}
+        stock = bt_row_event(row, kinds=(node.kind,)) if failed else None
+        return dict(stock[3]) if stock is not None else {"node": node.label, "node_path": node.node_id, "kind": node.kind}
+
+    def events(self, observation: Observation) -> list[CodedEvent]:
+        if observation.source != "tree":
+            return []
+        record = observation.record
+        kind = record.get("kind") or record.get("type")
+        said = describe(observation)
+        text = said[1] if said is not None else str(kind)
+        if kind == "event":
+            fields = record.get("fields") or {}
+            leaf = str(fields.get("leaf") or "")
+            if not leaf:
+                args = {"state": str(record.get("state") or "")} | {str(k): str(v)[:300] for k, v in fields.items()}
+                return [(LOOP_EVENT, logging.WARNING, text, args)]
+            error = str(fields.get("error") or "")
+            args = {"step": leaf, "result": "fail" if error else "ok"} | self._where(self._node(leaf), bool(error))
+            if _finite(fields.get("took_s")) is not None:
+                args["took_s"] = round(float(fields["took_s"]), 3)
+            if error:
+                args["error"] = error[:300]
+            return [(STEP_LEFT, logging.WARNING if error else logging.INFO, text, args)]
+        if kind == "jtc":
+            play, event = str(record.get("name") or ""), str(record.get("event") or "")
+            node = self._node(BT_PLAY_SUBTREES.get(_parse_play(play), ""))
+            failed = event in PLAY_FAILED
+            # WHY step "" for a play no node plays (hold-<n>): the box named a play, not a step; the play's name is kept
+            args = {"step": node.label if node is not None else "", "play": play} | self._where(node, failed)
+            if event == "activated":
+                return [(STEP_ENTERED, logging.INFO, text, args)]
+            args["result"] = "fail" if failed else "ok" if event in ("finished", "done") else event
+            if record.get("detail"):
+                args["detail"] = str(record["detail"])[:300]
+            return [(STEP_LEFT, logging.WARNING if failed else logging.INFO, text, args)]
+        if kind == "decision":
+            failed = record.get("result") == "fail"
+            args = {key: str(record.get(key)) for key in ("plan", "point", "grasp", "result")}
+            if failed:
+                args |= self._where(self._node("ExecuteGraspMotion"), True)
+            return [(DECISION, logging.WARNING if failed else logging.INFO, text, args)]
+        if kind == "loop":
+            state, fields = str(record.get("state") or ""), record.get("fields") or {}
+            if state == "stop":
+                self._stopping = True
+            args = {"state": state} | {str(k): str(v)[:300] for k, v in fields.items()}
+            return [({"stop": LOOP_STOP, "finished": LOOP_FINISHED}.get(state, LOOP_EVENT), logging.INFO, text, args)]
+        if kind == "error":
+            return [(TREE_ERROR, logging.WARNING, text, {"error": str(record.get("error") or record.get("fields") or "")[:300]})]
+        return []
+
+
 # ── words ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # a refusal code -> plain words (bam_rack_twin first_grasp.bind_before_motion's verdicts and heightmap_pick's)
@@ -452,6 +635,18 @@ def describe(observation: Observation) -> tuple[str, str] | None:
             return "WARN", f"trip at {record.get('stage')}: recovered {record.get('recovered')}"
         if event == "belt_step":
             return "INFO", f"belt step: {'moved' if record.get('moved') else 'not moved'} ({record.get('trigger') or ''})"
+        if event == "j1_tracking":
+            error, why = _number(record.get("error_deg")), str(record.get("why") or "")
+            off = "error not reported" if error is None else f"{error:.2f}° off where it is held"
+            return ("WARN" if why else "INFO"), f"J1 at the {record.get('stage') or 'look'}: {off}" + (f": {why[:200]}" if why else "")
+        if event == "j1_gate":
+            return "WARN", f"J1 refused at the {record.get('stage') or 'look'}: {str(record.get('why') or '')[:200]}"
+        if event == "unclump":
+            skipped = str(record.get("skipped") or "")
+            return "INFO", f"unclump push {record.get('push')}: {'pushed' if record.get('pushed') else 'not pushed'}" \
+                + (f" ({skipped[:160]})" if skipped else "")
+        if event == "look_trip":
+            return "WARN", f"trip at the look (cycle {record.get('cycle')}): {str(record.get('why') or '')[:240]}"
         if event is None and "outcome" in record:
             detail = str(record.get("bucket_detail") or "")
             return ("INFO" if record.get("outcome") == "success" else "WARN",
@@ -462,10 +657,17 @@ def describe(observation: Observation) -> tuple[str, str] | None:
         kind = record.get("kind")
         if kind == "event":
             fields = record.get("fields") or {}
+            if not fields.get("leaf"):
+                # WHY its own sentence: a loop event (wrist_trip_retaken) names no leaf; it read "tree: None done"
+                said = ": ".join(str(fields[key])[:200] for key in ("reason", "detail") if fields.get(key))
+                return "WARN", f"tree: {plain_words(str(record.get('state') or 'event'))}" + (f" ({said})" if said else "")
             return ("WARN" if fields.get("error") else "INFO", f"tree: {fields.get('leaf')} "
                     + (f"failed: {fields.get('error')}" if fields.get("error") else "done"))
         if kind == "jtc":
-            return "INFO", f"tree: play {record.get('name')} {record.get('event')}"
+            detail = str(record.get("detail") or "")
+            failed = record.get("event") in PLAY_FAILED
+            return ("WARN" if failed else "INFO"), f"tree: play {record.get('name')} {record.get('event')}" \
+                + (f": {detail[:200]}" if detail else "")
         if kind == "decision":
             return "INFO", f"tree: {record.get('plan')} at the {record.get('point')}: {record.get('grasp')} -> {record.get('result')}"
         if kind == "loop":

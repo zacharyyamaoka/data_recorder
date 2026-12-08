@@ -39,6 +39,9 @@ class CaptureOutlet:
     def event(self, text: str, level: str, wall: float) -> None:
         self.entities.add(events_path("real"))
 
+    def coded_event(self, code: str, text: str, level: int, wall: float, args: dict) -> None:
+        self.entities.add(events_path("real"))
+
 
 class CaptureStream:
     """A RecordingStream that only remembers where things were logged."""
@@ -75,6 +78,8 @@ def feed_entities(body: rerun_layouts.BodyParts, trees: dict) -> set[str]:
         bt_lines = mind_feed.folder_observations(FIXTURES / "pick_loop_full_arm_repick_real_20261205T052530Z")
         publisher.publish(mind_feed.derive("bt", trees, bt_lines, []), now_wall=now, feed_age_s=0.5, stream=stream)
     mind_feed.draw_log(stream, "INFO", "x", now)
+    today = mind_feed.folder_observations(FIXTURES / "pick_loop_full_arm_repick_real_20261208T174137Z")
+    mind_feed.draw_tracking(stream, [row for line in today for row in mind_state.tracking_rows(line)])
     rows = cell_state.hardware_health(discovery(now), now, control=("green", "ok"), mind_feed=(now, "ssh"))
     for row in rows:
         outlet.lane(rerun_layouts.hardware_lane(row.name), row.lane, now)
