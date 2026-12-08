@@ -21,7 +21,7 @@ VIEWER = ("env -u VIRTUAL_ENV uv run --directory /home/bam/bam_ws/src/dev/bam_li
           "/home/bam/data_recorder/examples/teleop_viser.py")
 
 
-def picture(name: str, width: int = 1300, quality: int = 72) -> str:
+def picture(name: str, width: int = 900, quality: int = 62) -> str:
     """A screenshot as an inline JPEG, downscaled so the page stays under the desktop preview's size limit."""
     from PIL import Image
 
@@ -59,7 +59,7 @@ pre{{background:var(--card);padding:8px;border-radius:6px;overflow-x:auto;font-s
 </style>
 <h1>Rerun, Foxglove and Viser on one robot at the same time</h1>
 <p><b>Proved on a simulated arm with commands going back, and on the real arm view only.</b>
-<span class="dim">2026-12-07 · data_recorder <code>296acf4</code>, <code>df42061</code> · not yet checked inside the Foxglove app itself; no end-effector drag handle yet.</span></p>
+<span class="dim">2026-12-07 · data_recorder <code>296acf4</code>, <code>df42061</code> · <code>6ac23d3</code> · claw drag handle works on the simulated arm (within 2.2 mm) · not yet checked inside the Foxglove app itself.</span></p>
 
 <video src="{video('side-by-side.mp4')}" autoplay muted loop controls playsinline></video>
 <figcaption>Recorded from the real run. Left: Viser with the Teleop folder (Enable, Stop, jog, go to target) driving the simulated bam_fb_v2
@@ -93,16 +93,32 @@ Foxglove protocol was connected and commanding during the same run.</figcaption>
     ["00:26:43.6", "0.0°", "other client's jog <b>refused</b> (not enabled after the Stop); it then enables and goes to 0°"],
 ])}</table>
 <img src="{picture('side-by-side-1-jogged.png')}"><figcaption>Mid-jog: the arm in Viser and the same angle rising in Rerun.</figcaption>
-<img src="{picture('side-by-side-3-stopped.png')}"><figcaption>After Stop from Viser: the arbiter state and the event list in Rerun show who stopped it.</figcaption>
+
+<h2>Dragging the claw (end effector), simulated arm</h2>
+<video src="{video('ee/ee-hero.mp4')}" autoplay muted loop controls playsinline></video>
+<figcaption>A real mouse drag on the handle in Viser. The handle's pose goes through the arm's existing inverse kinematics
+(robot_reach_bam_fb_v2) in the cockpit and out as joint targets; Rerun on the right plots asked against actual claw position.</figcaption>
+<table><tr><th>Drag</th><th>Asked (mm)</th><th>Actual in MuJoCo (mm)</th><th>Error</th></tr>{rows([
+    ["x +60", "−316.5, 81.4, −536.5", "−316.1, 81.8, −537.3", "0.96 mm"],
+    ["y +60", "−263.2, 51.1, −537.0", "−262.7, 51.4, −537.8", "1.02 mm"],
+    ["z −60", "−263.1, 51.4, −481.3", "−262.3, 52.0, −482.4", "1.51 mm"],
+    ["x −100", "−309.6, −29.2, −482.9", "−308.6, −28.8, −484.8", "2.18 mm"],
+    ["z +100", "−307.3, −28.8, −583.9", "−306.8, −28.7, −584.7", "0.99 mm"],
+    ["z +200, past the arm's reach", "released at −323.8, 23.4, −743.2", "stayed at the last reachable pose", "nothing sent; panel said unreachable"],
+    ["z −150, back", "−306.9, −28.6, −569.2", "−306.4, −28.5, −570.2", "1.12 mm"],
+])}</table>
+<p>Rules: commands go out only while the handle is held and the robot is enabled, about 10 a second; a step that would move any joint
+more than 10° is refused (one wrist flip was); an unreachable pose sends nothing. 217 commands sent, 1 refused. The roughly 1 mm left
+over is the simulated controller sagging under gravity, not the solver. <span class="dim">Drags in the browser were translations only;
+rotation is covered by unit tests. J1's allowed range (−90..0°) keeps the claw to one side of the arm.</span></p>
 
 <h2>Proof: the real arm, view only ({real.get('duration_s', 75):.0f} s)</h2>
 <p>The always-on recorder was not changed or restarted. Rerun and Foxglove were already live; Viser joined as a third client of the
 Foxglove server on <code>ws://127.0.0.1:8765</code>. J1 read −2.32° in Foxglove and in Viser at 395 matched times. The real server accepts no
 commands, and the Viser panel says so.</p>
 <img src="{picture('real-viser-native.png')}"><figcaption>Viser on the real arm's live joints (idle at READY), marked view only.</figcaption>
-<img src="{picture('real-rerun-native-viewer-initial.png')}"><figcaption>Rerun on the same server at the same time (native viewer on an invisible display).</figcaption>
 <p class="warn">Found on the way: the recorder's Rerun web page on port 9090 crashed its Chrome tab ("Aw, Snap") in the capture browser, so
-the Rerun picture above is the native viewer. Passed to the observability session, which owns that service.</p>
+the Rerun check on the real arm used the native viewer (picture in the evidence folder). Passed to the observability session, which owns that service.</p>
 
 <h2>Open it</h2>
 <p>Simulated arm with the Viser cockpit (prints the Rerun and Foxglove addresses too; Ctrl-C stops both):</p>
@@ -115,13 +131,13 @@ the Rerun picture above is the native viewer. Passed to the observability sessio
 <h2>Where it stands</h2>
 <table><tr><th></th><th></th></tr>{rows([
     ["<span class='ok'>Done and proved</span>", "Three viewers on one robot at once (sim and real). Two independent clients commanding the same simulated arm in one run. "
-     "Arbiter rules under test. 33 tests pass (attach, teleop, live, live Foxglove)."],
+     "Dragging the claw on the simulated arm, within 2.2 mm. Arbiter rules under test. 41 tests pass (attach, teleop, claw, live, live Foxglove)."],
     ["<span class='warn'>Not verified</span>", "Inside the Foxglove app itself (needs your sign-in and a window): the test client sent the same frames the Publish panel sends. "
      "Phone browsers were not tried."],
-    ["Left out", "End-effector drag handle: the simulated robot side has no cheap inverse kinematics yet. Foxglove's Teleop pad (ROS Twist) is not mapped to a jog, "
+    ["Left out", "Foxglove's Teleop pad (ROS Twist) is not mapped to a jog, "
      "because any mapping would be invented."],
     ["Deliberately not done", "No command path to the real arm. The always-on recorder has client publishing off."],
-    ["Next", "Inverse kinematics for the drag handle; then a real-arm command consumer on the mini PC behind the same arbiter, hold-to-move, slow first."],
+    ["Next", "A real-arm command consumer on the mini PC behind the same arbiter, hold-to-move, slow first."],
 ])}</table>
 <p class="dim">Research behind the choices (46 sources): vault note "Robot Teleoperation — Options from Simple to Complex (Research, 2026-12-07)".
 Evidence files: <code>{EVIDENCE}</code>.</p>
