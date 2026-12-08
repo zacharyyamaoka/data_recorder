@@ -74,6 +74,60 @@ The other streams (`joints`, `stage`, `flag`, `event`, `fault`, `control`) are l
 Opens Rerun with the robot live (the recorder's stream) AND its kept history under it, in ONE recording on the `wall` timeline:
 scroll left into history, the cursor's right end is live. `robot-view` alone lists the robots the catalog knows.
 
+### Why is the arm not picking right now? (`--now`)
+
+```bash
+/home/bam/.local/bin/robot-view bam-arm --now
+```
+
+Plain text, no viewer, from what this workstation already has (the box's status page, the two recorders, the pulled copy).
+`--today` is the same idea over the whole day: now, then how today went.
+
+- **STATE** answers "what is the arm doing": the phase and for how long, the box's own stated why, the setup (program, belt
+  setting, learned, mode), the release, the current or last session (rc, attempts, held), and the last 10 minutes with the
+  top reasons nothing was picked.
+- **HEALTH** answers "is the equipment answering", apart from what the arm is doing: the box, the CAN boards, the joints
+  reaching this workstation, each camera, the box link, both flight recorders, the control loop's last grade, the last pull.
+- Every line ends with where the fact comes from and how old it is. A line whose fact is older than its source's limit
+  leads with **`STALE`** (limits by source, in `data_recorder/robot_view.py`: the box's status page 30 s, CAN boards 5 s,
+  a device sample 3 s, a recorder 10 s, the pulled copy 5 min, a control-loop grade 30 min); a fact with no sample at all
+  says `no sample yet` instead of an age.
+- **`not reported by the box`** marks a fact the box does not publish (motor power, the pin's name, whether the belt is
+  moving, whether a box camera is streaming). It is printed as unknown, never guessed.
+
+Real output, 2026-12-08 12:05 (the arm holding at a session boundary; nothing was stale, so no line carries the mark):
+
+```text
+BAM five-bar arm (bam_fb_v2) [bam-arm] - now, Tue 08 Dec 12:05:13 MST
+
+STATE  what the arm is doing
+  Phase         PAUSE: holding at the session boundary, for 7 min  (box heartbeat, 4 s ago)
+  Why           hold: next88 sessions end on a claw-orientation trip + a J2 collision residual; diagnosing before more picks (session Robot pick rate optimization)  (the box's own words, 4 s ago)
+  Setup         program bt; belt step; learned off; mode run (belt is the setting; moving or blocked: not reported by the box)  (box heartbeat, 4 s ago)
+  Release       e17878fa (pin name: not reported by the box)  (pulled arm log, started, 79 s ago)
+  Session       session 2 ended 9 min ago with rc 1: 6 attempts, 0 held; started 11:53; 20261208T185221Z  (box recorder, 1 s ago)
+  Last 10 min   1 sessions, 4 attempts, 0 held; why nothing was picked:  (pulled copy, 44 s ago)
+                4 x the claw closed on air  [CLAW_CLOSED_ON_AIR] (attempts)
+                2 x spot skipped after closing on air there in a row  [EXCLUDED_AFTER_AIR_CLOSES] (looks)
+                1 x item's top out of reach  [TOP_OUT_OF_REACH] (looks)
+
+HEALTH  is the equipment answering (apart from what the arm is doing)
+  Box           reachable: its status page answered  (box heartbeat, 4 s ago)
+  Boards        7 of 7 answering on CAN (motor power: not reported by the box)  (box recorder, newest sample, 5 s ago)
+  Joints here   7 of 7 CAN boards streaming to this workstation  (workstation recorder, oldest sample, 2 s ago)
+  Camera        RealSense D435 overhead (overhead_d435): plugged into the box (serial 042222070792 in its heartbeat), not streamed here; streaming on the box: not reported by the box  (box heartbeat, 4 s ago)
+  Camera        RealSense D435 side (side_d435): no frame at this workstation; whether the box has it: not reported by the box  (workstation recorder, no sample yet)
+  Camera        RealSense D405 (wrist_d405): no frame at this workstation; whether the box has it: not reported by the box  (workstation recorder, no sample yet)
+  Camera        OBSBOT Tiny 4K (obsbot): streaming here  (workstation recorder, newest frame, 0 s ago)
+  Box link      live: box cell-3lf70284 (192.168.1.67), tap says 'live'  (ssh tap, newest joints, 3 s ago)
+  Flight rec    workstation recorder running  (its discovery doc, 0 s ago)
+  Flight rec    box recorder running, up 18 min  (box recorder, 1 s ago)
+  Control loop  1.2 % of ticks late (>25 ms), p99.9 58 ms, worst 128 ms, longest late run 4 ticks; USB round trip p99 7.7 ms - normal [control.jitter: green]  (session 11:52, pulled copy, ended, 9 min ago)
+  Pulled        last good pull  (pulled copy, 44 s ago)
+```
+
+### The other ways in
+
 - `--at "2026-12-04 13:45"` (or `"2h ago"`), `--run <run id or part>`, `--last-fault`, `--between T0 T1`; `--span 30m` sets the window;
   `--no-live` leaves the live stream out; `--find` prints what the window holds (items and moments) and opens nothing.
 - **Find** (`data_recorder/catalog.py`, stdlib): one index over every robot source: each recorder's `dumps/index.jsonl` and
