@@ -18,8 +18,8 @@ Verbs are plain functions over those values:
                                               or in keep runs; never raw camera at full rate; within the budget)
     stage(plan, outbox)                       hand the plan to Foxlet: hard-link each MCAP into its watched folder
     upload(hub, recording, device)            the REST path (signed URL): backfill, sims, no Foxlet
-    upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key), retried on
-                                              429/5xx with backoff (no batch endpoint), resumable from the ledger
+    upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key, and Foxglove
+                                              asked what it already holds), retried on 429/5xx with backoff (no batch endpoint)
     note_upload(device, key, bytes)           the ledger's one CONFIRMED-upload row; "staged" (Foxlet's outbox) never counts
     ledger_budget(base)                       the Budget less what the ledgers say is already up (stored, this month)
     device_properties(hub, wanted)            only the keys the org defined as device custom properties
@@ -487,17 +487,89 @@ def hub_events(robot: str, since: float, until: float | None = None) -> list[Hub
 
 def upload_events(hub: Hub, events: Iterable[HubEvent], device: Device, directory: Path | None = None, *,
                   sleep: Any = time.sleep) -> list[dict[str, Any]]:
-    """POST /v1/events for each event the ledger has not seen (the API has no batch create). Each is retried on 429/5xx
-    with backoff; each success is noted at once, so a re-run, or one resumed after a failure, posts nothing twice."""
-    seen = done_keys(device.name, directory)
-    posted = []
+    """POST /v1/events for each event neither the ledger nor Foxglove has (the API has no batch create). Returns what
+    this call created. Each success is noted at once, so a re-run, or one resumed after a failure, posts nothing twice.
+
+    WHY Foxglove is asked too (2026-12-08): the ledger is this machine's memory, and it can be behind the truth: a POST
+    that answered 5xx or lost its connection AFTER the event was stored, a kill between a POST and its ledger line, a
+    wiped state dir, a second machine. Every event carries our key in its metadata, so one listing of the window before
+    posting, and a look-up after each failed POST, find what is already there; it is then noted (`found`), not posted."""
+    seen = set(done_keys(device.name, directory))
+    unseen = []
     for event in events:
-        if f"event:{event.key}" in seen:
-            continue
-        answer = retrying(lambda: request(hub, "POST", "/v1/events", event.body(device.id)), sleep=sleep)
-        _note(device.name, {"kind": "event", "key": f"event:{event.key}", "id": (answer or {}).get("id")}, directory)
-        posted.append(answer)
-    return posted
+        if f"event:{event.key}" not in seen:
+            seen.add(f"event:{event.key}")
+            unseen.append(event)
+    if not unseen:
+        return []
+    there = events_on_hub(hub, device, min(event.start for event in unseen), max(event.end for event in unseen))
+    created = []
+    for event in unseen:
+        row = there.get(event.key)
+        if row is None:
+            row = _post_event(hub, event, device, sleep)
+            created.append(row)
+        _note(device.name, {"kind": "event", "key": f"event:{event.key}", "id": (row or {}).get("id"),
+                            **({"found": True} if event.key in there else {})}, directory)
+    return created
+
+
+EVENTS_PER_PAGE = 1000
+
+
+def events_on_hub(hub: Hub, device: Device, start: float, end: float, key: str | None = None) -> dict[str, dict[str, Any]]:
+    """GET /v1/events: the device's events in [start, end] that carry OUR metadata key, by that key (`key` asks for one).
+    WHY the key is compared here and the query is only a hint: the call's filter syntax was read from the docs
+    (docs.foxglove.dev/api, 2026-12-07) and never run against the real service; a looser match must not make another
+    event stand in for ours. WHY an error is an empty answer: without the listing the ledger still guards a re-run."""
+    target = {"deviceId": device.id} if device.id else {"deviceName": device.name}
+    # WHY a second each side: start and end are printed to the nanosecond from floats; the window must not round inward
+    asked = {**target, "start": rfc3339(start - 1.0), "end": rfc3339(end + 1.0), "query": f"key:{key}" if key else None,
+             "limit": EVENTS_PER_PAGE}
+    found: dict[str, dict[str, Any]] = {}
+    offset = 0
+    while True:
+        try:
+            page = request(hub, "GET", "/v1/events", params={**asked, "offset": offset}) or []
+        except (HubHTTPError, OSError) as error:
+            LOG.warning("cannot list the events on %s (%s); going by the ledger alone", device.name, error)
+            return found
+        for row in page:
+            theirs = (row.get("metadata") or {}).get("key")
+            if theirs and (key is None or theirs == key):
+                found.setdefault(theirs, row)
+        if len(page) < EVENTS_PER_PAGE:
+            return found
+        offset += len(page)
+
+
+def _post_event(hub: Hub, event: HubEvent, device: Device, sleep: Any) -> dict[str, Any]:
+    """One event created once: POST, retried on 429/5xx and on a lost connection with `retrying`'s backoff. After a 5xx
+    or a lost connection the event may exist already, so it is looked up by its key before posting again (a 429 is a
+    refusal: nothing was created)."""
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            return request(hub, "POST", "/v1/events", event.body(device.id))
+        except HubHTTPError as error:
+            if error.code not in RETRY_CODES:
+                raise
+            failure: HubError = error
+            wait, may_exist = error.retry_after, error.code != 429
+        except OSError as error:  # URLError, a timeout, a reset: the request may have arrived
+            failure = HubError(f"POST /v1/events: {type(error).__name__}: {error}")
+            wait, may_exist = None, True
+        last = attempt == RETRY_ATTEMPTS - 1
+        if not last:
+            wait = min(RETRY_BASE_S * 2**attempt if wait is None else wait, RETRY_MAX_S)
+            LOG.warning("%s; retry %d of %d in %.1f s", failure, attempt + 1, RETRY_ATTEMPTS - 1, wait)
+            sleep(wait)
+        if may_exist:
+            row = events_on_hub(hub, device, event.start, event.end, event.key).get(event.key)
+            if row is not None:
+                return row
+        if last:
+            raise failure
+    raise AssertionError("unreachable")
 
 
 def worth_raw_audio(event: HubEvent) -> bool:
