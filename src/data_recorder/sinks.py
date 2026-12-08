@@ -322,7 +322,7 @@ class RingSink(Sink):
         return path
 
 
-LOWRATE_FLUSH_S = 30.0  # seconds of low-rate rows gathered per chunk (about 60 rows per entity at 2 Hz); WHY: LowRateSink._rotate
+LOWRATE_FLUSH_S = 10.0  # seconds of low-rate rows per chunk (about 20 rows per entity at 2 Hz) and the most a kill loses; WHY: LowRateSink
 
 _RATE_EPS = 1e-6  # wall times near 1.7e9 s carry ~2e-7 s of float noise; an interval is never missed by it
 
@@ -363,6 +363,7 @@ class LowRateSink(Sink):
         self._writer: StreamWriter | None = None
         self._segment: Path | None = None
         self._segment_start = 0.0
+        self._flushed_at = 0.0  # time.monotonic() of the last flush to disk we asked for (or of the segment's opening)
 
     def write(self, record: Record) -> None:
         if record.static or record.kind != "log":
@@ -376,6 +377,17 @@ class LowRateSink(Sink):
             self._rotate(record.clock)
         assert self._writer is not None
         self._writer.write(record)
+        # WHY our own flush, one tick after the last (2026-12-08): a flight recorder must lose little when the power goes,
+        # and Rerun's batcher alone writes for the first time TWO ticks after a stream opens (and two ticks after any flush
+        # it did not make itself), so a kill in a segment's first two ticks lost all of it: 45.5 s at a 30 s tick. Asking
+        # for the flush here every tick bounds the loss to one tick from the segment's first row on, and keeps the chunks
+        # a tick long: the batcher's own tick then finds nothing old enough and stays the backstop for a tap gone quiet.
+        # WHY not waited for (timeout 0): this runs on the recorder's write path; the flush took 0.3 ms when measured,
+        # but a slow disk must never hold up the live view.
+        now = time.monotonic()
+        if now - self._flushed_at >= LOWRATE_FLUSH_S:
+            self._flushed_at = now
+            self._writer.stream.flush(timeout_sec=0.0)
 
     def _keep(self, record: Record) -> bool:
         return keep_at_rate(self._last_kept, record, self.rate_hz, self.image_rate_hz)
@@ -389,12 +401,14 @@ class LowRateSink(Sink):
         # 2 Hz tier never has two rows of one entity in a tick, so every row became its own ~2 KB chunk (330-720 MB an hour,
         # measured 2026-12-08). The live view, the ring and its dumps own other streams and keep the default.
         # The cost: this file's tail trails by up to LOWRATE_FLUSH_S, and a kill -9 or power cut loses that tail: at most
-        # one tick, but up to TWO in a segment's first minute (Rerun's first flush to disk comes two ticks after the stream
-        # opens; measured 2026-12-08). close() and rotation flush everything; the ring dump and the low-rate MCAP run are
-        # separate copies.
+        # one tick (write() asks for a flush every tick; the batcher alone would lose two in a segment's first two).
+        # WHY 10 s and not 30: the same 10 minutes measured 18.1 MB at 10 s against 15.3 MB at 30 s (unbatched: 99 MB),
+        # so 20 more seconds of safety cost a fifth more bytes. close() and rotation flush everything; the ring dump and
+        # the low-rate MCAP run are separate copies.
         batcher = rr.ChunkBatcherConfig.DEFAULT()
         batcher.flush_tick = LOWRATE_FLUSH_S
         self._writer = StreamWriter(_new_stream(self._segment, batcher))
+        self._flushed_at = time.monotonic()
         for static in self._statics.values():
             self._writer.write(static)
         self._trim()
