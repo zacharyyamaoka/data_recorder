@@ -415,6 +415,36 @@ def test_the_cells_recording_comes_back_exact_with_its_bursts_where_they_were(tm
     assert quiet_between == []
 
 
+def test_robot_view_does_not_read_the_audio_run_into_rerun(tmp_path: Path):
+    """`robot-view bam-arm` loads the robot's runs into Rerun; the audio run is 0.6 GB/h that Rerun cannot play."""
+    import types
+
+    from data_recorder import robot_view
+
+    class Stream:
+        def __init__(self) -> None:
+            self.logged: list[str] = []
+
+        def set_time(self, *_args, **_kwargs) -> None:
+            pass
+
+        def log(self, entity, *_args, **_kwargs) -> None:
+            self.logged.append(entity)
+
+    sink = audio.AudioRunSink(tmp_path / "audio", robot="bam-arm")
+    sink.write(Record(1_800_000_000.0, 0.0, None, TOPIC, audio.AudioFrames(bytes(4 * CHUNK_FRAMES), RATE_HZ, CHANNELS, 0, "s"), False, "audio"))
+    sink.close()
+    with runs.record("pick session", root=tmp_path / "plain", robot="bam-arm", live=False) as plain:
+        plain.log("/servo/state", {"position": [0.1]}, t=1_800_000_000.0)
+    seen = {}
+    for name in ("audio", "plain"):
+        stream = Stream()
+        item = types.SimpleNamespace(path=next((tmp_path / name).glob("*/*/run.json")).parent, start=1_800_000_000.0, id=name)
+        robot_view._log_run(stream, item, 0.0, 2e9)
+        seen[name] = stream.logged
+    assert seen["audio"] == [] and seen["plain"], seen  # the ordinary run is still read: the skip is the audio run's alone
+
+
 # ---------------------------------------------------------------- cost: the hub's policy, the config switch
 
 

@@ -249,6 +249,10 @@ def _log_run(stream: Any, item: Item, start: float, end: float) -> None:
         manifest = json.loads((item.path / "run.json").read_text())
     except (OSError, ValueError):
         return
+    if (manifest.get("tags") or {}).get("source") == "data-recorder audio":
+        # WHY skipped (2026-12-08): Rerun plays no sound, and the microphone's level is already in the recorder's own
+        # logs as device scalars; reading 0.6 GB of PCM per hour here would only make the view slow. Foxglove plays it.
+        return
     offset = float(manifest.get("t0_epoch") or item.start) if manifest.get("clock") == "relative" else 0.0
     try:
         for topic, seconds, tree in read_messages(item.path):
