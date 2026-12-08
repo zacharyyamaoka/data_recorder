@@ -467,7 +467,7 @@ def test_the_plan_log_pattern_takes_the_log_and_never_the_plan_folder():
 def test_pull_brings_plan_logs_as_small_files_and_stops_asking_once_they_settled(tmp_path: Path):
     source = tmp_path / "box"
     shutil.copytree(FIXTURES, source)
-    recent, old = "pick_loop_full_arm_repick_plan_20261207T093000Z.log", "pick_loop_full_arm_repick_plan_20261206T010000Z.log"
+    recent, old = "pick_loop_full_arm_repick_plan_20261207T083000Z.log", "pick_loop_full_arm_repick_plan_20261206T010000Z.log"
     for name in (recent, old):
         (source / "runs" / name).write_text(PLAN_LOG_REFUSED + "\n")
     (source / "runs" / recent.removesuffix(".log")).mkdir()  # its folder is listed too and must be left on the box
@@ -485,7 +485,7 @@ def test_pull_brings_plan_logs_as_small_files_and_stops_asking_once_they_settled
     small = inputs[0]
     assert small[0] and recent in small[1] and old not in small[1] and recent.removesuffix(".log") + "/" not in small[1]
     assert (dest / "runs" / recent).read_text().startswith("first grasp") and not (dest / "runs" / recent.removesuffix(".log")).exists()
-    # FakeBox's clock (1796634000) is hours after the log's stamp: it has settled, so the next pull does not ask for it again
+    # FakeBox's clock (1796634000 = 09:00Z) is 30 min after the log's stamp: it has settled, so the next pull does not ask for it again
     inputs.clear()
     box_pull.pull(dest, box=box_pull.Box("box", runner=spy))
     assert not any(recent in names for _small, names in inputs)
