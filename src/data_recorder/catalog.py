@@ -332,18 +332,19 @@ def real_fault(reason: str, fault: bool = True) -> bool | None:
 def _event_rows(source: RecorderSource) -> list[dict[str, Any]]:
     """Every row of the recorder's coded-event ledger (`events.1.jsonl` then `events.jsonl`), oldest first."""
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for path in (source.dir / "events.1.jsonl", source.dir / "events.jsonl"):
         try:
             lines = path.read_text().splitlines()
         except OSError:
             continue
-        previous = None
         for line in lines:
-            # WHY: the workstation ledger holds byte-identical consecutive lines (2 of 3087 by 2026-12-08, same stamp to
-            # 100 ns): one event written twice, not two events
-            if line == previous:
+            # WHY: a byte-identical line (same stamp to 100 ns) is one event written twice, not two events. A restarted
+            # recorder's box tap logs the box's current phase again under the heartbeat's own stamp (2 of 3087 workstation
+            # rows by 2026-12-08, each right after a `box.link_up`).
+            if line in seen:
                 continue
-            previous = line
+            seen.add(line)
             try:
                 row = json.loads(line)
                 row["wall"] = float(row["wall"])
