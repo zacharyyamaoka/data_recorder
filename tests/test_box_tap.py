@@ -259,6 +259,37 @@ def test_phase_changes_are_coded_events(tmp_path: Path):
     assert "seed" in capture.texts("/lanes/arm_phase") and "rc 1" in capture.texts("/lanes/arm_phase")
 
 
+def _phases(phases: list[str]) -> list[Event]:
+    """The coded events a tap makes of these supervisor heartbeat phases, one second apart (no ssh, no thread)."""
+    tap, events = _tap(["true"], Capture())
+    for second, phase in enumerate(phases):
+        tap.handle_line("A " + json.dumps({"time": 1_796_000_000.0 + second, "mode": "run", "phase": phase}))
+    assert tap.stats["malformed"] == 0
+    return events
+
+
+def test_a_session_number_used_again_after_a_supervisor_restart_still_ends():
+    """The box supervisor restarts its session counter at 1: the second "session 1" is another session, and it ends too."""
+    events = _phases(["session 1: planning", "session 1: rc 0 (/x/pick_a)", "session 2: planning",
+                      "session 1: planning", "session 1: rc 1 (/x/pick_b)"])
+    ends = [dict(e.args) for e in events if e.code == "session.end"]
+    assert ends == [{"session": "1", "rc": "0", "folder": "pick_a"}, {"session": "1", "rc": "1", "folder": "pick_b"}]
+    assert [dict(e.args)["session"] for e in events if e.code == "session.start"] == ["2", "1"]
+
+
+def test_a_restart_straight_back_into_the_same_number_is_a_new_session():
+    """Session 1 ended, the supervisor restarted, and its first session is 1 again: a start and an end for each."""
+    events = _phases(["session 3: planning", "session 1: planning", "session 1: rc 0 (/x/pick_a)",
+                      "session 1: planning", "session 1: seed 0.1,0.2 (graspable x)", "session 1: rc 1 (/x/pick_b)"])
+    assert [(e.code, dict(e.args)["session"]) for e in events if e.code.startswith("session.")] == [
+        ("session.start", "1"), ("session.end", "1"), ("session.start", "1"), ("session.end", "1")]
+
+
+def test_one_session_ends_once_however_its_rc_line_is_reworded():
+    events = _phases(["session 3: planning", "session 3: rc 1 (/x/pick_a)", "session 3: rc 1, 0 attempts - nothing admissible"])
+    assert [e.code for e in events if e.code.startswith("session.")] == ["session.end"]
+
+
 def test_phase_kind():
     assert phase_kind("session 5: seed -0.17,0.02 (graspable x)") == "seed"
     assert phase_kind("session 5: hand-over hold -> pick (rated25)") == "hand-over hold -> pick"
