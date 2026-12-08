@@ -312,12 +312,13 @@ class Box:
         (self.dest / "arm_log" / "arm_20261208.log").write_text("\n".join(self.lines) + "\n")
 
     def flew(self, number: int, stamp: str, end: str, *, rc: str = "rc 0", attempts: int = 0, successes: int = 0, failure: str | None = None,
-             cycles: tuple[tuple[str, str], ...] = (), log: str = "") -> str:
-        """A session that got past planning: `stamp` HHMMSS names its folder; `cycles` are (wall clock, outcome) rows."""
+             cycles: tuple[tuple[str, str], ...] = (), log: str = "", details: dict[str, int] | None = None) -> str:
+        """A session that got past planning: `stamp` HHMMSS names its folder; `cycles` are (wall clock, outcome) rows;
+        `details` are summary.json failure details as the box writes them."""
         name = REAL.format(stamp)
         folder = self.dest / "runs" / name
         folder.mkdir()
-        details = {f"grasp: full close - {failure} (jaw)": attempts - successes} if failure else {}
+        details = details or ({f"grasp: full close - {failure} (jaw)": attempts - successes} if failure else {})
         (folder / "summary.json").write_text(json.dumps({"schema": "bam-rack-twin/pick-loop-v1-summary", "result": "complete",
                                                          "attempts": attempts, "successes": successes, "failures": {"details": details}}))
         rows = [{"cycle": n + 1, "look_number": n + 1, "wall_start": utc(clock), "outcome": outcome} for n, (clock, outcome) in enumerate(cycles)]
@@ -551,3 +552,129 @@ def test_now_without_the_status_page_reads_the_why_the_arm_logged(box: Box, disc
     assert "PAUSE: holding at the session boundary" in phase and '{"why"' not in phase
     assert WHY in why and "pulled arm log" in why and "STALE" in why and "5 min ago" in why  # 329 s before T_NOW: not a live reading
     assert box_sessions.arm_lines(box.dest / "arm_log")[-1].data == {"why": WHY}
+
+
+# ---------------------------------------------------------------- wave 2: the notes wave 1 left
+
+
+def test_now_says_attempt_failures_in_plain_words_and_an_unworded_one_as_the_box_wrote_it(box: Box, status, discovery):
+    # T_NOW is 18:04:48Z. Verbatim summary.json details (2026-12-08) plus one wording nobody has given a phrase
+    box.flew(7, "175500", "17:58:10.0", rc="rc 1", attempts=6, successes=0,
+             details={"grasp: dropped during the lift (no hold)": 3, "tracking: plant trip": 2, "grasp: wedged under the guard (J2 stalled)": 1},
+             cycles=tuple((f"17:5{n}:00", "missed") for n in range(6, 8)) * 3)
+    _pulled(box, 40)
+    text = robot_view.now_screen("bam-arm", now=T_NOW, status=status, discovery=discovery, specs=box.specs)
+    block = text.split("Last 10 min", 1)[1].split("HEALTH", 1)[0]
+    rows = {code: (int(count), words) for count, words, code in re.findall(r"(\d+) x (.+?)  \[([A-Z0-9_]+)\]", block)}
+    assert rows["DROPPED_DURING_THE_LIFT_NO_HOLD"] == (3, "the claw was empty after the lift (nothing held)")
+    assert rows["PLANT_TRIP"][0] == 2 and "safety trip stopped the arm" in rows["PLANT_TRIP"][1]
+    assert rows["WEDGED_UNDER_THE_GUARD_J2_STALLED"] == (1, "wedged under the guard (J2 stalled)")  # the box's words, whole
+    assert "dropped during the lift no hold" not in text and "wedged under the guard j2 stalled" not in text
+    # --today names the same failure in the same words
+    day = robot_view.today("bam-arm", now=T_NOW, since=utc("00:00:00.0"), status=None, specs=box.specs)
+    assert "mostly the claw was empty after the lift (nothing held)  [pick.attempts: DROPPED_DURING_THE_LIFT_NO_HOLD]" in day
+
+
+def test_now_does_not_time_a_phase_from_an_older_identical_phase(box: Box, status, discovery):
+    # the arm held at 17:30, ran session 9, and holds again: the pull has session 9's lines but not the second PAUSE line
+    _raw(box, "2026-12-08T17:30:00.000000000Z", "PAUSE: holding at the session boundary")
+    box.flew(9, "174625", "17:48:20.0", attempts=5, successes=1)
+    _pulled(box, 40)
+    del status["recorder"]["live"]["phase_since"]  # the box recorder does not time this phase
+    phase = _fact(robot_view.now_screen("bam-arm", now=T_NOW, status=status, discovery=discovery, specs=box.specs), "Phase")
+    assert "PAUSE: holding at the session boundary" in phase
+    assert "for 35 min" not in phase and not re.search(r"\bfor \d", phase)  # 17:30 is the OLDER hold: never its duration
+    # what IS known: it began after the newest pulled line (session 9's rc line, 17:48:20Z = 16 min before T_NOW)
+    assert f"began after {robot_view._clock(utc('17:48:20.0'))}" in phase and "under 16 min ago" in phase
+    assert "its own line is not in the pulled arm log yet" in phase
+    assert AGE.search(phase)
+
+
+def test_now_times_a_phase_from_the_first_line_of_its_run_in_the_pulled_arm_log(box: Box, status, discovery):
+    box.flew(9, "174625", "17:48:20.0", attempts=5, successes=1)
+    _raw(box, "2026-12-08T17:58:39.000000000Z", "PAUSE: holding at the session boundary")
+    _raw(box, "2026-12-08T17:59:19.000000000Z", "PAUSE: holding at the session boundary")  # the same hold, logged again 40 s on
+    _pulled(box, 40)
+    del status["recorder"]["live"]["phase_since"]
+    phase = _fact(robot_view.now_screen("bam-arm", now=T_NOW, status=status, discovery=discovery, specs=box.specs), "Phase")
+    assert "for 6 min" in phase and "by the pulled arm log" in phase  # 369 s since 17:58:39, not 329 s since the repeat
+
+
+def test_find_prints_a_paused_sessions_end_in_the_boxs_words(box: Box):
+    box.flew(13, "162204", "16:23:56.0", rc=PAUSED)
+    view = robot_view.plan("bam-arm", run="162204", live=False, specs=box.specs, runs=[])
+    text = robot_view.describe(view)
+    assert "session 13 ended: held by PAUSE before the first cycle (rc 1) [session.end]" in text
+    assert "ended: rc 1 (rc 1)" not in text
+
+
+TRIP = "any coded error: pick.trip_recovery box_recorder"
+STOPPED = "arm stopped: arm.phase box_recorder"
+T_DUMPS = 1_796_000_000.0
+
+
+def _dumped(tmp_path: Path, rows: tuple[tuple[str, str, float], ...]) -> catalog.RobotSpec:
+    """Each row (letter, the box's reason, when the box wrote its dump): the box's own dump, the `box.dump` event the
+    workstation got 8 s later, and the ring the workstation kept because of it 13 s after the box's."""
+    box_dir, here = tmp_path / "minipc", tmp_path / "workstation"
+    for root in (box_dir, here):
+        (root / "dumps" / "2026-11-29").mkdir(parents=True)
+    events = []
+    for letter, reason, wall in rows:
+        for root, name, why, written in ((box_dir, f"dump_{letter}_box-own.rrd", reason, wall),
+                                         (here, f"dump_{letter}_box-dump.rrd", "box dump: box.dump box:cell-test", wall + 13)):
+            (root / "dumps" / "2026-11-29" / name).write_bytes(b"rrd")
+            with (root / "dumps" / "index.jsonl").open("a") as index:
+                index.write(json.dumps({"path": str(root / "dumps" / "2026-11-29" / name), "reason": why, "wall": written, "seconds": 300.0,
+                                        "fault": True}) + "\n")
+        events.append({"wall": wall + 8, "code": "box.dump", "level": "WARN", "source": "box:cell-test",
+                       "text": f"the arm's box dumped its ring: {reason}",
+                       "args": {"reason": reason, "box_path": f"/recorder/dumps/2026-11-29/dump_{letter}_box-own.rrd"}})
+    (here / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
+    return catalog.RobotSpec("arm", "test arm", (catalog.RecorderSource("workstation", here), catalog.RecorderSource("minipc", box_dir)))
+
+
+def test_find_lists_a_box_dump_pair_as_one_row_and_still_loads_both_files(tmp_path: Path):
+    spec = _dumped(tmp_path, (("a", TRIP, T_DUMPS + 1000), ("b", STOPPED, T_DUMPS + 2000)))
+    view = robot_view.plan("arm", between=(str(T_DUMPS), str(T_DUMPS + 3000)), live=False, specs=(spec,), runs=[])
+    rows = [line for line in robot_view.describe(view, moments=False).splitlines() if line.startswith("  dump")]
+    assert len(rows) == 2, rows  # two box dumps, each with its workstation copy: two rows, not four
+    assert all("(box ring + workstation ring)" in row for row in rows) and TRIP in rows[0] and STOPPED in rows[1]
+    listed = robot_view.found(view)["items"]
+    assert [item["id"] for item in listed] == ["dump_a_box-own", "dump_b_box-own"]
+    assert [Path(p).name for p in listed[0]["extra"]["files"]] == ["dump_a_box-own.rrd", "dump_a_box-dump.rrd"]
+    # NOT folded where files are loaded: the viewer still reads all four rings
+    assert sorted(path.name for path in view.files) == ["dump_a_box-dump.rrd", "dump_a_box-own.rrd", "dump_b_box-dump.rrd", "dump_b_box-own.rrd"]
+    assert len([item for item in view.items if item.kind == "dump"]) == 4
+
+
+def test_only_a_real_fault_is_called_a_fault_dump(tmp_path: Path):
+    spec = _dumped(tmp_path, (("a", TRIP, T_DUMPS + 1000), ("b", STOPPED, T_DUMPS + 2000)))
+    dumps = {item.id: item for item in catalog.timeline("arm", specs=(spec,), runs=[], kinds=("dump",))}
+    assert robot_view.dump_words(dumps["dump_a_box-own"]) == "fault dump" and robot_view.dump_words(dumps["dump_a_box-dump"]) == "fault dump"
+    # an operator pause dumps the ring flagged like a fault; it is a dump, not a fault dump (the box's and the copy alike)
+    assert robot_view.dump_words(dumps["dump_b_box-own"]) == "dump" and robot_view.dump_words(dumps["dump_b_box-dump"]) == "dump"
+    lone = Item("arm", "dump", "dump_x", 0.0, 1.0, "box dump: box.dump box:cell-test", None, "workstation", {"fault": True, "real_fault": None})
+    assert robot_view.dump_words(lone) == "dump (cause not recorded here)"
+    assert robot_view.dump_words(Item("arm", "dump", "dump_old", 0.0, 1.0, "fault can_12 code 37", None, "bench", {"fault": True})) == "fault dump"
+
+
+def test_last_fault_header_shows_the_boxs_own_dump_time_and_reason(tmp_path: Path):
+    spec = _dumped(tmp_path, (("a", TRIP, T_DUMPS + 1000), ("b", STOPPED, T_DUMPS + 2000)))
+    view = robot_view.plan("arm", last_fault=True, live=False, specs=(spec,), runs=[])
+    assert f"last fault: {TRIP}" in view.title
+    assert catalog.iso(T_DUMPS + 1000) in view.title and catalog.iso(T_DUMPS + 1013) not in view.title  # when the BOX dumped
+    assert view.cursor == T_DUMPS + 1000 - robot_view.AFTERMATH_S
+    assert (view.focus, view.start, view.end) == ((T_DUMPS + 700, T_DUMPS + 1013), T_DUMPS + 700 - robot_view.FAULT_PAD_S,
+                                                  T_DUMPS + 1013 + robot_view.FAULT_PAD_S)
+    assert sorted(path.name for path in view.files) == ["dump_a_box-dump.rrd", "dump_a_box-own.rrd"]  # both rings load
+
+
+def test_last_fault_header_does_not_call_a_stop_a_fault(tmp_path: Path):
+    spec = _dumped(tmp_path, (("b", STOPPED, T_DUMPS + 2000),))
+    view = robot_view.plan("arm", last_fault=True, live=False, specs=(spec,), runs=[])
+    assert "no real fault in the catalog" in view.title and f"newest flagged dump: {STOPPED}" in view.title
+    assert "last fault:" not in view.title
+    summary = catalog.robots((spec,), runs=[])[0]
+    listing = robot_view.describe_robots([summary])
+    assert "last fault" not in listing and "newest flagged dump (not a fault)" in listing
