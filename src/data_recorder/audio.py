@@ -9,9 +9,9 @@ What the recorder does with each chunk (docs/CONTRACT.md "Audio"):
   * a sound level at `level_rate_hz` (overall, peak and four bands, dB re full scale) as ordinary device scalars on
     `/devices/<microphone>/...`: the one form of sound Rerun, the ring, the low-rate log and any plot can show.
 
-WHY raw PCM, not Opus (measured on rung1_squeeze10.wav, 25 min of the real cell, tests/test_audio.py prints them):
-raw is 691 MB/h before the MCAP's zstd; analysis (band levels, a breakaway's click) needs the exact samples, and raw costs
-no encoder dependency and no CPU on the box. The cost is handled by WHERE it is kept: the audio run is kind "dev" full
+WHY raw PCM, not Opus (measured on rung1_squeeze10.wav, 25 min of the real cell, scripts/audio_replay_proof.py):
+raw is 691 MB/h of samples, 0.58 GB/h in the MCAP after its zstd, against ~29 MB/h for Opus at 64 kb/s; analysis (band
+levels, a breakaway's click) needs the exact samples, and raw costs no encoder dependency and no CPU on the box. The cost is handled by WHERE it is kept: the audio run is kind "dev" full
 tier, so the storage monitor retires its 60 s chunks like any other dev chunk, and hub.plan_uploads sends audio chunks
 only near a WARN/ERROR/dump or when the run is kept (never for routine pick events: rule 2b there).
 

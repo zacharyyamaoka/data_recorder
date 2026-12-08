@@ -7,6 +7,7 @@ files producers already write atomically, and datagrams they fire and forget.
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import json
 import math
@@ -229,16 +230,25 @@ class JpegFileTap(_PollingTap):
 class UdpTap:
     """Receives wire `data-recorder-tap/1` on 127.0.0.1:<port> and logs it. A `control` datagram goes to `on_control`."""
 
+    QUEUE_BYTES = 2 * 1024 * 1024  # datagrams received and not yet logged: ~190 audio chunks (7.6 s), ~10,000 joint samples
+
     def __init__(self, port: int, recorder: Recorder, on_control: Callable[[dict], None] | None = None,
                  host: str = "127.0.0.1", on_event: Callable[[Event], None] | None = None) -> None:
         self.address = (host, port)
         self.recorder = recorder
         self.on_control = on_control
         self.on_event = on_event  # each coded event (an `event` datagram with a `code`), after it is in the ring
-        self.stats: dict[str, int] = {"datagrams": 0, "bad": 0, "unknown_stream": 0, "errors": 0}
+        self.stats: dict[str, int] = {"datagrams": 0, "bad": 0, "unknown_stream": 0, "errors": 0, "dropped": 0}
         self._stop = threading.Event()
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        # Received datagrams waiting for the recorder (added 2026-12-08). WHY a queue between the socket and the recorder:
+        # the kernel's socket buffer is small (net.core.rmem_max 212992 here: ~20 audio datagrams) and drops the NEWEST,
+        # silently, whenever handle() is slow; this one holds QUEUE_BYTES, drops the OLDEST and counts it (stats["dropped"]).
+        self._waiting: collections.deque[bytes] = collections.deque()
+        self._waiting_bytes = 0
+        self._ready = threading.Condition()
+        self._worker: threading.Thread | None = None
 
     def start(self) -> None:
         """Bind now (a port already in use is a configuration error, and raises here), then receive on a thread."""
@@ -255,18 +265,26 @@ class UdpTap:
         self._socket = sock
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="UdpTap", daemon=True)
+        self._worker = threading.Thread(target=self._work, name="UdpTap-handle", daemon=True)
         self._thread.start()
+        self._worker.start()
 
     def stop(self) -> None:
         self._stop.set()
+        with self._ready:
+            self._ready.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._worker is not None:
+            self._worker.join(timeout=2.0)  # it handles what was already received, then ends
+            self._worker = None
         if self._socket is not None:
             self._socket.close()
             self._socket = None
 
     def _run(self) -> None:
+        """Receive only: take each datagram off the socket at once and queue it for `_work`."""
         assert self._socket is not None
         while not self._stop.is_set():
             try:
@@ -275,6 +293,23 @@ class UdpTap:
                 continue
             except OSError:
                 break
+            with self._ready:
+                self._waiting.append(payload)
+                self._waiting_bytes += len(payload)
+                while self._waiting_bytes > self.QUEUE_BYTES and len(self._waiting) > 1:
+                    self._waiting_bytes -= len(self._waiting.popleft())
+                    self.stats["dropped"] += 1
+                self._ready.notify()
+
+    def _work(self) -> None:
+        while True:
+            with self._ready:
+                while not self._waiting and not self._stop.is_set():
+                    self._ready.wait(timeout=0.2)
+                if not self._waiting:
+                    return
+                payload = self._waiting.popleft()
+                self._waiting_bytes -= len(payload)
             try:
                 self.handle(payload)
             except Exception:  # noqa: BLE001 - one bad datagram never stops the tap

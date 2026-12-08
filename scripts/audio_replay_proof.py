@@ -8,7 +8,7 @@ The path (each piece the code that ships, nothing stubbed):
 
     rung1_squeeze10.wav -> obsbot_ptz_camera.microphone_node.MicrophoneService   (the dora node's service: stamps, ring)
       -> obsbot_net.gateway.CameraGateway on a real socket                       (relays to "audio" subscribers)
-      -> obsbot_net.client.CameraClient + tap_bridge.AudioForward                (the workstation bridge)
+      -> obsbot_net.tap_bridge.run() + AudioForward                              (the workstation bridge, as `obsbot-net tap` runs it)
       -> UDP `data-recorder-tap/1` "audio" datagrams -> data_recorder Service    (UdpTap, Recorder, FoxgloveSink live, AudioRunSink)
       -> run/1.x MCAP, read back here with the stock `mcap` reader and compared with the .wav, sample by sample.
 
@@ -111,7 +111,7 @@ def main() -> int:
                         "microphone node replaying --wav from OBSBOT_MIC_REPLAY_START_WALL = <wav>.start")
     arguments = parser.parse_args()
     sys.path.insert(0, str(arguments.obsbot_src))
-    from obsbot_net.client import CameraClient, CameraLinkError
+    from obsbot_net import tap_bridge
     from obsbot_net.gateway import CameraGateway
     from obsbot_net.tap_bridge import AudioForward
     from obsbot_ptz_camera import microphone_node as mic
@@ -158,20 +158,13 @@ def main() -> int:
             return replay
 
         microphone = mic.MicrophoneService(mic.MicrophoneConfig(), source_factory=source, log=lambda _text: None)
-    client = CameraClient("audio-replay-proof", address, audio=True)
-    client.on_audio = forward.offer
-    time.sleep(0.2)
-    stop = threading.Event()
-
-    def bridge() -> None:  # tap_bridge.run()'s loop: pump the gateway connection; each chunk becomes a datagram
-        while not stop.is_set():
-            try:
-                client.pump(0.05)
-            except CameraLinkError:
-                return
-
-    bridge_thread = threading.Thread(target=bridge, daemon=True)
+    # the workstation bridge itself: tap_bridge.run() (what `obsbot-net tap` runs), reconnecting like the service does
+    bridge_log: list[str] = []
+    bridge_thread = threading.Thread(
+        target=tap_bridge.run, args=(address, tap_bridge.TapBridge(out / "tap", always=True)),
+        kwargs={"log": bridge_log.append, "audio": forward}, daemon=True)
     bridge_thread.start()
+    time.sleep(0.5)  # subscribed
     if microphone is not None:
         microphone.start()
         while not (microphone.finished.is_set() and not microphone.pending()):
@@ -183,20 +176,24 @@ def main() -> int:
     else:
         idle_since = time.monotonic()
         seen = 0
-        while time.monotonic() - idle_since < 5.0:  # the dora-run node replays once; done when nothing new for 5 s
+        while time.monotonic() - idle_since < 15.0:  # the dora-run node replays once; done when nothing new for 15 s
             if forward.sent != seen:
                 seen, idle_since = forward.sent, time.monotonic()
             time.sleep(0.1)
-        node_health = client.microphone or {}
+        from obsbot_net.client import CameraClient
+
+        status = CameraClient("audio-replay-proof", address)  # the node's own health, as `obsbot-net status` reads it
+        for _ in range(30):
+            status.pump(0.1)
+        node_health = status.microphone or {}
+        status.close()
         expected_chunks = node_health.get("chunks")
     deadline = time.monotonic() + 30
     while service.recorder.audio_stats().get(MIC, {}).get("chunks", 0) < forward.sent and time.monotonic() < deadline:
         time.sleep(0.05)
     stream_stats = service.recorder.audio_stats().get(MIC, {})
     service._write_discovery()
-    stop.set()
-    bridge_thread.join(timeout=2)
-    client.close()
+    link_losses = sum("link lost" in line for line in bridge_log)
     if gateway is not None:
         gateway.close()
     if microphone is not None:
@@ -251,7 +248,7 @@ def main() -> int:
         "audio_seconds": round(audio_seconds, 2), "first_recorded_s_into_file": round(first_frame / mic.SAMPLE_RATE_HZ, 3), "replay_speed": arguments.speed, "elapsed_s": round(elapsed, 1),
         "chunks": {"node_published": expected_chunks, "bridge_sent": forward.sent, "bridge_not_sent": forward.not_sent,
                    "recorder": stream_stats, "audio_run": run_stats, "tap": tap_stats},
-        "node_health": node_health,
+        "node_health": node_health, "bridge_link_losses": link_losses,
         "mcap": {"files": len(files), "bytes": disk_bytes, "bytes_per_hour": round(disk_bytes / audio_seconds * 3600) if audio_seconds else None,
                  "raw_pcm_bytes_per_hour": mic.SAMPLE_RATE_HZ * mic.BYTES_PER_FRAME * 3600, "messages": len(stamps),
                  "first_stamp": float(stamps[0]) if len(stamps) else None, "last_stamp": float(stamps[-1]) if len(stamps) else None},

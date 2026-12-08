@@ -242,6 +242,7 @@ appended to `<output.dir>/events.jsonl` (`{"wall", "code", "level", "text", "sou
 {"v":1,"stream":"lane","wall":1763060000.12,"component":"arm","state":"descend"}
 {"v":1,"stream":"note","wall":1763060000.12,"name":"cycle","markdown":"**Cycle 3 · missed** · dropped during the hold"}
 {"v":1,"stream":"grasp","wall":1763060000.12,"name":"grasp","matrix":[[1,0,0,0.1],[0,1,0,0],[0,0,1,-0.6],[0,0,0,1]],"width":0.05}
+{"v":1,"stream":"audio","wall":1763060000.12,"device":"obsbot_mic","sample_rate":48000,"channels":2,"sample_index":1920,"stream_id":"19b0c2","pcm_b64":"…"}
 {"v":1,"stream":"control","op":"dump","reason":"manual"}
 ```
 
@@ -298,6 +299,7 @@ rig = "bam-arm"                       # the discovery doc's rig:<name>
 [[tap]]   kind = "jpeg-file", camera = "obsbot", path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
 [[tap]]   kind = "box-joint-state", box = "cell-3lf70284", host = "192.168.1.67", ssh_port = 22222, ssh_key = "~/.ssh/id_ed25519_cell", rate_hz = 10.0, stale_after_s = 3.0, link_timeout_s = 10.0, enabled = true
 [[device]] name = "can_17", key = "moteus:FDA81D29/can:17", label = "claw (CAN 17)"
+[audio]   run = false, run_root = "", run_robot = "", rotate_s = 3600, level_rate_hz = 10.0
 [control_cycle] late_factor = 1.25, min_ticks = 50, yellow_late_percent = 3.0, red_late_percent = 5.0, yellow_tick_p999_ms = 60.0, red_tick_p999_ms = 80.0, yellow_exchange_p99_ms = 10.0, red_exchange_p99_ms = 20.0
 ```
 
@@ -355,3 +357,55 @@ CAN round trip through the fdcanusb) and pick_loop.json `exchange_budget.tick_ms
   own; the rig's "any coded error" rule dumps the ring on a red one.
 - `robot-view bam-arm --today`: a `Control loop` line over the day's sessions (late ticks pooled exactly; p99.9 and USB p99 the
   median session's; worst maxima) plus the worst non-green sessions. `--run <session>` and `--find` on it: that session's record per gate.
+
+## Audio (added 2026-12-08, adds-only)
+
+A microphone is a stream like any other: a producer sends its chunks to the UDP tap, and the recorder plays, stores and
+measures them. Zach, 2026-12-08: "this should just be a standard stream via all our regular data recorder stuff".
+`audio.py` holds the code and its WHY; `tests/test_audio.py` pins it; `scripts/audio_replay_proof.py` replays a real
+recording of the cell through the whole path and reads it back.
+
+- **Wire** (`"stream": "audio"`, above): `pcm_b64` is base64 of interleaved little-endian signed 16-bit samples; `wall` is
+  the time of the chunk's **first** sample on the producer's clock; `sample_index` is that sample's count since the stream
+  started and `stream_id` changes when the count restarts. Keep a chunk under 0.2 s (one datagram). `tap.Publisher.audio()`
+  sends it. The first producer is the OBSBOT's microphone (bam_ws obsbot_ptz_camera: the `obsbot_microphone` dora node,
+  relayed by `obsbot-net tap`), 40 ms chunks, device name `obsbot_mic`.
+- **Library**: `recorder.audio(microphone, pcm, sample_rate=, channels=, sample_index=None, stream_id="")` inside
+  `recorder.at(wall=<first sample>)`. `recorder.audio_stats()` gives, per microphone, chunks, frames and what the stream
+  lost before it arrived (`gaps`, `dropped_frames`, `repeats`, `restarts`), counted from the sample indexes; a repeat is dropped.
+- **Where the samples go**: only to sinks with `accepts_audio = True`. Never into an `.rrd`, the RAM ring or the low tier
+  (Rerun plays no sound; 300 s of PCM in the ring is 58 MiB).
+  - `FoxgloveSink`: `foxglove.RawAudio` (`pcm-s16`, protobuf, the SDK's channel) on `/devices/<microphone>/audio/<domain>`.
+    The Audio panel of the generated layouts plays it live.
+  - `AudioRunSink` (`[audio] run = true`): the same message as JSON (`data` base64, the real `foxglove.RawAudio` schema) in a
+    **full-tier run/1.x run** named `audio <rig>`, `robot` = the rig, kind `dev`, one run per `rotate_s`, 60 s MCAP chunks.
+    Its stamps are the producer's: MCAP `log_time` and the message's `timestamp` are the block's first sample.
+    At most 250 chunks (10 s) wait in RAM; past that the **oldest** is dropped, counted (`stats`, discovery doc `audio.run`)
+    and written as an `audio.dropped` WARN event with its `[start, end]`. `write()` never waits.
+- **The level** (every sink, so Rerun, the ring, the low tier and plots have it): `level_rate_hz` windows a second, each
+  stamped at its middle, as device scalars `/devices/<microphone>/<field>/<domain>` (Foxglove: topic `/devices/<microphone>`):
+  `sound_dbfs` (RMS of the mono mix), `sound_peak_dbfs`, `band_20_300hz_dbfs`, `band_300_1000hz_dbfs`, `band_1_3khz_dbfs`,
+  `band_3_8khz_dbfs`; dB re full scale, silence reads -120. A window never spans a gap.
+- **Raw, not Opus** (measured on `rung1_squeeze10.wav`, 25 min of the cell, 48 kHz stereo): raw is 691 MB/h of samples,
+  0.58 GB/h in the MCAP after its zstd (240 MB for 24.9 min; base64 costs a third, zstd takes it back); Opus at 64 kb/s
+  would be 29 MB/h. Recording it costs ~90 CPU-seconds per hour of sound on the workstation (2.5 % of one core, the whole
+  path from the gateway to the file). Raw was chosen because the analysis that
+  started this (band levels, a stick-slip click against a 20 ms control tick) needs the exact samples, and raw adds no
+  encoder dependency and no CPU where the microphone is. The bytes are handled by retention instead:
+  - the audio run is kind `dev`, full tier: the storage monitor retires it like any other dev run (its policy today: 14
+    days by age, so at most ~195 GB on `/archive` if the microphone ran 24 h a day);
+  - `hub.plan_uploads` rule 2b: a chunk with raw audio goes to Foxglove only from a kept run or within `pad_s` of a WARN,
+    an ERROR or a dump, never for routine `pick.*` / `session.*` events (that would be ~0.6 GB for every hour picked);
+  - to keep a stretch of sound, keep its run (`data-recorder runs --keep <run_id>`).
+  If sound for the whole timeline on the hub is wanted later, the place is a `CompressedAudio` (Opus) copy in the low tier;
+  it is not built.
+- **Loss is counted, never hidden**: nothing on the path waits. The producer's ring (2 s), the tap's queue and the audio
+  run's ring (10 s) each drop their **oldest** and count it; every loss also shows as a sample-index gap in `audio_stats()`
+  (the discovery doc's `audio`) or as an `audio.dropped` event, and Foxglove's Audio panel shows the hole.
+- **The UDP tap queues what it receives** (2026-12-08, all streams): one thread only takes datagrams off the socket, a
+  second logs them; between them at most `UdpTap.QUEUE_BYTES` (2 MiB: ~190 audio chunks, 7.6 s) wait, the oldest dropped
+  past that and counted in the tap's `stats["dropped"]`. WHY: the kernel's socket buffer is capped by `net.core.rmem_max`
+  (212992 bytes on the workstation: ~20 audio datagrams) and drops the newest, silently, whenever logging is slow.
+
+`[audio]` keys: `run` (default `false`; `rigs/bam_arm.toml` sets `true`), `run_root` (`""` = the runs root), `run_robot`
+(`""` = `rig`), `rotate_s` (3600), `level_rate_hz` (10; 0 = no level scalars).

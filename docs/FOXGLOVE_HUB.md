@@ -82,6 +82,9 @@ It is a pure function: the same inputs always give the same plan.
 1. Skip anything Foxglove cannot index, and anything the ledger says is already up.
 2. **Never raw camera at full rate.** A full-tier chunk is dropped when it has a picture topic *and* more than 50 kB/s of
    data. Without the byte rate, a camera-named topic would drop the sppm runs' small `/camera/look` results.
+   2b. **Raw sound only where it matters** (2026-12-08). A full-tier chunk with a microphone's PCM topic (`…/audio/<domain>`,
+   ~9 MB a minute) goes up only from a kept run or within `pad_s` of a WARN, an ERROR or a dump. Routine `pick.*` and
+   `session.*` events do not qualify: they would send nearly every minute of a working day (~0.6 GB per hour picked).
 3. The **low tier always** goes up, newest first.
 4. Then runs marked **keep** (`data-recorder runs --keep`), and **sim runs whole**: a sim device shows nothing otherwise, and they are small (all 93 `sim:bam_fb_v2` chunks are 12.6 MB).
 5. Then **full rate only near an event worth it**: WARN/ERROR, a dump, or a `pick.*`, `fault*` or `session.*` code, padded

@@ -295,6 +295,49 @@ def test_a_stalled_writer_drops_the_oldest_and_never_blocks(tmp_path: Path, monk
     assert events[0]["fields"]["level"] == "WARN" and events[0]["start"] == pytest.approx(start_wall + lost[0] * 0.04)
 
 
+def test_a_slow_recorder_makes_the_tap_drop_its_oldest_datagrams_and_count_them(monkeypatch):
+    """The recorder is busy for a while (handle() blocked): the tap keeps taking datagrams off the socket into a 2 MiB
+    queue, the OLDEST go past that, the count says how many, and what is logged afterwards is the newest sound."""
+    from data_recorder.taps import UdpTap
+
+    sound = Collect(True)
+    recorder = Recorder(domain="real", sinks=[sound], blueprint=False)
+    udp_port = _port(socket.SOCK_DGRAM)
+    tap = UdpTap(udp_port, recorder)
+    gate = threading.Event()
+    real_handle = UdpTap.handle
+
+    def blocked(self, payload):
+        gate.wait()
+        real_handle(self, payload)
+
+    monkeypatch.setattr(UdpTap, "handle", blocked)
+    tap.start()
+    publisher = Publisher(port=udp_port)
+    total = 400  # 16 s of sound, 4.1 MB of datagrams, against a 2 MiB queue
+    pcm = bytes(4 * CHUNK_FRAMES)
+    for index in range(total):
+        publisher.audio(MIC, pcm, sample_rate=RATE_HZ, channels=CHANNELS, wall=1_800_000_000.0 + index * 0.04,
+                        sample_index=index * CHUNK_FRAMES, stream_id="s")
+        time.sleep(0.0005)  # the receive thread keeps up; nothing is lost in the kernel
+    deadline = time.time() + 5
+    while tap.stats["dropped"] + len(tap._waiting) < total - 1 and time.time() < deadline:
+        time.sleep(0.01)
+    assert tap._waiting_bytes <= UdpTap.QUEUE_BYTES and tap.stats["dropped"] > 150
+    gate.set()
+    deadline = time.time() + 10
+    while len([r for r in sound.records if r.kind == "audio"]) + tap.stats["dropped"] < total and time.time() < deadline:
+        time.sleep(0.01)
+    tap.stop()
+    publisher.close()
+    kept = [r.archetype.sample_index // CHUNK_FRAMES for r in sound.records if r.kind == "audio"]
+    assert len(kept) + tap.stats["dropped"] == total and tap.stats["errors"] == 0
+    assert kept[-1] == total - 1 and kept[1:] == list(range(kept[1], total)), "the newest chunks are the ones kept"
+    stats = recorder.audio_stats()[MIC]
+    assert stats["dropped_frames"] == (total - len(kept)) * CHUNK_FRAMES  # the same loss, seen from the sample indexes
+    recorder.close()
+
+
 # ---------------------------------------------------------------- the cell's own recording through the recorder
 
 
