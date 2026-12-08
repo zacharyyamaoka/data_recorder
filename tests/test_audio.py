@@ -242,6 +242,34 @@ def test_tap_to_live_foxglove_and_a_sample_exact_mcap(tmp_path: Path):
     assert json.loads(schema.data)["properties"]["data"]["contentEncoding"] == "base64"
 
 
+def test_the_recorded_json_message_is_foxgloves_own_raw_audio_schema():
+    """Foxglove's schema is the oracle, not ours: the SDK's protobuf descriptor of foxglove.RawAudio must parse the JSON
+    message the audio run writes (every field name and type, `data` as base64 bytes) and give the samples back.
+    Needs `protobuf` (not a dependency: `uv run --with protobuf pytest tests/test_audio.py -k own_raw_audio`)."""
+    protobuf = pytest.importorskip("google.protobuf")
+    del protobuf
+    from foxglove.messages import RawAudio
+    from google.protobuf import descriptor_pb2, descriptor_pool, json_format, message_factory
+
+    official = RawAudio.get_schema()
+    assert official.name == audio.RAW_AUDIO_TYPE
+    pool = descriptor_pool.DescriptorPool()
+    for file in descriptor_pb2.FileDescriptorSet.FromString(official.data).file:
+        pool.Add(file)
+    message_class = message_factory.GetMessageClass(pool.FindMessageTypeByName("foxglove.RawAudio"))
+    official_fields = {field.name for field in message_class.DESCRIPTOR.fields}
+    assert set(audio.RAW_AUDIO_SCHEMA["properties"]) == official_fields  # our JSON schema names exactly Foxglove's fields
+    samples = _noise(1)
+    document = audio.raw_audio_message(audio.AudioFrames(samples.tobytes(), RATE_HZ, CHANNELS), 1_800_000_000.25)
+    plain = json.loads(json.dumps(document))
+    # WHY the timestamp apart: protobuf's own JSON spells a Timestamp as an RFC 3339 string; Foxglove's JSON schemas spell
+    # it {sec, nsec}, as every foxglove.Log and CompressedImage this recorder already writes does (runs.foxglove_time)
+    assert plain.pop("timestamp") == runs.foxglove_time(1_800_000_000.25) == {"sec": 1_800_000_000, "nsec": 250_000_000}
+    parsed = json_format.ParseDict(plain, message_class())  # raises on an unknown or mistyped field
+    assert parsed.data == samples.tobytes() and parsed.format == "pcm-s16"
+    assert (parsed.sample_rate, parsed.number_of_channels) == (RATE_HZ, CHANNELS)
+
+
 def test_a_stalled_writer_drops_the_oldest_and_never_blocks(tmp_path: Path, monkeypatch):
     """The disk stalls (the MCAP writer thread stops taking messages): write() still returns at once, at most
     `max_pending` chunks wait in RAM, the OLDEST waiting sound is what goes, and the hole is on the timeline as an event."""
