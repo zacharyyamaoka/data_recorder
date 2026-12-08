@@ -255,6 +255,49 @@ def last_phase(folder: Path | str) -> Phase | None:
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class ArmLine:
+    """Any line of the arm container's log, `session N:` or not ("PAUSE: holding at the session boundary", "release ...")."""
+
+    t: float
+    mode: str
+    text: str  # without the devices={...} block; a trailing JSON object stays
+
+
+ARM_ANY = re.compile(r"^(?P<stamp>\S+Z) arm\[(?P<mode>[^\]]+)\] (?P<text>.*)$")
+RELEASE = re.compile(r'^release\b.*?"release":\s*"(?P<sha>[0-9a-f]{7,})"')
+
+
+def arm_lines(folder: Path | str, files: int = 2) -> list[ArmLine]:
+    """Every line of the newest `files` day files of arm_log/, time order (`robot-view --now` reads the phase the arm
+    last logged and the release it started with; two files cover a container that started before UTC midnight)."""
+    out = []
+    for path in sorted(Path(folder).glob("arm_*.log"))[-files:]:
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            match = ARM_ANY.match(line.strip())
+            if not match:
+                continue
+            try:
+                out.append(ArmLine(stamp_time(match.group("stamp")), match.group("mode"), DEVICES.sub("", match.group("text")).strip()))
+            except ValueError:
+                continue
+    return sorted(out, key=lambda line: line.t)
+
+
+def last_release(lines: Iterable[ArmLine]) -> tuple[float, str] | None:
+    """(when, release sha) of the newest `arm[run] release {"release": "<sha>", ...}` line, or None."""
+    found = None
+    for line in lines:
+        match = RELEASE.match(line.text)
+        if match:
+            found = (line.t, match.group("sha"))
+    return found
+
+
 # ── one session folder ───────────────────────────────────────────────────────────────────────────────────────────
 
 
