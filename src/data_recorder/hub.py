@@ -70,6 +70,11 @@ UPLOADABLE = (".mcap", ".bag")  # what Foxglove indexes (docs: Foxlet WATCH_INCL
 # joints; the name rule alone dropped 910 of their chunks. 50 kB/s is ~4.3 GB/day, a 640x480 JPEG at ~1 Hz.
 CAMERA_TOPIC = re.compile(r"camera|image|jpe?g|rgb|depth|video|frame|cloud|obsbot|d4[0-9]5", re.IGNORECASE)
 RAW_CAMERA_BYTES_PER_S = 50_000
+# WHY the low tier's picture rate is taken over a minute at least: the always-on low tier keeps one frame a minute per camera
+# (sinks.LowRateRunSink image_every_s = 60), and each frame lands alone in a zero-length chunk; over the old 1 s floor a
+# 0.3 MB frame read as 300 kB/s of raw camera, so 80 of 80 such chunks in two days were skipped (measured 2026-12-08) and
+# the camera glance never reached the device timeline. A "low" chunk that really streams pictures still exceeds the rate.
+LOW_TIER_FRAME_EVERY_S = 60.0
 # A microphone's PCM topic (schema.audio_path: /devices/<microphone>/audio/<domain>). 48 kHz stereo S16 is 192 kB/s raw.
 RAW_AUDIO_TOPIC = re.compile(r"/audio(/|$)")
 RAW_AUDIO_BYTES_PER_S = 50_000
@@ -153,8 +158,8 @@ class Recording:
 
     @property
     def has_camera(self) -> bool:
-        """A picture topic AND a picture-sized byte rate: raw camera, not a look's result."""
-        seconds = max(self.end - self.start, 1.0)
+        """A picture topic AND a picture-sized byte rate: raw camera, not a look's result or the low tier's glance."""
+        seconds = max(self.end - self.start, LOW_TIER_FRAME_EVERY_S if self.tier == "low" else 1.0)
         # WHY not an audio topic: the OBSBOT's microphone is /devices/obsbot_mic/audio/..., camera-named but sound (rule 2b)
         return (any(CAMERA_TOPIC.search(topic) and not RAW_AUDIO_TOPIC.search(topic) for topic in self.topics)
                 and self.bytes / seconds > RAW_CAMERA_BYTES_PER_S)
@@ -570,7 +575,8 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
     2. never raw camera at full rate (a full-tier chunk with a camera topic);
     2b. raw audio (a full-tier chunk with a microphone's PCM, ~0.7 GB/h) only from a kept run or near a warning, a fault
        or a dump: never for routine pick or session events, which would send nearly every minute of a working day;
-    3. the low tier, always (newest first);
+    3. the low tier, always (newest first), its one camera frame a minute included; a "low" chunk that still streams
+       pictures (over RAW_CAMERA_BYTES_PER_S across a minute or more) only near an event;
     4. runs marked keep, and sim runs whole (a sim device shows nothing otherwise; they are small);
     5. full rate only when the chunk overlaps an event worth it, padded by `budget.pad_s`;
     then greedily, in that order, while it fits `budget.remaining_bytes`; the rest is "over budget".
