@@ -143,3 +143,31 @@ def test_the_arm_rig_turns_it_on_and_a_silent_rig_keeps_what_it_had(tmp_path):
     rig = tmp_path / "rig.toml"
     rig.write_text("[lowrate]\nenabled = true\n")
     assert not load_config(rig).lowrate.mcap
+
+
+def test_a_low_tier_run_is_stamped_from_its_first_record_not_from_the_wall_clock(tmp_path):
+    """A backfill or a lagging tap writes records whose clock is not now: the run's folder, id, start, t0 and end follow the
+    records, so the catalog files it under the day the data is from."""
+    from datetime import datetime, timezone
+
+    from data_recorder import Recorder
+    from data_recorder.sinks import LowRateRunSink
+
+    first = datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+    sink = LowRateRunSink(tmp_path, robot="bam-arm", rate_hz=1000.0)
+    recorder = Recorder(domain="real", sinks=[sink])
+    for index in range(5):
+        recorder.set_time(wall=first + index * 0.5)
+        recorder.joints({"revolute_5": 0.1 * index})
+    recorder.close()
+    (run,) = sink.runs
+    assert run.parent.name == "2026-11-01" and run.name.startswith("20261101T120000Z-lowrate-bam-arm-")
+    manifest = json.loads((run / "run.json").read_text())
+    assert manifest["started_utc"] == "2026-11-01T12:00:00.000Z" and manifest["t0_epoch"] == first
+    assert manifest["ended_utc"] == "2026-11-01T12:00:02.000Z"  # its last record, not the moment the backfill finished
+    assert [t for _topic, _schema, t, _m in _messages(run)] == pytest.approx([first + index * 0.5 for index in range(5)])
+    # a run opened without a start is stamped now, as before
+    with runs.record("plain", root=tmp_path / "plain", live=False) as plain:
+        assert abs(plain.started - time.time()) < 5.0
+    assert abs(datetime.fromisoformat(json.loads((plain.path / "run.json").read_text())["ended_utc"].replace("Z", "+00:00")).timestamp()
+               - time.time()) < 5.0
