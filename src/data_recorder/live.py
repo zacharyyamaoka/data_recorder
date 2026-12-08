@@ -322,23 +322,90 @@ def _free_port() -> int:
 # ---------------------------------------------------------------- Foxglove
 
 
+class ClientMessages:
+    """A foxglove.websocket.ServerListener that hands every client-published message to `callback(topic, message, client_id)`.
+
+    `message` is the decoded JSON for a json channel (the only encoding the server then advertises), else the raw bytes; a
+    payload that is not valid JSON arrives as bytes too, so the callback can refuse it by name. The callback runs on the
+    SDK's thread: keep it short (put the message on a queue). An exception in it is counted in `errors`, never raised into
+    the server. Added 2026-12-07 (teleop, docs/TELEOP.md): the protocol's client-publish half, opt in per server.
+    """
+
+    def __init__(self, callback: Any) -> None:
+        self.callback = callback
+        self.channels: dict[tuple[int, int], Any] = {}  # (client id, client channel id) -> foxglove ClientChannel
+        self.received = 0
+        self.errors = 0
+        self.last_error: str | None = None
+
+    # WHY explicit no-ops: foxglove-sdk 0.31 calls every ServerListener method the object lacks and logs "Callback failed:
+    # AttributeError" per call (measured 2026-12-07); subscribe/unsubscribe come with every client, the rest only with
+    # capabilities this listener never turns on.
+    def on_subscribe(self, client: Any, channel: Any) -> None:
+        return None
+
+    def on_unsubscribe(self, client: Any, channel: Any) -> None:
+        return None
+
+    def on_client_advertise(self, client: Any, channel: Any) -> None:
+        self.channels[(client.id, channel.id)] = channel
+
+    def on_client_unadvertise(self, client: Any, client_channel_id: int) -> None:
+        self.channels.pop((client.id, client_channel_id), None)
+
+    def on_message_data(self, client: Any, client_channel_id: int, data: bytes) -> None:
+        channel = self.channels.get((client.id, client_channel_id))
+        if channel is None:
+            return
+        self.received += 1
+        payload: Any = bytes(data)
+        if channel.encoding == "json":
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                pass
+        try:
+            self.callback(channel.topic, payload, client.id)
+        except Exception as error:  # noqa: BLE001 - a bad command must never take the server down
+            self.errors += 1
+            self.last_error = f"{type(error).__name__}: {error}"
+
+
+def client_publish_options(on_client_message: Any) -> dict[str, Any]:
+    """foxglove.start_server keyword arguments that turn on client publish (JSON only) and route it to `on_client_message`;
+    {} for None, so a server started without it behaves exactly as before.
+
+    WHY JSON only: every command a person or a dashboard sends is small, and the Foxglove app's Publish panel sends JSON on a
+    foxglove-websocket connection; one encoding is one parser to trust."""
+    if on_client_message is None:
+        return {}
+    from foxglove.websocket import Capability
+
+    return {"capabilities": [Capability.ClientPublish], "supported_encodings": ["json"],
+            "server_listener": ClientMessages(on_client_message)}
+
+
 class FoxgloveLive(LiveSink):
     """A Foxglove WebSocket server on loopback (port 8765, the next free one if taken), one JSON channel per topic.
 
     Its own `foxglove.Context` so two runs in one process never share channels. Needs the `foxglove` extra.
+    `on_client_message(topic, message, client_id)` (default off) also accepts messages clients publish (client_publish_options).
     """
 
-    def __init__(self, *, run_id: str, name: str, port: int = FOXGLOVE_PORT) -> None:
+    def __init__(self, *, run_id: str, name: str, port: int = FOXGLOVE_PORT, on_client_message: Any = None) -> None:
         import foxglove
 
         self._foxglove = foxglove
         self._context = foxglove.Context()
         self._channels: dict[str, Any] = {}
+        options = client_publish_options(on_client_message)
+        self.listener = options.get("server_listener")
         try:
-            self._server = foxglove.start_server(name=name, host=LOOPBACK, port=port, context=self._context, session_id=run_id)
+            self._server = foxglove.start_server(name=name, host=LOOPBACK, port=port, context=self._context, session_id=run_id,
+                                                 **options)
         except Exception:
             self._server = foxglove.start_server(name=name, host=LOOPBACK, port=_free_port(), context=self._context,
-                                                 session_id=run_id)
+                                                 session_id=run_id, **options)
         self.port = self._server.port
         from data_recorder.sinks import open_in_foxglove
 

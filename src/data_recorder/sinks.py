@@ -589,26 +589,33 @@ class FoxgloveTopics:
                 self._publish(topic, self._pending.pop(topic))
 
 
-def _bind_server(foxglove: Any, *, name: str, host: str, port: int, context: Any) -> Any:
+def _bind_server(foxglove: Any, *, name: str, host: str, port: int, context: Any, **options: Any) -> Any:
     """foxglove.start_server on `port`, else on a free port. WHY (as live.FoxgloveLive): a script holding 8765 must never cost
-    the always-on robot its Foxglove backend; the discovery doc reports the port it really got."""
+    the always-on robot its Foxglove backend; the discovery doc reports the port it really got. `options` go to start_server
+    as given (live.client_publish_options)."""
     try:
-        return foxglove.start_server(name=name, host=host, port=port, context=context)
+        return foxglove.start_server(name=name, host=host, port=port, context=context, **options)
     except Exception:  # noqa: BLE001 - the port is taken (or refused): any free one
         with socket.socket() as probe:
             probe.bind((host if host not in ("", "0.0.0.0") else LOOPBACK, 0))
             free = probe.getsockname()[1]
-        return foxglove.start_server(name=name, host=host, port=free, context=context)
+        return foxglove.start_server(name=name, host=host, port=free, context=context, **options)
 
 
 class FoxgloveSink(Sink):
     """The recorder's records as Foxglove channels (FoxgloveTopics) on a WebSocket server and, given a device token, Remote
     Access. One `foxglove.Context` per sink, so a script's own `record(live="foxglove")` in the same process never shares
-    channels. If `port` is taken, a free one is used and `port` / the status say which."""
+    channels. If `port` is taken, a free one is used and `port` / the status say which.
+
+    `on_client_message(topic, message, client_id)` (default None: off, as the always-on service runs it) turns on the
+    protocol's client publish, JSON only, and hands each client message to the callback (live.client_publish_options)."""
 
     def __init__(self, host: str = LOOPBACK, port: int = 8765, *, name: str = "data-recorder",
-                 remote_access: bool = False, device_token: str | None = None, api_url: str | None = None) -> None:
+                 remote_access: bool = False, device_token: str | None = None, api_url: str | None = None,
+                 on_client_message: Any = None) -> None:
         import foxglove
+
+        from data_recorder.live import client_publish_options
 
         self._foxglove = foxglove
         self.context = foxglove.Context()
@@ -617,7 +624,9 @@ class FoxgloveSink(Sink):
         self.stats = {"messages": 0, "skipped": 0}
         self.topics = FoxgloveTopics(self._send)
         self.requested_port = port
-        self.server = _bind_server(foxglove, name=name, host=host, port=port, context=self.context)
+        options = client_publish_options(on_client_message)
+        self.listener = options.get("server_listener")
+        self.server = _bind_server(foxglove, name=name, host=host, port=port, context=self.context, **options)
         self.port = self.server.port
         self.url = f"ws://{host if host not in ('0.0.0.0', '') else LOOPBACK}:{self.port}"
         self.gateway = None
