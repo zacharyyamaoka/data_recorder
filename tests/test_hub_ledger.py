@@ -259,3 +259,53 @@ def test_a_staged_file_still_uploads_via_api(tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "hub_events", lambda *a: [])
     assert "k1" in hub.sync("bam-arm", 0.0, via="foxlet", dry_run=True, ledger_dir=tmp_path).plan
     assert "k1" not in hub.sync("bam-arm", 0.0, via="api", dry_run=True, ledger_dir=tmp_path).plan
+
+
+# ---------------------------------------------------------------- staged rows expire
+
+
+def test_a_staged_row_expires_so_a_foxlet_sync_stages_it_again(tmp_path, monkeypatch):
+    """Nothing here learns that Foxlet uploaded a file, so 'staged' used to block it forever. A row older than
+    STAGED_EXPIRY_S no longer counts: the next Foxlet sync hands the file over again (the hard link is idempotent)."""
+    low = _one_low(tmp_path, monkeypatch)
+    ledger, outbox, now = tmp_path / "ledger", tmp_path / "outbox", time.time()
+    hub._note("bam-arm", {"kind": "staged", "key": low.key, "bytes": low.bytes, "wall": now - 25 * 3600}, ledger)
+    assert hub.staged_keys("bam-arm", ledger) == frozenset()
+    dry = hub.sync("bam-arm", 0.0, until=10_000.0, via="foxlet", dry_run=True, ledger_dir=ledger)
+    assert [u.recording.key for u in dry.plan.uploads] == [low.key] and not dry.plan.skipped
+    assert hub.STAGED_EXPIRY_S == 24 * 3600 and hub.expired_staged_keys("bam-arm", ledger) == {low.key}
+    hub.sync("bam-arm", 0.0, until=10_000.0, via="foxlet", dry_run=False, outbox=outbox, ledger_dir=ledger, foxlet=True)
+    assert (outbox / "bam-arm" / low.key).exists()
+    # staged afresh: waiting again, no longer expired, and skipped until it expires or is confirmed
+    assert hub.staged_keys("bam-arm", ledger) == {low.key} and hub.expired_staged_keys("bam-arm", ledger) == frozenset()
+    again = hub.sync("bam-arm", 0.0, until=10_000.0, via="foxlet", dry_run=True, ledger_dir=ledger)
+    assert [(skip.recording.key, skip.reason) for skip in again.plan.skipped] == [(low.key, "staged, Foxlet not confirmed")]
+
+
+def test_a_staged_row_an_hour_old_still_waits_and_a_confirmed_one_is_never_expired(tmp_path, monkeypatch):
+    low = _one_low(tmp_path, monkeypatch)
+    ledger, now = tmp_path / "ledger", time.time()
+    hub._note("bam-arm", {"kind": "staged", "key": low.key, "bytes": low.bytes, "wall": now - 3600}, ledger)
+    hub._note("bam-arm", {"kind": "staged", "key": "old/run.0001.mcap", "bytes": 5, "wall": now - 10 * 86400}, ledger)
+    hub.note_upload("bam-arm", "old/run.0001.mcap", 5, via="foxlet", directory=ledger)
+    assert hub.staged_keys("bam-arm", ledger) == {low.key}
+    assert hub.expired_staged_keys("bam-arm", ledger) == frozenset()  # confirmed: neither waiting nor expired
+    dry = hub.sync("bam-arm", 0.0, until=10_000.0, via="foxlet", dry_run=True, ledger_dir=ledger)
+    assert [skip.reason for skip in dry.plan.skipped] == ["staged, Foxlet not confirmed"]
+
+
+def test_ledger_status_says_how_many_staged_files_wait_and_how_many_expired(tmp_path):
+    now = time.time()
+    hub._note("bam-arm", {"kind": "staged", "key": "a/run.0001.mcap", "bytes": 10, "wall": now - 60}, tmp_path)
+    hub._note("bam-arm", {"kind": "staged", "key": "a/run.0001.mcap", "bytes": 10, "wall": now - 30}, tmp_path)  # staged twice: one file
+    hub._note("bam-arm", {"kind": "staged", "key": "b/run.0001.mcap", "bytes": 10, "wall": now - 3 * 86400}, tmp_path)
+    hub._note("bam-arm", {"kind": "staged", "key": "c/run.0001.mcap", "bytes": 999_000_000_000, "wall": now - 60}, tmp_path)
+    hub.note_upload("bam-arm", "c/run.0001.mcap", 1_000_000_000, directory=tmp_path)  # staged, then confirmed: uploaded only
+    hub._note("bam-arm", {"kind": "event", "key": "event:k", "id": "evt_1"}, tmp_path)
+    line = hub.ledger_status("bam-arm", tmp_path, now=now)
+    assert "\n" not in line and line.startswith(f"device bam-arm: ledger {hub.ledger_path('bam-arm', tmp_path)}: ")
+    assert "1 staged for Foxlet, not confirmed" in line
+    assert "1 more expired (staged over 24 h ago, never confirmed: the next Foxlet sync stages it again)" in line
+    assert "1 uploaded (1.00 GB)" in line and "1 event posted" in line
+    empty = hub.ledger_status("sim-x", tmp_path, now=now)
+    assert "0 staged for Foxlet" in empty and "expired" not in empty  # nothing expired: the line stays short
