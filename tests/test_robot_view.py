@@ -540,3 +540,14 @@ def test_now_is_a_command(box: Box, status, discovery, monkeypatch, capsys):
     monkeypatch.setattr(robot_view, "now_screen", lambda robot, **kwargs: seen.setdefault("robot", robot) and "the screen")
     assert robot_view.main(["bam-arm", "--now"]) == 0 and seen["robot"] == "bam-arm"
     assert "the screen" in capsys.readouterr().out
+
+
+def test_now_without_the_status_page_reads_the_why_the_arm_logged(box: Box, discovery):
+    # verbatim shape (2026-12-08T17:59:19Z): the PAUSE line carries the operator's reason as a JSON tail
+    _raw(box, "2026-12-08T17:59:19.004648000Z", 'PAUSE: holding at the session boundary devices={"d435": "042222070792"} '
+         '{"why": "A_TO_B WINDOW: filmed no-pick exercise for Zach (session Robot pick rate optimization)"}')
+    text = robot_view.now_screen("bam-arm", now=T_NOW, status=None, discovery=discovery, specs=box.specs)
+    phase, why = _fact(text, "Phase"), _fact(text, "Why")
+    assert "PAUSE: holding at the session boundary" in phase and '{"why"' not in phase
+    assert WHY in why and "pulled arm log" in why and "STALE" in why and "5 min ago" in why  # 329 s before T_NOW: not a live reading
+    assert box_sessions.arm_lines(box.dest / "arm_log")[-1].data == {"why": WHY}
