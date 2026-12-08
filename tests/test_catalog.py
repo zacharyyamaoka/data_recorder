@@ -437,3 +437,48 @@ def test_last_fault_falls_back_to_the_newest_flagged_dump_when_none_is_real(tmp_
     write_dumps(tmp_path / "minipc", [("dump_b_arm-stopped.rrd", STOPPED, T0 + 2000, True),
                                       ("dump_c_look-here.rrd", "look here", T0 + 3000, False)], "/recorder")
     assert catalog.last_fault("arm", (spec,)).label == STOPPED
+
+
+# ---------------------------------------------------------------- wave 2: what a listing says about a pair and a session's end
+
+
+def test_the_last_fault_as_listed_is_the_box_dumps_own_entry(dumped: RobotSpec, world):
+    listed = catalog.last_fault_listed("arm", (dumped,))
+    # the trip is the last real fault; its workstation copy was written 13 s after the box's own dump
+    assert listed.id == "dump_a_any-coded-error-pick-trip-recovery-box-recorder" and listed.extra["written"] == T0 + 1000
+    assert listed.label == f"{TRIP} (box ring + workstation ring)" and listed.extra["real_fault"] is True
+    assert [Path(p).name for p in listed.extra["files"]] == ["dump_a_any-coded-error-pick-trip-recovery-box-recorder.rrd", "dump_1_box-dump.rrd"]
+    assert listed.extra["copy"] == catalog.last_fault("arm", (dumped,)).id  # the same fault `last_fault` ranks first
+    # a dump with no twin is listed as itself
+    spec, _, _ = world
+    assert catalog.last_fault_listed("arm", (spec,)) == catalog.last_fault("arm", (spec,))
+    assert catalog.last_fault_listed("nobody", (spec,)) is None
+
+
+def test_a_session_item_carries_the_boxs_own_words_for_its_end_and_its_failures(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ROBOT_VIEW_CACHE", str(tmp_path / "cache"))
+    dest = tmp_path / "minipc"
+    paused, tried = "pick_loop_full_arm_repick_real_20261208T162204Z", "pick_loop_full_arm_repick_real_20261208T163000Z"
+    for name, summary in ((paused, {"attempts": 0, "successes": 0}),
+                          (tried, {"attempts": 1, "successes": 0, "failures": {"details": {"grasp: wedged under the guard (J2 stalled)": 1}}})):
+        (dest / "runs" / name).mkdir(parents=True)
+        (dest / "runs" / name / "summary.json").write_text(json.dumps({"schema": "bam-rack-twin/pick-loop-v1-summary", "result": "complete", **summary}))
+    line = "2026-12-08T{}Z arm[run] session {}: {}"
+    (dest / "arm_log").mkdir()
+    (dest / "arm_log" / "arm_20261208.log").write_text("\n".join([
+        line.format("16:22:04.0", 13, "planning"),
+        line.format("16:22:40.0", 13, 'hand-over hold -> pick (rated25) {"out": "/home/bam/bam_rig_runs/%s"}' % paused),
+        # verbatim (2026-12-08T16:23:56Z): an operator's PAUSE file ended it before the first cycle
+        line.format("16:23:56.508485000", 13, "rc 1, never flew (REFUSED: --session-stop-file: /data/runs/PAUSE exists at the cycle boundary "
+                                              "after 0 cycles (0 held at the lift top): the session ends here)"),
+        line.format("16:30:00.0", 14, "planning"),
+        line.format("16:30:40.0", 14, 'hand-over hold -> pick (rated25) {"out": "/home/bam/bam_rig_runs/%s"}' % tried),
+        line.format("16:32:00.0", 14, f"rc 1 (/home/bam/bam_rig_runs/{tried})")]) + "\n")
+    first, second = catalog.session_items("arm", RecorderSource("minipc", dest))
+    assert "REFUSED: --session-stop-file: /data/runs/PAUSE exists" in first.extra["end_note"]
+    end = catalog._session_moments(first)[-1]
+    assert end.code == "session.end" and "session 13 ended: held by PAUSE before the first cycle (rc 1)" in end.text
+    assert "ended: rc 1 (rc 1)" not in end.text
+    assert second.extra["failure_said"] == {"WEDGED_UNDER_THE_GUARD_J2_STALLED": "wedged under the guard (J2 stalled)"}
+    attempts = next(m for m in catalog._session_moments(second) if m.code == "pick.attempts")
+    assert "1 x wedged under the guard (J2 stalled)" in attempts.text
