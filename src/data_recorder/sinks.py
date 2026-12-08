@@ -236,7 +236,10 @@ def _die_with_parent() -> None:  # pragma: no cover - runs in the child between 
 
 def _start_rerun_server(grpc_port: int, web_port: int, memory_limit: str, timeout_s: float) -> subprocess.Popen:
     command = [_rerun_cli(), "--serve-web", "--bind", LOOPBACK, "--port", str(grpc_port), "--web-viewer-port", str(web_port),
-               "--server-memory-limit", memory_limit]
+               "--server-memory-limit", memory_limit,
+               # WHY --newest-first: without it every new viewer replays the server's backlog oldest-first and opens
+               # ~10 min behind live (609 s measured Dec 7); Zach wants "connect to the robot and see it now".
+               "--newest-first"]
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                preexec_fn=_die_with_parent)
     deadline = time.monotonic() + timeout_s
