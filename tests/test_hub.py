@@ -1,6 +1,7 @@
 """hub.py against a local mock of Foxglove's documented REST endpoints (foxglove-client api.py, 2026-12-07):
 GET/POST /v1/devices, GET /v1/devices/{name}, POST /v1/data/upload -> {link} + PUT link, POST /v1/events,
-GET /v1/data/coverage. No key and no network needed."""
+GET /v1/data/coverage, GET /v1/events (deviceId|deviceName, start, end, query "key:value", limit, offset).
+No key and no network needed."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import pytest
 
 from data_recorder import cli, hub
-from data_recorder.catalog import Moment
+from data_recorder.catalog import Item, Moment
 
 KEY = "fox_sk_test_not_a_real_key"
 
@@ -31,6 +32,9 @@ class FoxgloveMock:
         self.calls: list[tuple[str, str, dict, dict]] = []  # method, path, headers, body
         self.fail_events: list[tuple[int, str | None]] = []  # the next POST /v1/events answers (code, Retry-After) first
         self.custom_properties: list[dict] | None = None  # GET /v1/custom-properties; None = 404 (an API without it)
+        # the next POST /v1/events CREATES the event and then answers this code ("drop" = hangs up without an answer)
+        self.create_event_then: list[int | str] = []
+        self.ignores_event_query = False  # a server that matches looser than `query` asks: returns every event in the window
         mock = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -70,6 +74,18 @@ class FoxgloveMock:
                 if url.path == "/v1/custom-properties" and mock.custom_properties is not None:
                     wanted = parse_qs(url.query).get("resourceType", [None])[0]
                     return self._reply(200, [row for row in mock.custom_properties if wanted in (None, row["resourceType"])])
+                if url.path == "/v1/events":
+                    asked = {name: values[0] for name, values in parse_qs(url.query).items()}
+                    device = next((d for d in mock.devices.values() if asked.get("deviceId") == d["id"]
+                                   or asked.get("deviceName") == d["name"]), None)
+                    rows = [event for event in mock.events
+                            if device is not None and (event.get("deviceId") == device["id"] or event.get("deviceName") == device["name"])
+                            and event["end"] >= asked.get("start", "") and event["start"] <= asked.get("end", "9")]
+                    if asked.get("query") and not mock.ignores_event_query:
+                        name, _, value = asked["query"].partition(":")
+                        rows = [event for event in rows if event.get("metadata", {}).get(name) == value.strip('"')]
+                    offset = int(asked.get("offset", 0))
+                    return self._reply(200, rows[offset:offset + int(asked.get("limit", 2000))])
                 if url.path == "/v1/data/coverage":
                     return self._reply(200, [{"deviceId": "dev_1", "start": "2026-12-07T00:00:00Z", "end": "2026-12-07T01:00:00Z"}])
                 self._reply(404, {"error": "no route"})
@@ -102,6 +118,12 @@ class FoxgloveMock:
                         return self._reply(400, {"error": "metadata values must be strings"})
                     event = {"id": f"evt_{len(mock.events) + 1}", **body, "createdAt": body["start"], "updatedAt": body["start"]}
                     mock.events.append(event)
+                    if mock.create_event_then:
+                        after = mock.create_event_then.pop(0)
+                        if after == "drop":  # the event exists, the answer never arrives
+                            self.close_connection = True
+                            return None
+                        return self._reply(after, {"error": "created, then the gateway failed"})
                     return self._reply(200, event)
                 self._reply(404, {"error": "no route"})
 
@@ -368,3 +390,138 @@ def test_plan_sends_sim_runs_whole_but_never_their_raw_camera(tmp_path):
     plan = hub.plan_uploads([chunk, camera], [])
     assert [(u.recording.key, u.reason) for u in plan.uploads] == [(chunk.key, "sim run")]
     assert [s.reason for s in plan.skipped] == ["raw camera at full rate"]
+
+
+def test_plan_takes_a_one_frame_low_tier_chunk_as_low_tier(tmp_path):
+    """The always-on low tier's camera glance (one frame a minute) lands alone in a zero-length chunk; it is the low tier,
+    not raw camera. Measured 2026-12-08: 80 of 80 such chunks in two days were skipped 'low-tier camera, no event near'."""
+    glance = _recording(tmp_path, "glance", 1000.0, 1000.0, tier="low", size=298_567, topics={"/devices/obsbot/image/real": 1})
+    plan = hub.plan_uploads([glance], [])
+    assert [(u.recording.key, u.reason) for u in plan.uploads] == [(glance.key, "low tier")] and not plan.skipped
+    # still guarded: a "low" chunk that streams pictures (6 MB in its minute = 100 kB/s) goes up only near an event,
+    # and the same bytes at full tier never do
+    stream = _recording(tmp_path, "stream", 2000.0, 2060.0, tier="low", size=6_000_000, topics={"/devices/obsbot/image/real": 120})
+    burst = _recording(tmp_path, "burst", 3000.0, 3000.0, tier="low", size=6_000_000, topics={"/devices/obsbot/image/real": 1})
+    raw = _recording(tmp_path, "raw", 4000.0, 4000.0, size=298_567, topics={"/devices/obsbot/image/real": 1})
+    plan = hub.plan_uploads([stream, burst, raw], [])
+    assert not plan.uploads
+    assert [(s.recording.key, s.reason) for s in plan.skipped] == [
+        (stream.key, "low-tier camera, no event near"), (burst.key, "low-tier camera, no event near"),
+        (raw.key, "raw camera at full rate")]
+
+
+# ---------------------------------------------------------------- an event's key: what it IS, never how it reads
+
+
+def test_an_events_key_survives_a_change_of_wording():
+    """Wave 1 of 2026-12-08 reworded moments and filled their code and args; the old key hashed the display text, so
+    every such change would have posted the device's whole event history a second time."""
+    coded = Moment("bam-arm", 1796673478.790874, "[pick.attempt] box_recorder: pick 3 ok (n=3)", "INFO", None, "events.jsonl",
+                   "pick.attempt", {"n": 3}, "box_recorder", "pick 3 ok")
+    key = hub.event_of(coded, "bam-arm").key
+    reworded = dataclasses.replace(coded, text="[pick.attempt] box_recorder: attempt 3 succeeded", said="attempt 3 succeeded",
+                                   level="WARN", args={"attempt": 3, "outcome": "ok"}, ref="events.1.jsonl")  # and the file rolled
+    assert hub.event_of(reworded, "bam-arm").key == key
+    assert hub.event_of(dataclasses.replace(coded, code="pick.refusal"), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(coded, source="box:cell-3lf70284"), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(coded, t=coded.t + 1.0), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(coded, robot="sim:bam_fb_v2"), "bam-arm").key != key
+    # a run's own event has no code: its run, its name (the word before the colon) and its time
+    grasp = Moment("bam-arm", 120.5, "grasp: ok", "INFO", 121.0, "20261208T063051Z-pick-a1b2")
+    key = hub.event_of(grasp, "bam-arm").key
+    assert hub.event_of(dataclasses.replace(grasp, text="grasp: succeeded, force_n=12"), "bam-arm").key == key
+    assert hub.event_of(dataclasses.replace(grasp, text="place: ok"), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(grasp, ref="20261208T073052Z-pick-c3d4"), "bam-arm").key != key
+
+
+BOX_DUMP = Item("bam-arm", "dump", "dump_153904_arm-stopped-arm-phase-box-recorder", 1796744043.7, 1796744344.74,
+                "arm stopped: arm.phase box_recorder",
+                Path("/archive/minipc/dumps/2026-12-08/dump_153904_arm-stopped-arm-phase-box-recorder.rrd"), "minipc", {"fault": True})
+WORKSTATION_COPY = Item("bam-arm", "dump", "dump_083910_box-dump-box-dump-box-cell-3lf70284", 1796744050.8, 1796744350.7,
+                        "box dump: box.dump box:cell-3lf70284",
+                        Path("/archive/recorder/dumps/2026-12-08/dump_083910_box-dump-box-dump-box-cell-3lf70284.rrd"), "workstation",
+                        {"fault": True, "box_dump": BOX_DUMP.id})
+
+
+def test_a_dumps_key_is_the_dump_not_its_label_or_the_time_it_is_shown_at():
+    """One dump is one event whether only the workstation's copy of the box's ring is here yet (labelled, timed at the
+    copy's end) or the box's own file too (another label, the box's write time), and whatever the label says."""
+    copy_only = Moment("bam-arm", WORKSTATION_COPY.end, "dump: box dump: box.dump box:cell-3lf70284", "ERROR", None, WORKSTATION_COPY.id)
+    (alone,) = hub.events_of([copy_only], "bam-arm", [WORKSTATION_COPY])
+    paired = Moment("bam-arm", BOX_DUMP.end, "dump: arm stopped: arm.phase box_recorder (box ring + workstation ring)", "INFO", None,
+                    BOX_DUMP.id)
+    (together,) = hub.events_of([paired], "bam-arm", [BOX_DUMP, WORKSTATION_COPY])
+    assert alone.key == together.key
+    assert together.metadata["kind"] == "dump" and together.metadata["dump"] == "2026-12-08/" + BOX_DUMP.id
+    # the file name carries no date: the same name a day later is another dump
+    tomorrow = dataclasses.replace(BOX_DUMP, start=BOX_DUMP.start + 86400, end=BOX_DUMP.end + 86400)
+    (later,) = hub.events_of([dataclasses.replace(paired, t=tomorrow.end)], "bam-arm", [BOX_DUMP, tomorrow])
+    assert later.key != together.key and later.metadata["dump"] == "2026-12-09/" + BOX_DUMP.id
+    # a dump is worth its surroundings however its label reads, and its sound too
+    relabelled = dataclasses.replace(paired, text="ring kept: operator pause")
+    (event,) = hub.events_of([relabelled], "bam-arm", [BOX_DUMP])
+    assert event.key == together.key and hub.worth_full_rate(event) and hub.worth_raw_audio(event)
+
+
+def test_events_in_one_millisecond_keep_separate_keys_that_do_not_move():
+    burst = [Moment("bam-arm", 100.0001 + index * 1e-5, f"[pick.refusal] planner: target {index}", "INFO", None, "events.jsonl",
+                    "pick.refusal", {"target": index}, "planner", f"target {index}") for index in range(3)]
+    keys = [event.key for event in hub.events_of(burst, "bam-arm")]
+    assert len(set(keys)) == 3
+    assert [event.key for event in hub.events_of(burst, "bam-arm")] == keys
+    assert keys[0] == hub.event_of(burst[0], "bam-arm").key  # the first keeps the plain key
+    assert [event.key for event in hub.events_of(burst[:2], "bam-arm")] == keys[:2]  # one more row never renames the others
+
+
+def test_hub_events_reads_the_catalog_once_and_knows_its_dumps(monkeypatch):
+    from data_recorder import catalog
+
+    paired = Moment("bam-arm", BOX_DUMP.end, "dump: arm stopped", "INFO", None, BOX_DUMP.id)
+    timelines = []
+    monkeypatch.setattr(catalog, "timeline", lambda robot, since, until: timelines.append(robot) or [BOX_DUMP, WORKSTATION_COPY])
+    monkeypatch.setattr(catalog, "events", lambda robot, since, until, items=None: [paired] if items else [])
+    (event,) = hub.hub_events("bam-arm", 0.0, 2e9)
+    assert event.device == "bam-arm" and event.metadata["kind"] == "dump" and timelines == ["bam-arm"]
+
+
+def test_full_rate_is_for_picks_faults_warnings_and_dumps_not_for_bookkeeping():
+    def worth(code: str, level: str = "INFO") -> bool:
+        return hub.worth_full_rate(_event(10.0, code=code, level=level, text=f"[{code}] something"))
+
+    assert worth("pick.attempt") and worth("pick.attempts") and worth("fault.can_12") and worth("pick.trip_recovery", "ERROR")
+    # a warning or worse is worth it whatever its code: a bad session end, nothing to pick, a jittery loop
+    assert worth("session.end", "WARN") and worth("look.nothing_admissible", "WARN") and worth("control.jitter", "ERROR")
+    # bookkeeping is not: a session opening or ending well, the arm changing phase, a routine reading
+    assert not worth("session.start") and not worth("session.end") and not worth("arm.phase") and not worth("control.jitter")
+
+
+def test_a_chunk_still_being_written_waits_for_the_next_sync(tmp_path, monkeypatch):
+    """An upload is remembered by its key for good, so a chunk sent while the recorder is still writing it would stay on
+    Foxglove cut short. Seen 2026-12-08: the open low-tier run's two newest chunks were in every plan."""
+    import time
+
+    from data_recorder import catalog, runs
+
+    run = runs.record("lowrate bam-arm", robot="bam-arm", root=tmp_path, live=False)
+    run.log("/servo/state", {"position": [0.1]}, t=time.time())
+    deadline = time.time() + 10.0
+    while not runs.chunks(run.path) and time.time() < deadline:  # the writer thread flushes within a second
+        time.sleep(0.05)
+    item = Item("bam-arm", "run", run.run_id, run.started, time.time(), "lowrate bam-arm", run.path, "runs", {})
+    monkeypatch.setattr(catalog, "timeline", lambda robot, since, until: [item])
+    (open_chunk,) = hub.recordings("bam-arm", 0.0, 2e9)
+    assert open_chunk.being_written
+    plan = hub.plan_uploads([dataclasses.replace(open_chunk, tier="low")], [])
+    assert not plan.uploads and [skip.reason for skip in plan.skipped] == ["still being written"]
+    run.close()
+    (closed_chunk,) = hub.recordings("bam-arm", 0.0, 2e9)
+    assert not closed_chunk.being_written and closed_chunk.key == open_chunk.key
+    assert [u.reason for u in hub.plan_uploads([dataclasses.replace(closed_chunk, tier="low")], []).uploads] == ["low tier"]
+    # a chunk a crashed recorder never closed is not held back for ever: once the file has been still long enough it goes up
+    stale = time.time() - runs.CRASHED_AFTER_S - 60
+    os.utime(closed_chunk.path, (stale, stale))
+    monkeypatch.setattr(runs, "chunks", lambda path: [dataclasses.replace(chunk, closed=False) for chunk in runs_chunks(path)])
+    assert not hub.recordings("bam-arm", 0.0, 2e9)[0].being_written
+
+
+from data_recorder.runs import chunks as runs_chunks  # noqa: E402  (the real reader, for the test above)

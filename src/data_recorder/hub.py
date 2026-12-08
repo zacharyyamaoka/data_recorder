@@ -13,14 +13,16 @@ Our domain, Foxglove's nouns (docs/FOXGLOVE_HUB.md):
 Verbs are plain functions over those values:
 
     recordings("bam-arm", since)              every local Recording of the robot (MCAP chunks, .rrd, sessions)
-    hub_events("bam-arm", since)              its catalog moments as HubEvents
+    hub_events("bam-arm", since)              its catalog moments as HubEvents (events_of: keyed by what each event is)
     plan_uploads(recordings, events, budget)  PURE: which recordings go up (low tier always; full rate only near events
                                               or in keep runs; never raw camera at full rate; within the budget)
     stage(plan, outbox)                       hand the plan to Foxlet: hard-link each MCAP into its watched folder
     upload(hub, recording, device)            the REST path (signed URL): backfill, sims, no Foxlet
-    upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key), retried on
-                                              429/5xx with backoff (no batch endpoint), resumable from the ledger
+    upload_events(hub, events, device)        POST /v1/events, each once (a local ledger + a stable metadata key, and Foxglove
+                                              asked what it already holds), retried on 429/5xx with backoff (no batch endpoint)
     note_upload(device, key, bytes)           the ledger's one CONFIRMED-upload row; "staged" (Foxlet's outbox) never counts
+    staged_keys / expired_staged_keys         files waiting on Foxlet, and those whose wait ran out (staged again next sync)
+    ledger_status(device)                     the one line `hub status` prints about the ledger
     ledger_budget(base)                       the Budget less what the ledgers say is already up (stored, this month)
     device_properties(hub, wanted)            only the keys the org defined as device custom properties
     devices(hub) / ensure_device(hub, name)   GET/POST /v1/devices (ensure is idempotent)
@@ -70,6 +72,11 @@ UPLOADABLE = (".mcap", ".bag")  # what Foxglove indexes (docs: Foxlet WATCH_INCL
 # joints; the name rule alone dropped 910 of their chunks. 50 kB/s is ~4.3 GB/day, a 640x480 JPEG at ~1 Hz.
 CAMERA_TOPIC = re.compile(r"camera|image|jpe?g|rgb|depth|video|frame|cloud|obsbot|d4[0-9]5", re.IGNORECASE)
 RAW_CAMERA_BYTES_PER_S = 50_000
+# WHY the low tier's picture rate is taken over a minute at least: the always-on low tier keeps one frame a minute per camera
+# (sinks.LowRateRunSink image_every_s = 60), and each frame lands alone in a zero-length chunk; over the old 1 s floor a
+# 0.3 MB frame read as 300 kB/s of raw camera, so 80 of 80 such chunks in two days were skipped (measured 2026-12-08) and
+# the camera glance never reached the device timeline. A "low" chunk that really streams pictures still exceeds the rate.
+LOW_TIER_FRAME_EVERY_S = 60.0
 # A microphone's PCM topic (schema.audio_path: /devices/<microphone>/audio/<domain>). 48 kHz stereo S16 is 192 kB/s raw.
 RAW_AUDIO_TOPIC = re.compile(r"/audio(/|$)")
 RAW_AUDIO_BYTES_PER_S = 50_000
@@ -140,6 +147,7 @@ class Recording:
     format: str  # "mcap" | "rrd" | "session"
     keep: bool = False  # run.json keep: always goes up
     topics: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    being_written: bool = False  # an MCAP chunk without its footer whose file changed lately: its recorder is not done
 
     @property
     def uploadable(self) -> bool:
@@ -153,8 +161,8 @@ class Recording:
 
     @property
     def has_camera(self) -> bool:
-        """A picture topic AND a picture-sized byte rate: raw camera, not a look's result."""
-        seconds = max(self.end - self.start, 1.0)
+        """A picture topic AND a picture-sized byte rate: raw camera, not a look's result or the low tier's glance."""
+        seconds = max(self.end - self.start, LOW_TIER_FRAME_EVERY_S if self.tier == "low" else 1.0)
         # WHY not an audio topic: the OBSBOT's microphone is /devices/obsbot_mic/audio/..., camera-named but sound (rule 2b)
         return (any(CAMERA_TOPIC.search(topic) and not RAW_AUDIO_TOPIC.search(topic) for topic in self.topics)
                 and self.bytes / seconds > RAW_CAMERA_BYTES_PER_S)
@@ -200,7 +208,7 @@ class Upload:
 @dataclasses.dataclass(frozen=True)
 class Skip:
     recording: Recording
-    reason: str  # "not MCAP (.rrd)" | "raw camera at full rate" | "full rate, no event near" | "over budget" | "already up"
+    reason: str  # "not MCAP (.rrd)" | "raw camera at full rate" | "full rate, no event near" | "over budget" | "already up" | "still being written"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -412,11 +420,49 @@ def done_keys(device: str, directory: Path | None = None) -> frozenset[str]:
     return frozenset(row["key"] for row in ledger(device, directory) if row.get("key") and row.get("kind") in CONFIRMED_KINDS)
 
 
-def staged_keys(device: str, directory: Path | None = None) -> frozenset[str]:
-    """Keys handed to Foxlet and not (yet) confirmed uploaded."""
+# WHY a staged row expires (2026-12-08): nothing here learns that Foxlet uploaded a file (that needs Foxlet's import status
+# or a per-file coverage check, worth building only once Foxlet is adopted), so a "staged" row used to hold its file back
+# from every later Foxlet sync for good. A day is far longer than Foxlet takes with a file it can upload; after it the
+# file is handed over again: the hard link is idempotent and Foxglove dedupes an upload by its key.
+STAGED_EXPIRY_S = 24 * 3600.0
+
+
+def _staged(device: str, directory: Path | None, now: float | None) -> tuple[frozenset[str], frozenset[str]]:
+    """(waiting, expired) keys handed to Foxlet and never confirmed, by the age of each key's NEWEST staged row."""
+    now = time.time() if now is None else now
+    newest: dict[str, float] = {}
+    for row in ledger(device, directory):
+        if row.get("key") and row.get("kind") == "staged":
+            # a row without its wall time cannot be aged: it counts as expired, so its file is offered again, not held
+            newest[row["key"]] = max(newest.get(row["key"], float("-inf")), float(row.get("wall") or float("-inf")))
+    done = done_keys(device, directory)
+    waiting = {key for key, wall in newest.items() if key not in done and now - wall < STAGED_EXPIRY_S}
+    return frozenset(waiting), frozenset(set(newest) - done - waiting)
+
+
+def staged_keys(device: str, directory: Path | None = None, now: float | None = None) -> frozenset[str]:
+    """Keys handed to Foxlet in the last STAGED_EXPIRY_S and not (yet) confirmed uploaded: what a Foxlet sync holds back."""
+    return _staged(device, directory, now)[0]
+
+
+def expired_staged_keys(device: str, directory: Path | None = None, now: float | None = None) -> frozenset[str]:
+    """Keys handed to Foxlet over STAGED_EXPIRY_S ago and never confirmed: the next Foxlet sync stages them again."""
+    return _staged(device, directory, now)[1]
+
+
+def ledger_status(device: str, directory: Path | None = None, now: float | None = None) -> str:
+    """The one line `hub status` prints about this machine's ledger: files waiting on Foxlet, files whose wait expired,
+    confirmed uploads and their bytes, events posted. Files are counted once however often they were staged."""
     rows = ledger(device, directory)
-    staged = {row["key"] for row in rows if row.get("key") and row.get("kind") == "staged"}
-    return frozenset(staged - done_keys(device, directory))
+    waiting, expired = _staged(device, directory, now)
+    uploads = [row for row in rows if row.get("kind") == "upload"]
+    events = sum(row.get("kind") == "event" for row in rows)
+    sent = sum(int(row.get("bytes") or 0) for row in uploads)
+    hours = STAGED_EXPIRY_S / 3600
+    late = (f" + {len(expired)} more expired (staged over {hours:g} h ago, never confirmed: the next Foxlet sync stages "
+            f"{'it' if len(expired) == 1 else 'them'} again)") if expired else ""
+    return (f"device {device}: ledger {ledger_path(device, directory)}: {len(waiting)} staged for Foxlet, not confirmed{late}, "
+            f"{len(uploads)} uploaded ({sent / 1e9:.2f} GB), {events} event{'' if events == 1 else 's'} posted")
 
 
 def _note(device: str, row: Mapping[str, Any], directory: Path | None = None) -> None:
@@ -455,9 +501,20 @@ def ledger_budget(base: Budget | None = None, directory: Path | None = None, now
 # ---------------------------------------------------------------- events
 
 
-def event_of(moment: Any, device: str) -> HubEvent:
+def event_of(moment: Any, device: str, dump: str = "") -> HubEvent:
     """A catalog Moment as a Foxglove Event. Metadata values are strings (the API's type); a coded event's args
-    become `arg.<name>`. `key` is a stable hash of robot + time + text, so the same moment posts once."""
+    become `arg.<name>`. `dump` is the dump's identity (`dump_identity`) when the moment is a dump's.
+
+    `key` makes posting it idempotent, so it is built from what the event IS, never from how it reads:
+        a dump          robot + the dump's identity (its file's name and day)
+        a coded event   robot + code + source + its own time, to the millisecond
+        a run's event   robot + the run (ref) + the event's name (the word before the colon) + its time, to the ms
+    WHY not the display text (2026-12-08): the key used to be sha1(robot | time | text); that day's catalog work reworded
+    dump moments, moved them to the box's write time and put args into coded text, and each such change would have
+    posted the device's whole event history a second time. Nothing had been uploaded yet (no key, no ledger), so the
+    rule changed with nothing to migrate. Known limit: an event the catalog first shows from one origin and later from
+    another (the workstation's relay, then the box's own row or the pulled session folder: another source, another
+    stamp) is a new key; sync a window the box's pull has already covered."""
     end = moment.end if moment.end is not None and moment.end >= moment.t else moment.t
     metadata = {"text": str(moment.text)[:1000], "level": str(moment.level), "robot": str(moment.robot), "source": "data_recorder"}
     if moment.code:
@@ -466,9 +523,59 @@ def event_of(moment: Any, device: str) -> HubEvent:
         metadata["ref"] = str(moment.ref)
     for name, value in (moment.args or {}).items():
         metadata[f"arg.{name}"] = value if isinstance(value, str) else json.dumps(value)
-    key = hashlib.sha1(f"{moment.robot}|{moment.t:.6f}|{moment.text}".encode()).hexdigest()[:20]
+    millisecond = int(round(float(moment.t) * 1000))
+    if dump:
+        metadata["kind"], metadata["dump"] = "dump", dump
+        identity = f"{moment.robot}|dump|{dump}"
+    elif moment.code:
+        identity = f"{moment.robot}|{moment.code}|{getattr(moment, 'source', '')}|{millisecond}"
+    else:
+        identity = f"{moment.robot}|{moment.ref}|{str(moment.text).partition(':')[0]}|{millisecond}"
+    key = hashlib.sha1(identity.encode()).hexdigest()[:20]
     metadata["key"] = key
     return HubEvent(device, float(moment.t), float(end), metadata, key)
+
+
+def dump_identity(item: Any) -> str:
+    """A dump's name for good: `<UTC day>/<file stem>` of the ORIGINAL dump (the box's own, for the workstation's copy
+    of a box ring), the same whether only the copy is here yet or both.
+    WHY the day is worked out: a dump's file is named by its time of day only (dump_153904_<why>), so the same name comes
+    round again; the day is the one that puts that time of day nearest the dump's end (a copy ends seconds after the
+    box wrote its own; a workstation names its dumps in local time, hours off, never near twelve)."""
+    name = str(item.extra.get("box_dump") or item.id)
+    written = float(item.extra.get("written", item.end))
+    day = written - written % 86400
+    stamp = re.match(r"dump_(\d{2})(\d{2})(\d{2})", name)
+    if stamp:
+        hours, minutes, seconds = (int(part) for part in stamp.groups())
+        time_of_day = hours * 3600 + minutes * 60 + seconds
+        day = min((day - 86400, day, day + 86400), key=lambda candidate: abs(candidate + time_of_day - written))
+    return f"{datetime.fromtimestamp(day, timezone.utc):%Y-%m-%d}/{name}"
+
+
+def events_of(moments: Iterable[Any], device: str, items: Iterable[Any] = ()) -> list[HubEvent]:
+    """Catalog moments as HubEvents, each with its own key. `items` are the catalog items of the same window: they say
+    which moments are dumps (by the item, not by the moment's wording). Events that would share a key (the same code
+    from the same source in one millisecond) keep their order: the first has the plain key, the next ones a numbered one,
+    so a row added later never renames the rows before it."""
+    dumps: dict[str, list[Any]] = {}
+    for item in items:
+        if item.kind == "dump":
+            dumps.setdefault(item.id, []).append(item)
+    events: list[HubEvent] = []
+    taken: dict[str, int] = {}
+    for moment in moments:
+        same_name = dumps.get(moment.ref, ()) if not moment.code else ()
+        # the id carries no date: of the dumps with this name, the one written when the moment says
+        dump = min(same_name, key=lambda item: abs(float(item.extra.get("written", item.end)) - moment.t), default=None)
+        event = event_of(moment, device, dump_identity(dump) if dump is not None else "")
+        count = taken.get(event.key, 0)
+        taken[event.key] = count + 1
+        if count:
+            key = hashlib.sha1(f"{event.key}|{count}".encode()).hexdigest()[:20]
+            event = dataclasses.replace(event, key=key, metadata={**event.metadata, "key": key})
+        events.append(event)
+    return events
 
 
 def hub_events(robot: str, since: float, until: float | None = None) -> list[HubEvent]:
@@ -476,41 +583,126 @@ def hub_events(robot: str, since: float, until: float | None = None) -> list[Hub
     from data_recorder import catalog
 
     until = time.time() if until is None else until
-    name = device_name(robot)
-    return [event_of(moment, name) for moment in catalog.events(robot, since, until)]
+    items = catalog.timeline(robot, since, until)
+    return events_of(catalog.events(robot, since, until, items=items), device_name(robot), items)
 
 
 def upload_events(hub: Hub, events: Iterable[HubEvent], device: Device, directory: Path | None = None, *,
                   sleep: Any = time.sleep) -> list[dict[str, Any]]:
-    """POST /v1/events for each event the ledger has not seen (the API has no batch create). Each is retried on 429/5xx
-    with backoff; each success is noted at once, so a re-run, or one resumed after a failure, posts nothing twice."""
-    seen = done_keys(device.name, directory)
-    posted = []
+    """POST /v1/events for each event neither the ledger nor Foxglove has (the API has no batch create). Returns what
+    this call created. Each success is noted at once, so a re-run, or one resumed after a failure, posts nothing twice.
+
+    WHY Foxglove is asked too (2026-12-08): the ledger is this machine's memory, and it can be behind the truth: a POST
+    that answered 5xx or lost its connection AFTER the event was stored, a kill between a POST and its ledger line, a
+    wiped state dir, a second machine. Every event carries our key in its metadata, so one listing of the window before
+    posting, and a look-up after each failed POST, find what is already there; it is then noted (`found`), not posted."""
+    seen = set(done_keys(device.name, directory))
+    unseen = []
     for event in events:
-        if f"event:{event.key}" in seen:
-            continue
-        answer = retrying(lambda: request(hub, "POST", "/v1/events", event.body(device.id)), sleep=sleep)
-        _note(device.name, {"kind": "event", "key": f"event:{event.key}", "id": (answer or {}).get("id")}, directory)
-        posted.append(answer)
-    return posted
+        if f"event:{event.key}" not in seen:
+            seen.add(f"event:{event.key}")
+            unseen.append(event)
+    if not unseen:
+        return []
+    there = events_on_hub(hub, device, min(event.start for event in unseen), max(event.end for event in unseen))
+    created = []
+    for event in unseen:
+        row = there.get(event.key)
+        if row is None:
+            row = _post_event(hub, event, device, sleep)
+            created.append(row)
+        _note(device.name, {"kind": "event", "key": f"event:{event.key}", "id": (row or {}).get("id"),
+                            **({"found": True} if event.key in there else {})}, directory)
+    return created
+
+
+EVENTS_PER_PAGE = 1000
+
+
+def events_on_hub(hub: Hub, device: Device, start: float, end: float, key: str | None = None) -> dict[str, dict[str, Any]]:
+    """GET /v1/events: the device's events in [start, end] that carry OUR metadata key, by that key (`key` asks for one).
+    WHY the key is compared here and the query is only a hint: the call's filter syntax was read from the docs
+    (docs.foxglove.dev/api, 2026-12-07) and never run against the real service; a looser match must not make another
+    event stand in for ours. WHY an error is an empty answer: without the listing the ledger still guards a re-run."""
+    target = {"deviceId": device.id} if device.id else {"deviceName": device.name}
+    # WHY a second each side: start and end are printed to the nanosecond from floats; the window must not round inward
+    asked = {**target, "start": rfc3339(start - 1.0), "end": rfc3339(end + 1.0), "query": f"key:{key}" if key else None,
+             "limit": EVENTS_PER_PAGE}
+    found: dict[str, dict[str, Any]] = {}
+    offset = 0
+    while True:
+        try:
+            page = request(hub, "GET", "/v1/events", params={**asked, "offset": offset}) or []
+        except (HubHTTPError, OSError) as error:
+            LOG.warning("cannot list the events on %s (%s); going by the ledger alone", device.name, error)
+            return found
+        for row in page:
+            theirs = (row.get("metadata") or {}).get("key")
+            if theirs and (key is None or theirs == key):
+                found.setdefault(theirs, row)
+        if len(page) < EVENTS_PER_PAGE:
+            return found
+        offset += len(page)
+
+
+def _post_event(hub: Hub, event: HubEvent, device: Device, sleep: Any) -> dict[str, Any]:
+    """One event created once: POST, retried on 429/5xx and on a lost connection with `retrying`'s backoff. After a 5xx
+    or a lost connection the event may exist already, so it is looked up by its key before posting again (a 429 is a
+    refusal: nothing was created)."""
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            return request(hub, "POST", "/v1/events", event.body(device.id))
+        except HubHTTPError as error:
+            if error.code not in RETRY_CODES:
+                raise
+            failure: HubError = error
+            wait, may_exist = error.retry_after, error.code != 429
+        except OSError as error:  # URLError, a timeout, a reset: the request may have arrived
+            failure = HubError(f"POST /v1/events: {type(error).__name__}: {error}")
+            wait, may_exist = None, True
+        last = attempt == RETRY_ATTEMPTS - 1
+        if not last:
+            wait = min(RETRY_BASE_S * 2**attempt if wait is None else wait, RETRY_MAX_S)
+            LOG.warning("%s; retry %d of %d in %.1f s", failure, attempt + 1, RETRY_ATTEMPTS - 1, wait)
+            sleep(wait)
+        if may_exist:
+            row = events_on_hub(hub, device, event.start, event.end, event.key).get(event.key)
+            if row is not None:
+                return row
+        if last:
+            raise failure
+    raise AssertionError("unreachable")
+
+
+def _is_dump(event: HubEvent) -> bool:
+    # WHY the text too: a bare Moment (no catalog item beside it) still says "dump:"; events_of marks the kind itself
+    return event.metadata.get("kind") == "dump" or event.metadata.get("text", "").lower().startswith("dump:")
 
 
 def worth_raw_audio(event: HubEvent) -> bool:
     """An event whose SOUND is worth its bytes: a warning, an error or a dump. WHY narrower than worth_full_rate
-    (2026-12-08): raw sound is ~11 MB a minute, against ~0.5 MB for a minute of joints; a pick or session event happens
-    every minute or two of a working day, so the wider rule would upload ~0.7 GB/h, half the day's whole budget each hour."""
-    level = event.metadata.get("level", "INFO")
-    return level in ("WARN", "WARNING", "ERROR", "FATAL") or event.metadata.get("text", "").lower().startswith("dump:")
+    (2026-12-08): raw sound is ~11 MB a minute, against ~0.5 MB for a minute of joints; a pick happens every minute or
+    two of a working day, so the wider rule would upload ~0.7 GB/h, half the day's whole budget each hour."""
+    return event.metadata.get("level", "INFO") in ("WARN", "WARNING", "ERROR", "FATAL") or _is_dump(event)
+
+
+# The code families whose every event opens a full-rate window, whatever its level.
+FULL_RATE_CODES = ("pick", "fault")
 
 
 def worth_full_rate(event: HubEvent) -> bool:
-    """An event whose surroundings are kept at full rate: a fault or warning, a dump, a pick or a session outcome.
-    WHY these (Zach, 2026-12-07): "full-rate only for windows around events (faults, picks)"; the rest is low tier."""
-    level = event.metadata.get("level", "INFO")
-    code = event.metadata.get("code", "")
-    text = event.metadata.get("text", "").lower()
-    return (level in ("WARN", "WARNING", "ERROR", "FATAL") or code.split(".")[0] in ("pick", "fault", "session")
-            or text.startswith(("dump:", "pick", "fault")))
+    """An event whose surroundings are kept at full rate: a pick or a fault (by its code, or a run event named so), any
+    warning or error, a dump.
+
+    WHY these, and not `session.*` or `arm.phase` (Zach, 2026-12-07: "full-rate only for windows around events (faults,
+    picks)"): a pick and a fault are what gets replayed; anything that went wrong already says so in its level (a bad
+    session end, nothing to pick, a jittery loop are WARN or worse), and a dump means a ring was worth keeping. A session
+    opening or ending well and a phase change are bookkeeping: the picks inside them open their own windows. Measured on
+    bam-arm, 2026-12-08 00:00-12:00: once coded events carried their code the old rule (pick, fault, session) took 284
+    events / 4542 s of padded windows; this rule takes 233 / 3889 s (session.start alone was 46 windows)."""
+    return (event.metadata.get("level", "INFO") in ("WARN", "WARNING", "ERROR", "FATAL")
+            or event.metadata.get("code", "").split(".")[0] in FULL_RATE_CODES
+            or event.metadata.get("text", "").lower().startswith(("pick", "fault")) or _is_dump(event))
 
 
 # ---------------------------------------------------------------- local recordings
@@ -532,8 +724,12 @@ def recordings(robot: str, since: float = float("-inf"), until: float = float("i
             sizes = {entry["path"]: entry.get("bytes") for entry in manifest.get("files", [])}
             for chunk in chunk_list:
                 size = sizes.get(chunk.path.name) or _size(chunk.path)
+                # WHY the file's age too: a crashed recorder never closes its last chunk; once the file has been still
+                # for as long as the catalog waits to call a run crashed, it is all there will ever be
+                being_written = not chunk.closed and time.time() - _changed(chunk.path) < runs.CRASHED_AFTER_S
                 found.append(Recording(robot, chunk.path, f"{item.id}/{chunk.path.name}", chunk.t_start, chunk.t_end, int(size),
-                                       chunk.tier, "run", "mcap", bool(manifest.get("keep")), dict(chunk.topics or {})))
+                                       chunk.tier, "run", "mcap", bool(manifest.get("keep")), dict(chunk.topics or {}),
+                                       being_written))
         elif item.kind in ("lowrate", "dump") and item.path is not None:
             found.append(Recording(robot, item.path, f"{item.source}/{item.path.name}", item.start, item.end, _size(item.path),
                                    "low" if item.kind == "lowrate" else "full", item.kind, item.path.suffix.lstrip(".")))
@@ -548,6 +744,13 @@ def _size(path: Path) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+def _changed(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _tree_size(path: Path) -> int:
@@ -565,12 +768,14 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
                  already: Iterable[str] = (), staged: Iterable[str] = ()) -> Plan:
     """Which recordings go up, in priority order, within the budget. Pure: same inputs, same plan.
 
-    1. never what Foxglove cannot index (.rrd, session folders), what is already up (`already` keys) or what waits in
-       Foxlet's outbox (`staged` keys: not up, but handed over; staging it again would change nothing);
+    1. never what Foxglove cannot index (.rrd, session folders), what is already up (`already` keys), what waits in
+       Foxlet's outbox (`staged` keys: not up, but handed over; staging it again would change nothing) or a chunk its
+       recorder is still writing (it goes up whole next time);
     2. never raw camera at full rate (a full-tier chunk with a camera topic);
     2b. raw audio (a full-tier chunk with a microphone's PCM, ~0.7 GB/h) only from a kept run or near a warning, a fault
        or a dump: never for routine pick or session events, which would send nearly every minute of a working day;
-    3. the low tier, always (newest first);
+    3. the low tier, always (newest first), its one camera frame a minute included; a "low" chunk that still streams
+       pictures (over RAW_CAMERA_BYTES_PER_S across a minute or more) only near an event;
     4. runs marked keep, and sim runs whole (a sim device shows nothing otherwise; they are small);
     5. full rate only when the chunk overlaps an event worth it, padded by `budget.pad_s`;
     then greedily, in that order, while it fits `budget.remaining_bytes`; the rest is "over budget".
@@ -592,6 +797,10 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
             skipped.append(Skip(recording, "staged, Foxlet not confirmed"))
         elif not recording.uploadable:
             skipped.append(Skip(recording, f"not MCAP ({recording.format})"))
+        elif recording.being_written:
+            # WHY (2026-12-08): an upload is remembered by its key for good, so a chunk sent before its recorder closed
+            # it would stay on Foxglove cut short; it goes up whole on the next sync
+            skipped.append(Skip(recording, "still being written"))
         elif recording.tier == "low" and not recording.has_camera:
             wanted.append((0, -recording.start, Upload(recording, "low tier")))
         elif recording.has_camera and not recording.tier == "low":

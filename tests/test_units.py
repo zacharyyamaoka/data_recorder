@@ -223,21 +223,34 @@ def test_lowrate_rotation_and_close_lose_no_row(tmp_path: Path):
     assert rows == [100, 100, 100, 50]
 
 
-def test_a_killed_lowrate_recorder_loses_at_most_one_tick(tmp_path: Path):
-    """kill -9 (or a power cut) loses what the batcher still holds: at most one tick of the low-rate log, never the file.
-    Measured with the tick set to 1 s: 20 rows/s for 3.5 s, then SIGKILL with no close(). (Killed inside a segment's first
-    two ticks it loses up to two: Rerun's first flush to disk comes two ticks after the stream opens.)"""
+@pytest.mark.parametrize(("tick_s", "rate_hz", "killed_after_s"), [
+    # the SHIPPED tick, killed just short of two ticks into the segment: where Rerun's own batcher has written nothing yet
+    pytest.param(None, 5.0, 19.5, id="shipped tick, in the segment's first two"),
+    # steady state, on a 1 s tick so it is quick: three ticks in
+    pytest.param(1.0, 20.0, 3.5, id="1 s tick, steady state"),
+])
+def test_a_killed_lowrate_recorder_loses_at_most_one_tick_from_its_first_second_on(tmp_path: Path, tick_s, rate_hz, killed_after_s):
+    """kill -9 (or a power cut) loses what has not reached the disk: at most ONE tick of the low-rate log, never the file,
+    and at most 10 s as shipped. A real process, killed with SIGKILL and no close().
+
+    WHY the first case exists: Rerun's batcher writes for the first time TWO ticks after a stream opens (measured
+    2026-12-08: a 30 s tick killed at 47 s lost 45.5 s), and a segment opens every hour and at every service start. The
+    sink's own flush, one tick after the last, closes that hole; the long tick alone would lose every row here."""
     import os
     import subprocess
     import sys
 
-    tick_s, rate_hz, seconds = 1.0, 20.0, 3.5
+    from data_recorder import sinks
+
+    tick = sinks.LOWRATE_FLUSH_S if tick_s is None else tick_s
+    rows = int(rate_hz * killed_after_s)
     script = f"""
 import os, signal, time
 from data_recorder import Recorder, sinks
-sinks.LOWRATE_FLUSH_S = {tick_s}
+if {tick_s!r} is not None:
+    sinks.LOWRATE_FLUSH_S = {tick_s!r}
 rec = Recorder(domain="real", sinks=[sinks.LowRateSink({str(tmp_path)!r}, rate_hz=1000.0)])
-for index in range({int(rate_hz * seconds)}):
+for index in range({rows}):
     rec.set_time(wall=1_763_000_000.0 + index / {rate_hz})
     rec.device("can_17", position=float(index))
     time.sleep(1.0 / {rate_hz})
@@ -246,14 +259,32 @@ os.kill(os.getpid(), signal.SIGKILL)
     import data_recorder
 
     source = str(Path(data_recorder.__file__).parent.parent)  # the child must run THIS checkout's sinks.py
-    killed = subprocess.run([sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": source}, capture_output=True, text=True)
+    killed = subprocess.run([sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": source}, capture_output=True, text=True,
+                            timeout=120)
     assert killed.returncode == -9, killed.stderr
     (segment,) = tmp_path.glob("lowrate_*.rrd")
-    written = sum(_rows_per_chunk(segment)[CAN_17_POSITION])
-    lost = int(rate_hz * seconds) - written
-    # WHY + 0.5 s: sleep() overshoots and the batcher thread wakes a little late on a busy host
-    assert 0 <= lost <= rate_hz * (tick_s + 0.5), f"{lost} rows lost; one {tick_s:.0f} s tick is {rate_hz * tick_s:.0f} rows"
-    assert written >= rate_hz * (seconds - tick_s - 0.5)
+    written = sum(_rows_per_chunk(segment).get(CAN_17_POSITION, []))  # also proves the killed file still reads
+    lost_s = (rows - written) / rate_hz
+    # WHY + 0.5 s: sleep() overshoots, and the flush is made on the first row after the tick is up
+    assert 0 <= lost_s <= tick + 0.5, f"{lost_s:.1f} s of rows lost of {killed_after_s} s logged; one tick is {tick:g} s"
+    assert sinks.LOWRATE_FLUSH_S <= 10.0, "a flight recorder loses little: the shipped tick is at most 10 s"
+
+
+def test_the_sinks_own_flush_does_not_cut_the_chunks_smaller_than_a_tick(tmp_path: Path, monkeypatch):
+    """The flush that bounds a kill's loss must not undo the batching: over 3.5 ticks, about one chunk per tick, not two."""
+    from data_recorder import Recorder, sinks
+
+    monkeypatch.setattr(sinks, "LOWRATE_FLUSH_S", 1.0)
+    low = sinks.LowRateSink(tmp_path, rate_hz=1000.0)
+    rec = Recorder(domain="real", sinks=[low])
+    for index in range(35):
+        rec.set_time(wall=1_763_000_000.0 + index * 0.1)
+        rec.device("can_17", position=float(index))
+        time.sleep(0.1)
+    rec.close()
+    (segment,) = tmp_path.glob("lowrate_*.rrd")
+    chunks = _rows_per_chunk(segment)[CAN_17_POSITION]
+    assert sum(chunks) == 35 and len(chunks) <= 5, chunks
 
 
 def test_publisher_writes_the_wire_format():

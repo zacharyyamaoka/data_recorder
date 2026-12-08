@@ -327,10 +327,13 @@ class Run:
     def __init__(self, name: str, *, kind: str, deployment: str | None, robot: str | None, backend: str,
                  tags: Mapping[str, str] | None, keep: bool, root: Path | None, live: Any = None,
                  fidelity: Any = None, description: Mapping[str, str] | None = None, announce_live: bool = True,
-                 prethinned: bool = False) -> None:
+                 prethinned: bool = False, started: float | None = None) -> None:
         if description is not None and not str(description.get("ref", "")).strip():
             raise ValueError(f"description needs a 'ref' (a robot_descriptions id or package path), got {description!r}")
-        self.started = time.time()
+        # WHY `started` (2026-12-08): a producer replaying records (a backfill, a lagging tap) opens the run later than
+        # its data; the id, the date folder, started_utc and t0 must be the data's, or the catalog files it under today.
+        self._started_given = started is not None
+        self.started = time.time() if started is None else float(started)
         stamp = datetime.fromtimestamp(self.started, timezone.utc)
         self.run_id = f"{stamp:%Y%m%dT%H%M%SZ}-{slug(name)}-{secrets.token_hex(2)}"
         self.path = Path(root or roots()[0]) / f"{stamp:%Y-%m-%d}" / self.run_id
@@ -656,7 +659,9 @@ class Run:
         self.manifest["backpressure_s"] = round(self._backpressure_ns / 1e9, 6)
         if self._drops:  # what log() refused, so gaps() can say so (reason "missing")
             self.manifest["dropped"] = [{"t_start": a, "t_end": b, "messages": int(n)} for a, b, n in self._drops]
-        self.manifest["ended_utc"] = _utc_iso(time.time())
+        # WHY not always now: a run stamped from its records (`started`) ends on that clock too, at its last message
+        ended = max((float(f["t_end"]) for f in files if "t_end" in f), default=self.started) if self._started_given else time.time()
+        self.manifest["ended_utc"] = _utc_iso(ended)
         self._flush_manifest()
 
     def _close_live(self) -> None:
@@ -692,7 +697,8 @@ class Run:
 def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot: str | None = None,
            backend: str = "real", tags: Mapping[str, str] | None = None, keep: bool = False,
            root: str | os.PathLike[str] | None = None, live: Any = None, fidelity: Any = None,
-           description: Mapping[str, str] | None = None, announce_live: bool = True, prethinned: bool = False) -> Run:
+           description: Mapping[str, str] | None = None, announce_live: bool = True, prethinned: bool = False,
+           started: float | None = None) -> Run:
     """Open a new run folder. `kind` decides retention and upload (dev, fault, evidence, calibration, sim).
 
     `live` streams the same log calls to a viewer while the run records (data_recorder.live): None = `$ROBOT_RUNS_LIVE`
@@ -704,10 +710,12 @@ def record(name: str, *, kind: str = "dev", deployment: str | None = None, robot
     the run used, so a per-level robot viewer can open it.
     `announce_live=False` keeps the live URLs off stderr (the caller prints them once itself); `prethinned=True` marks a
     low tier whose producer already thinned to `fidelity.rate_hz` (run.json says "low", log() keeps every message).
+    `started` (epoch s) stamps the run from its data instead of now: its id, date folder, started_utc, t0 and, at close,
+    ended_utc (its last message). For a producer whose records carry their own clock (the always-on low tier, a backfill).
     """
     return Run(name, kind=kind, deployment=deployment, robot=robot, backend=backend, tags=tags, keep=keep,
                root=Path(root) if root else None, live=live, fidelity=fidelity, description=description,
-               announce_live=announce_live, prethinned=prethinned)
+               announce_live=announce_live, prethinned=prethinned, started=started)
 
 
 def _write_json(target: Path, payload: Mapping[str, Any]) -> None:
