@@ -1,0 +1,131 @@
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 0.043950676976237446, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 0.04665887000737712, "finished_s": 0.04665887000737712, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-44", "event": "activated", "detail": "", "t_s": 0.09317447897046804}
+{"kind": "jtc", "name": "ready-44", "event": "finished", "detail": "", "t_s": 0.09317447897046804}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 0.1337267700000666, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 7.209993276977912, "finished_s": 7.209993276977912, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 0.1337267700000666, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 7.212986189988442, "finished_s": 7.212986189988442, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 0.1337267700000666, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 7.213324081967585, "finished_s": 7.213324081967585, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 0.1337267700000666, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 7.2436269269674085, "finished_s": 7.2436269269674085, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 0.1337267700000666, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 7.245235996961128, "finished_s": 7.245235996961128, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-134", "event": "activated", "detail": "", "t_s": 16.34411334095057}
+{"kind": "jtc", "name": "pick-134", "event": "finished", "detail": "", "t_s": 16.34411334095057}
+{"kind": "decision", "plan": "134-look1", "point": "bottom", "grasp": "empty", "result": "fail", "t_s": 16.345753225963563}
+{"kind": "decision", "plan": "134-look1", "point": "top", "grasp": "empty", "result": "fail", "t_s": 16.346000622957945}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 16.384342964971438, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 16.384977256006096, "finished_s": 16.384977256006096, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-16384", "event": "activated", "detail": "", "t_s": 16.42474838497583}
+{"kind": "jtc", "name": "ready-16384", "event": "finished", "detail": "", "t_s": 16.42474838497583}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 16.464164564968087, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 19.83740262995707, "finished_s": 19.83740262995707, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 16.464164564968087, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 19.838070951984264, "finished_s": 19.838070951984264, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 16.464164564968087, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 19.838358624954708, "finished_s": 19.838358624954708, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 16.464164564968087, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 19.874542635981925, "finished_s": 19.874542635981925, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 16.464164564968087, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 19.87600226496579, "finished_s": 19.87600226496579, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-16464", "event": "activated", "detail": "", "t_s": 26.018930781981908}
+{"kind": "jtc", "name": "pick-16464", "event": "finished", "detail": "", "t_s": 26.018930781981908}
+{"kind": "decision", "plan": "16464-look2", "point": "bottom", "grasp": "fault", "result": "fail", "t_s": 26.02081278595142}
+{"kind": "decision", "plan": "16464-look2", "point": "top", "grasp": "fault", "result": "fail", "t_s": 26.021055936987977}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 26.059116687974893, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 26.059766229998786, "finished_s": 26.059766229998786, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-26059", "event": "activated", "detail": "", "t_s": 26.099006157950498}
+{"kind": "jtc", "name": "ready-26059", "event": "finished", "detail": "", "t_s": 26.099006157950498}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 26.138887771987356, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 29.44465430098353, "finished_s": 29.44465430098353, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 26.138887771987356, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 29.44609532895265, "finished_s": 29.44609532895265, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 26.138887771987356, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 29.446711391967256, "finished_s": 29.446711391967256, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 26.138887771987356, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 29.47831308998866, "finished_s": 29.47831308998866, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 26.138887771987356, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 29.480020194954704, "finished_s": 29.480020194954704, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-26139", "event": "activated", "detail": "", "t_s": 34.521971827954985}
+{"kind": "jtc", "name": "pick-26139", "event": "finished", "detail": "", "t_s": 34.521971827954985}
+{"kind": "decision", "plan": "26139-look3", "point": "bottom", "grasp": "fault", "result": "fail", "t_s": 34.524177107959986}
+{"kind": "decision", "plan": "26139-look3", "point": "top", "grasp": "fault", "result": "fail", "t_s": 34.52441525598988}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 34.561082271975465, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 34.56169395498, "finished_s": 34.56169395498, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-34561", "event": "activated", "detail": "", "t_s": 34.60089129098924}
+{"kind": "jtc", "name": "ready-34561", "event": "finished", "detail": "", "t_s": 34.60089129098924}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 34.64101220300654, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 37.02369623898994, "finished_s": 37.02369623898994, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 34.64101220300654, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 37.02450471097836, "finished_s": 37.02450471097836, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 34.64101220300654, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 37.024903779965825, "finished_s": 37.024903779965825, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 34.64101220300654, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 37.05778084200574, "finished_s": 37.05778084200574, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 34.64101220300654, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 37.05925025296165, "finished_s": 37.05925025296165, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-34641", "event": "activated", "detail": "", "t_s": 41.79793105699355}
+{"kind": "jtc", "name": "pick-34641", "event": "finished", "detail": "", "t_s": 41.79793105699355}
+{"kind": "decision", "plan": "34641-look4", "point": "bottom", "grasp": "empty", "result": "fail", "t_s": 41.80034776998218}
+{"kind": "decision", "plan": "34641-look4", "point": "top", "grasp": "empty", "result": "fail", "t_s": 41.80060183495516}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 41.83858578198124, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 41.839223056973424, "finished_s": 41.839223056973424, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-41839", "event": "activated", "detail": "", "t_s": 41.877894670993555}
+{"kind": "jtc", "name": "ready-41839", "event": "finished", "detail": "", "t_s": 41.877894670993555}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 41.91825043497374, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 42.07278737600427, "finished_s": 42.07278737600427, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 41.91825043497374, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 42.07348232896766, "finished_s": 42.07348232896766, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 41.91825043497374, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 42.0738636199967, "finished_s": 42.0738636199967, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 41.91825043497374, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 42.10679250996327, "finished_s": 42.10679250996327, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 41.91825043497374, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 42.108284485992044, "finished_s": 42.108284485992044, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-41918", "event": "activated", "detail": "", "t_s": 46.83458767295815}
+{"kind": "jtc", "name": "pick-41918", "event": "finished", "detail": "", "t_s": 46.83458767295815}
+{"kind": "decision", "plan": "41918-look5", "point": "bottom", "grasp": "fault", "result": "fail", "t_s": 46.836702316999435}
+{"kind": "decision", "plan": "41918-look5", "point": "top", "grasp": "fault", "result": "fail", "t_s": 46.836944174952805}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 46.87436453299597, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 46.87502976995893, "finished_s": 46.87502976995893, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-46874", "event": "activated", "detail": "", "t_s": 46.914209447975736}
+{"kind": "jtc", "name": "ready-46874", "event": "finished", "detail": "", "t_s": 46.914209447975736}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 46.954157437954564, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 51.33605116099352, "finished_s": 51.33605116099352, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 46.954157437954564, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 51.33650385297369, "finished_s": 51.33650385297369, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 51.40841148397885, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 55.21177958097542, "finished_s": 55.21177958097542, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 51.40841148397885, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 55.21260905498639, "finished_s": 55.21260905498639, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 51.40841148397885, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 55.2129732449539, "finished_s": 55.2129732449539, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 51.40841148397885, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 55.247497401956934, "finished_s": 55.247497401956934, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 51.40841148397885, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 55.249041717965156, "finished_s": 55.249041717965156, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-51408", "event": "activated", "detail": "", "t_s": 60.89015222800663}
+{"kind": "jtc", "name": "pick-51408", "event": "finished", "detail": "", "t_s": 60.89015222800663}
+{"kind": "decision", "plan": "51408-look7", "point": "bottom", "grasp": "fault", "result": "fail", "t_s": 60.89216241898248}
+{"kind": "decision", "plan": "51408-look7", "point": "top", "grasp": "fault", "result": "fail", "t_s": 60.89238456595922}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 60.930446924990974, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 60.931179963983595, "finished_s": 60.931179963983595, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-60930", "event": "activated", "detail": "", "t_s": 60.97022767999442}
+{"kind": "jtc", "name": "ready-60930", "event": "finished", "detail": "", "t_s": 60.97022767999442}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 61.01061211095657, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 63.497887076984625, "finished_s": 63.497887076984625, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 61.01061211095657, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 63.498522387992125, "finished_s": 63.498522387992125, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 61.01061211095657, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 63.498973850975744, "finished_s": 63.498973850975744, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 61.01061211095657, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 63.52744325797539, "finished_s": 63.52744325797539, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 61.01061211095657, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 63.528945454978384, "finished_s": 63.528945454978384, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-61011", "event": "activated", "detail": "", "t_s": 67.75463373796083}
+{"kind": "jtc", "name": "pick-61011", "event": "finished", "detail": "", "t_s": 67.75463373796083}
+{"kind": "decision", "plan": "61011-look8", "point": "bottom", "grasp": "empty", "result": "fail", "t_s": 67.75679424899863}
+{"kind": "decision", "plan": "61011-look8", "point": "top", "grasp": "empty", "result": "fail", "t_s": 67.75701695296448}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 67.79509132599924, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 67.7957622379763, "finished_s": 67.7957622379763, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-67795", "event": "activated", "detail": "", "t_s": 67.83496133098379}
+{"kind": "jtc", "name": "ready-67795", "event": "finished", "detail": "", "t_s": 67.83496133098379}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 67.87497512600385, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 70.25525234697852, "finished_s": 70.25525234697852, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 67.87497512600385, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 70.25572373799514, "finished_s": 70.25572373799514, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 70.34539723600028, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 74.73666770098498, "finished_s": 74.73666770098498, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 70.34539723600028, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 74.73728475498501, "finished_s": 74.73728475498501, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 70.34539723600028, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 74.73757697397377, "finished_s": 74.73757697397377, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 70.34539723600028, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 74.7633749099914, "finished_s": 74.7633749099914, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 70.34539723600028, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 74.76491685496876, "finished_s": 74.76491685496876, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-70345", "event": "activated", "detail": "", "t_s": 80.29464681295212}
+{"kind": "jtc", "name": "pick-70345", "event": "finished", "detail": "", "t_s": 80.29464681295212}
+{"kind": "decision", "plan": "70345-look10", "point": "bottom", "grasp": "held", "result": "pending", "t_s": 80.29674982698634}
+{"kind": "decision", "plan": "70345-look10", "point": "top", "grasp": "held", "result": "pending", "t_s": 80.29746459197486}
+{"kind": "jtc", "name": "place-70345", "event": "activated", "detail": "", "t_s": 80.31450855795993}
+{"kind": "jtc", "name": "place-70345", "event": "finished", "detail": "", "t_s": 80.31450855795993}
+{"kind": "decision", "plan": "70345-look10", "point": "release", "grasp": "held", "result": "success", "t_s": 80.3153536359896}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 80.37488498800667, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 81.4249489409849, "finished_s": 81.4249489409849, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 80.37488498800667, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 81.42551067395834, "finished_s": 81.42551067395834, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 80.37488498800667, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 81.42579307698179, "finished_s": 81.42579307698179, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 80.37488498800667, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 81.44357079296606, "finished_s": 81.44357079296606, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 80.37488498800667, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 81.44478420395171, "finished_s": 81.44478420395171, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-80375", "event": "activated", "detail": "", "t_s": 86.07277334399987}
+{"kind": "jtc", "name": "pick-80375", "event": "finished", "detail": "", "t_s": 86.07277334399987}
+{"kind": "decision", "plan": "80375-look11", "point": "bottom", "grasp": "empty", "result": "fail", "t_s": 86.07481301797088}
+{"kind": "decision", "plan": "80375-look11", "point": "top", "grasp": "empty", "result": "fail", "t_s": 86.07505069096806}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 86.11111456796061, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 86.11174993700115, "finished_s": 86.11174993700115, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-86111", "event": "activated", "detail": "", "t_s": 86.15277194499504}
+{"kind": "jtc", "name": "ready-86111", "event": "finished", "detail": "", "t_s": 86.15277194499504}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 86.19132187095238, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 90.06468302797293, "finished_s": 90.06468302797293, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 86.19132187095238, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 90.06517834897386, "finished_s": 90.06517834897386, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "detect", "t_s": 90.1359087859746, "fields": {"leaf": "DetectGrasps", "where": "inline", "started_s": 94.02438690298004, "finished_s": 94.02438690298004, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "rank", "t_s": 90.1359087859746, "fields": {"leaf": "ChooseGrasp", "where": "inline", "started_s": 94.02866182097932, "finished_s": 94.02866182097932, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "build_waypoints", "t_s": 90.1359087859746, "fields": {"leaf": "BuildWaypoints", "where": "inline", "started_s": 94.02894617198035, "finished_s": 94.02894617198035, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "generate_trajectory", "t_s": 90.1359087859746, "fields": {"leaf": "GenerateJointTrajectory", "where": "inline", "started_s": 94.05469912296394, "finished_s": 94.05469912296394, "took_s": 0.0, "error": ""}}
+{"kind": "event", "lane": "call", "state": "plan_contingencies", "t_s": 90.1359087859746, "fields": {"leaf": "PlanContingencies", "where": "inline", "started_s": 94.05613026197534, "finished_s": 94.05613026197534, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "pick-90136", "event": "activated", "detail": "", "t_s": 99.0678757809801}
+{"kind": "jtc", "name": "pick-90136", "event": "finished", "detail": "", "t_s": 99.0678757809801}
+{"kind": "loop", "state": "stop", "fields": {"reason": "10 cycles", "picks_done": 0, "empty_looks": 0, "outcome": "PickOutcome(bundle_id='90136-look13', result='pending', decided=(('90136-look13', 'start'),), attempts=())"}, "t_s": 99.06814399798168}
+{"kind": "decision", "plan": "90136-look13", "point": "bottom", "grasp": "empty", "result": "fail", "t_s": 99.06988392397761}
+{"kind": "decision", "plan": "90136-look13", "point": "top", "grasp": "empty", "result": "fail", "t_s": 99.0701180449687}
+{"kind": "event", "lane": "call", "state": "plan_ready", "t_s": 99.10710063995793, "fields": {"leaf": "PlanReady", "where": "inline", "started_s": 99.10767360799946, "finished_s": 99.10767360799946, "took_s": 0.0, "error": ""}}
+{"kind": "jtc", "name": "ready-99107", "event": "activated", "detail": "", "t_s": 99.14749205199769}
+{"kind": "jtc", "name": "ready-99107", "event": "finished", "detail": "", "t_s": 99.14749205199769}
+{"kind": "loop", "state": "finished", "fields": {"reason": "10 cycles", "picks_done": 0, "empty_looks": 0, "outcome": "PickOutcome(bundle_id='90136-look13', result='fail', decided=(('90136-look13', 'start'), ('90136-look13', 'bottom'), ('90136-look13', 'top')), attempts=(AttemptOutcome(segment='pick-90136', object_id='look13', attempt=1, result='fail', stage_failed='close', reaction='', held_at_lift_top=None, xyz=(0.36270562946136337, 0.538291885086194, -0.20353649435863896), t_s=99.06982263998361),))"}, "t_s": 99.14773907000199}

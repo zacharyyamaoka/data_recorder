@@ -228,3 +228,20 @@ def test_body_names_its_parts_in_plain_words_and_shows_every_joint():
                      "five-bar crank C1 [c1]"]
     overview = [str(view.name) for view in rerun_layouts.walk_views(tabs.contents[0])]
     assert sorted(name.split(" ")[0] for name in overview) == sorted(JOINT_LABELS.values())
+
+
+# ── tracking error per move (2026-12-08) ────────────────────────────────────────────────────────────────────────────────
+
+
+def test_the_mind_tab_has_the_tracking_error_per_move_views_and_the_feed_logs_them(trees):
+    blueprint = blueprint_for(rerun_layouts.BodyParts(reason="test"), trees, "bt")
+    mind = blueprint.root_container.contents[1]
+    views = [view for view in rerun_layouts.walk_views(mind) if "tracking error per move" in str(view.name)]
+    assert [str(view.origin) for view in views] == ["/tracking_errors/max_mm", "/tracking_errors/end_mm", "/tracking_errors/j1_deg"]
+    assert "[mm]" in str(views[0].name) and "[mm]" in str(views[1].name) and "[°]" in str(views[2].name)  # the unit is in the title
+    logged = feed_entities(rerun_layouts.BodyParts(reason="test"), trees)
+    for view in views:
+        assert covered(str(view.origin), logged), view.origin
+    # the ruler: without the feed's tracking series these three views would be dead
+    without = {entity for entity in logged if not entity.startswith("/tracking_errors/")}
+    assert not any(covered(str(view.origin), without) for view in views)
