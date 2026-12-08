@@ -124,6 +124,138 @@ def test_lowrate_never_deletes_the_open_segment(tmp_path: Path):
     rec.close()
 
 
+def _rows_per_chunk(path: Path) -> dict[str, list[int]]:
+    """Rows of every chunk in `path`, per entity, as Rerun's own `rerun rrd print` lists them (reads a still-open or
+    killed file too: it needs no footer)."""
+    import subprocess
+
+    import rrd_oracle
+
+    printed = subprocess.run([rrd_oracle._rerun_cli(), "rrd", "print", str(path)], check=True, capture_output=True, text=True).stdout
+    chunks: dict[str, list[int]] = {}
+    for line in printed.splitlines():
+        match = rrd_oracle._CHUNK.match(line.strip())
+        if match:
+            chunks.setdefault(match.group(2), []).append(int(match.group(1)))
+    return chunks
+
+
+CAN_17_POSITION = "/devices/can_17/position_deg/real"
+
+
+def test_lowrate_writes_many_rows_per_chunk(tmp_path: Path):
+    """Six samples of one entity spread over 1.5 s of real time (longer than Rerun's default 0.2 s batcher tick, as the
+    2 Hz low tier always is) must land in ONE chunk: one chunk per row is what made an hour 330-720 MB."""
+    from data_recorder import Recorder
+    from data_recorder.sinks import LowRateSink
+
+    low = LowRateSink(tmp_path, rate_hz=1000.0, rotate_s=3600.0)
+    rec = Recorder(domain="real", sinks=[low])
+    for index in range(6):
+        rec.set_time(wall=1_763_000_000.0 + index * 0.3)
+        rec.device("can_17", position=float(index))
+        time.sleep(0.3)
+    rec.close()  # nothing waits for the tick: close() flushes what is pending
+    (segment,) = tmp_path.glob("lowrate_*.rrd")
+    assert _rows_per_chunk(segment)[CAN_17_POSITION] == [6]
+
+
+def test_only_the_lowrate_stream_gets_the_long_batcher_tick(tmp_path: Path, monkeypatch):
+    """The live view, the ring's dump and a plain file keep Rerun's default batcher (0.2 s): each sink builds its own
+    RecordingStream, and only LowRateSink hands one a batcher config."""
+    import datetime
+
+    import rerun as rr
+
+    from data_recorder import sinks
+
+    batcher_configs: list = []
+    real_stream = rr.RecordingStream
+
+    def recording_stream(*args, **kwargs):
+        batcher_configs.append(kwargs.get("batcher_config"))
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(sinks.rr, "RecordingStream", recording_stream)
+
+    monkeypatch.setattr(sinks, "_start_rerun_server", lambda *args, **kwargs: None)  # no viewer server in a unit test
+    monkeypatch.setattr(sinks, "_stop", lambda server: None)
+    live = sinks.LiveSink(grpc_port=_free_port(), web_port=_free_port())
+    live._writer.stream.disconnect()  # nothing listens; do not wait on a flush to nowhere
+    assert batcher_configs == [None], "the live stream must keep Rerun's default batcher (0.2 s tick)"
+    assert rr.ChunkBatcherConfig.DEFAULT().flush_tick == datetime.timedelta(seconds=0.2)
+
+    batcher_configs.clear()
+    ring = sinks.RingSink(seconds=5)
+    ring.dump(tmp_path / "dump.rrd", reason="unit")
+    sinks.FileSink(tmp_path / "file.rrd").close()
+    assert batcher_configs == [None, None], "dumps and plain files keep the default batcher too"
+
+    batcher_configs.clear()
+    low = sinks.LowRateSink(tmp_path / "low", rate_hz=1000.0)
+    low.write(sinks.Record(wall=1_763_000_000.0, t=0.0, step=None, entity="/x", archetype=rr.Scalars(1.0)))
+    low.close()
+    (lowrate_config,) = batcher_configs
+    assert lowrate_config.flush_tick == datetime.timedelta(seconds=sinks.LOWRATE_FLUSH_S)
+    assert sinks.LOWRATE_FLUSH_S >= 10.0
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_lowrate_rotation_and_close_lose_no_row(tmp_path: Path):
+    """Rows still waiting in the batcher when a segment rotates or the sink closes are written, not dropped."""
+    from data_recorder import Recorder
+    from data_recorder.sinks import LowRateSink
+
+    low = LowRateSink(tmp_path, rate_hz=1000.0, rotate_s=1.0)
+    rec = Recorder(domain="real", sinks=[low])
+    for index in range(350):  # 3.5 s of record time in a few ms of real time: every row is pending at each rotation
+        rec.set_time(wall=1_763_000_000.0 + index * 0.01)
+        rec.device("can_17", position=float(index))
+    rec.close()
+    segments = sorted(tmp_path.glob("lowrate_*.rrd"))
+    assert len(segments) == 4
+    rows = [sum(_rows_per_chunk(segment)[CAN_17_POSITION]) for segment in segments]
+    assert rows == [100, 100, 100, 50]
+
+
+def test_a_killed_lowrate_recorder_loses_at_most_one_tick(tmp_path: Path):
+    """kill -9 (or a power cut) loses what the batcher still holds: at most one tick of the low-rate log, never the file.
+    Measured with the tick set to 1 s: 20 rows/s for 3.5 s, then SIGKILL with no close(). (Killed inside a segment's first
+    two ticks it loses up to two: Rerun's first flush to disk comes two ticks after the stream opens.)"""
+    import os
+    import subprocess
+    import sys
+
+    tick_s, rate_hz, seconds = 1.0, 20.0, 3.5
+    script = f"""
+import os, signal, time
+from data_recorder import Recorder, sinks
+sinks.LOWRATE_FLUSH_S = {tick_s}
+rec = Recorder(domain="real", sinks=[sinks.LowRateSink({str(tmp_path)!r}, rate_hz=1000.0)])
+for index in range({int(rate_hz * seconds)}):
+    rec.set_time(wall=1_763_000_000.0 + index / {rate_hz})
+    rec.device("can_17", position=float(index))
+    time.sleep(1.0 / {rate_hz})
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+    import data_recorder
+
+    source = str(Path(data_recorder.__file__).parent.parent)  # the child must run THIS checkout's sinks.py
+    killed = subprocess.run([sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": source}, capture_output=True, text=True)
+    assert killed.returncode == -9, killed.stderr
+    (segment,) = tmp_path.glob("lowrate_*.rrd")
+    written = sum(_rows_per_chunk(segment)[CAN_17_POSITION])
+    lost = int(rate_hz * seconds) - written
+    # WHY + 0.5 s: sleep() overshoots and the batcher thread wakes a little late on a busy host
+    assert 0 <= lost <= rate_hz * (tick_s + 0.5), f"{lost} rows lost; one {tick_s:.0f} s tick is {rate_hz * tick_s:.0f} rows"
+    assert written >= rate_hz * (seconds - tick_s - 0.5)
+
+
 def test_publisher_writes_the_wire_format():
     from data_recorder.tap import Publisher
 
