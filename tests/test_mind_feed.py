@@ -818,7 +818,11 @@ def test_tree_rows_become_step_events(bt_tree):
     # the loop says stop, winds down (the last decisions, a ready play), then says finished
     assert codes.count("pick.loop.stop") == 1 and codes[-1] == "pick.loop.finished"
     assert codes.index("pick.loop.stop") < len(codes) - 1
-    assert all(args.get("node_path") for code, _, _, args in events if code.startswith("pick.step.") and args["step"])  # where in the tree
+    # where in the tree: every step names its node; only a failure carries the node's full path (it is ~250 characters)
+    assert all(args.get("node") for code, _, _, args in events if code.startswith("pick.step.") and args["step"])
+    assert all(("node_path" in args) == (args.get("result") == "fail") for _, _, _, args in events)
+    assert max(len(text) + sum(len(str(k)) + len(str(v)) + 2 for k, v in args.items()) for code, _, text, args in events
+               if code.startswith("pick.step.") and args.get("result") != "fail") < 160  # an ordinary step stays one short line
 
 
 def test_a_failed_play_is_one_warning_event_that_names_its_node(bt_tree):

@@ -527,12 +527,16 @@ class TreeSteps:
 
     @staticmethod
     def _where(node: TreeNode | None, failed: bool) -> dict:
-        """Where in the tree: from robot_bt's own row shape, through the stock adapter when the node failed."""
+        """Where in the tree. A failed node: the stock adapter's own args (node, node_path, kind), from robot_bt's row shape.
+        WHY only the node's name otherwise: its path is ~250 characters and the recorder prints an event's args on its line;
+        87 of a session's 131 rows are steps that went fine, and their lines must stay readable."""
         if node is None:
             return {}
-        row = {"type": "tick", "node": node.label, "path": node.node_id, "kind": node.kind, "status": "FAILURE" if failed else "SUCCESS"}
-        stock = bt_row_event(row, kinds=(node.kind,)) if failed else None
-        return dict(stock[3]) if stock is not None else {"node": node.label, "node_path": node.node_id, "kind": node.kind}
+        if not failed:
+            return {"node": node.label}
+        stock = bt_row_event({"type": "tick", "node": node.label, "path": node.node_id, "kind": node.kind, "status": "FAILURE"},
+                             kinds=(node.kind,))
+        return dict(stock[3]) if stock is not None else {"node": node.label}
 
     def events(self, observation: Observation) -> list[CodedEvent]:
         if observation.source != "tree":
