@@ -88,15 +88,17 @@ def test_a_door_open_to_the_lan_logs_coded_events_and_refuses_everything_else():
     kept, controls, coded = _Kept(), [], []
     recorder = Recorder(domain="real", sinks=[kept], blueprint=False)
     door = UdpTap(port=0, recorder=recorder, host="0.0.0.0", on_control=controls.append, on_event=coded.append)
+    recorder.stage("the recorder's own records exist before the door takes anything")
+    own = len(kept.records)  # the recorder's start-up property + that stage: none of it came through the door
     for message in NOT_CODED_EVENTS:
         door.handle(_wire(**message))
     door.handle(json.dumps({"v": 1, "stream": "control", "op": "dump", "reason": "from the LAN"}).encode())
-    assert kept.records == [] and controls == [] and coded == []
+    assert len(kept.records) == own and controls == [] and coded == []
     assert door.stats["refused"] == len(NOT_CODED_EVENTS) + 1
     door.handle(_wire(**BOX_DUMP))
     recorder.close()
     assert [event.code for event in coded] == ["box.dump"]
-    assert len(kept.records) == 1 and door.stats["refused"] == len(NOT_CODED_EVENTS) + 1
+    assert len(kept.records) == own + 1 and door.stats["refused"] == len(NOT_CODED_EVENTS) + 1
 
 
 def test_the_loopback_door_still_takes_every_stream():

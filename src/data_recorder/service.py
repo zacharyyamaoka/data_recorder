@@ -107,7 +107,7 @@ class Service:
                     self._taps.append(JointStateFileTap(tap.path, self.recorder, homed=tap.homed))
                 elif tap.kind == "udp":
                     self._taps.append(UdpTap(tap.port, self.recorder, on_control=self._on_control,
-                                              host=tap.host or "127.0.0.1", on_event=self._on_event))
+                                              host=tap.host or "127.0.0.1", on_event=self._on_event, allow=tap.allow))
                 elif tap.kind == "jpeg-file":
                     self._taps.append(JpegFileTap(tap.path, tap.camera, self.recorder))
                 elif tap.kind == "box-joint-state" and tap.enabled:
@@ -254,6 +254,9 @@ class Service:
                                        getattr(self.live, "recording_id", None), sources=sources, links=links)
             if self.foxglove is not None:  # robot-view --foxglove prints this; app.foxglove.dev opens `open`
                 document["foxglove"] = self.foxglove.status()
+            # each UDP door: who may send, what it takes, and how many datagrams it turned away (a refused count that
+            # nobody can read would hide a box whose address changed, or a stray sender on the LAN)
+            document["doors"] = [tap.status() for tap in list(self._taps) if isinstance(tap, UdpTap)]
             microphones = self.recorder.audio_stats()
             if microphones:  # what each microphone's stream lost before it got here, and what the audio run dropped
                 document["audio"] = {"microphones": microphones,

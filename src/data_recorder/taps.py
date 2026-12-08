@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import ipaddress
 import json
 import math
 import socket
@@ -227,18 +228,45 @@ class JpegFileTap(_PollingTap):
         return 1
 
 
+def is_loopback(host: str) -> bool:
+    """True when only this machine can reach a socket bound to `host` (127.x.x.x, ::1, "localhost")."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:  # a host name: where it binds is not known here, so it is treated as reachable from outside
+        return False
+
+
 class UdpTap:
-    """Receives wire `data-recorder-tap/1` on 127.0.0.1:<port> and logs it. A `control` datagram goes to `on_control`."""
+    """Receives wire `data-recorder-tap/1` on <host>:<port> (default 127.0.0.1) and logs it. A `control` datagram goes to
+    `on_control`.
+
+    A door that other machines can reach (`host` is not a loopback address, e.g. "0.0.0.0") takes coded events only
+    (`coded_events_only`): every other datagram is counted in stats["refused"] and nothing of it is logged. `allow` lists the
+    sender addresses a door listens to; empty means any sender. Loopback doors are unchanged: every stream, any local sender.
+
+    WHY (2026-12-08): the LAN door's one job is the arm box's `box.dump` event, yet it ran the loopback handler, so any LAN
+    host could write measured joints, board faults and Mind lanes into the live recording and the ring.
+    WHY this is not authentication: UDP has no handshake, so a LAN host can put the box's address in the source field of
+    its own datagram, and the sender list would let it through. The list and the events-only rule keep honest mistakes and
+    stray senders out, and bound what a forged datagram can do to one coded event (at most a rate-limited dump). Real
+    authentication would need a shared secret on the box.
+    """
 
     QUEUE_BYTES = 2 * 1024 * 1024  # datagrams received and not yet logged: ~190 audio chunks (7.6 s), ~10,000 joint samples
 
     def __init__(self, port: int, recorder: Recorder, on_control: Callable[[dict], None] | None = None,
-                 host: str = "127.0.0.1", on_event: Callable[[Event], None] | None = None) -> None:
+                 host: str = "127.0.0.1", on_event: Callable[[Event], None] | None = None, allow: tuple[str, ...] = ()) -> None:
         self.address = (host, port)
+        self.coded_events_only = not is_loopback(host)
+        self.allow = frozenset(str(ipaddress.ip_address(sender)) for sender in allow)  # a typo raises here, at start-up
         self.recorder = recorder
         self.on_control = on_control
         self.on_event = on_event  # each coded event (an `event` datagram with a `code`), after it is in the ring
-        self.stats: dict[str, int] = {"datagrams": 0, "bad": 0, "unknown_stream": 0, "errors": 0, "dropped": 0}
+        self.stats: dict[str, int] = {"datagrams": 0, "bad": 0, "unknown_stream": 0, "errors": 0, "dropped": 0,
+                                      "refused": 0,  # not let in: not a coded event on a coded-events-only door, or the sender below
+                                      "refused_sender": 0}  # of those: the sender is not on `allow`
         self._stop = threading.Event()
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -283,16 +311,26 @@ class UdpTap:
             self._socket.close()
             self._socket = None
 
+    def status(self) -> dict[str, Any]:
+        """What this door is and what it turned away, for the discovery doc (`doors`)."""
+        return {"host": self.address[0], "port": self.address[1], "coded_events_only": self.coded_events_only,
+                "allow": sorted(self.allow), "datagrams": self.stats["datagrams"], "refused": self.stats["refused"],
+                "refused_sender": self.stats["refused_sender"], "dropped": self.stats["dropped"]}
+
     def _run(self) -> None:
         """Receive only: take each datagram off the socket at once and queue it for `_work`."""
         assert self._socket is not None
         while not self._stop.is_set():
             try:
-                payload = self._socket.recv(65535)
+                payload, sender = self._socket.recvfrom(65535)
             except TimeoutError:
                 continue
             except OSError:
                 break
+            if self.allow and sender[0] not in self.allow:  # refused here, before the queue: a stray sender never crowds out the box
+                self.stats["refused"] += 1
+                self.stats["refused_sender"] += 1
+                continue
             with self._ready:
                 self._waiting.append(payload)
                 self._waiting_bytes += len(payload)
@@ -327,6 +365,9 @@ class UdpTap:
         stream = message.get("stream")
         rec = self.recorder
         coded = None
+        if self.coded_events_only and (stream != "event" or event_of_wire(message) is None):
+            self.stats["refused"] += 1
+            return
         if stream == "control":
             if self.on_control is not None:
                 self.on_control(message)
