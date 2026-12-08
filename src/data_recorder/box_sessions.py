@@ -261,11 +261,12 @@ class ArmLine:
 
     t: float
     mode: str
-    text: str  # without the devices={...} block; a trailing JSON object stays
+    text: str  # without the devices={...} block and without the trailing JSON object
+    data: Mapping[str, Any] = dataclasses.field(default_factory=dict)  # that JSON object: {"why": ...} on PAUSE, {"release": ...}
 
 
+JSON_TAIL = re.compile(r"\s*(?P<json>\{.*\})\s*$")
 ARM_ANY = re.compile(r"^(?P<stamp>\S+Z) arm\[(?P<mode>[^\]]+)\] (?P<text>.*)$")
-RELEASE = re.compile(r'^release\b.*?"release":\s*"(?P<sha>[0-9a-f]{7,})"')
 
 
 def arm_lines(folder: Path | str, files: int = 2) -> list[ArmLine]:
@@ -281,8 +282,17 @@ def arm_lines(folder: Path | str, files: int = 2) -> list[ArmLine]:
             match = ARM_ANY.match(line.strip())
             if not match:
                 continue
+            text, data = DEVICES.sub("", match.group("text")).strip(), {}
+            tail = JSON_TAIL.search(text)
+            if tail:
+                try:
+                    parsed = json.loads(tail.group("json"))
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):  # anything else in braces is the line's own words and stays in the text
+                    text, data = text[:tail.start()].strip(), parsed
             try:
-                out.append(ArmLine(stamp_time(match.group("stamp")), match.group("mode"), DEVICES.sub("", match.group("text")).strip()))
+                out.append(ArmLine(stamp_time(match.group("stamp")), match.group("mode"), text, data))
             except ValueError:
                 continue
     return sorted(out, key=lambda line: line.t)
@@ -292,9 +302,8 @@ def last_release(lines: Iterable[ArmLine]) -> tuple[float, str] | None:
     """(when, release sha) of the newest `arm[run] release {"release": "<sha>", ...}` line, or None."""
     found = None
     for line in lines:
-        match = RELEASE.match(line.text)
-        if match:
-            found = (line.t, match.group("sha"))
+        if line.text == "release" and isinstance(line.data.get("release"), str):
+            found = (line.t, line.data["release"])
     return found
 
 

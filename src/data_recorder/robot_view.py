@@ -1373,7 +1373,11 @@ def now_screen(robot: str, *, now: float | None = None, status: dict[str, Any] |
                                "pulled arm log"))
         else:
             lines.append(_fact("Phase", f"{NO_STATUS}; no arm log pulled either", pull_age, PULL_FRESH_S, "pulled copy"))
-        lines.append(_fact("Why", NO_STATUS, 0.0, None, "asked"))
+        logged_why = str(newest.data.get("why") or "").strip() if newest else ""
+        if logged_why:  # the arm writes its reason on the line itself: the box's words, as old as that line
+            lines.append(_fact("Why", f"{logged_why}; live: {NO_STATUS}", now - newest.t, STATUS_FRESH_S, "the box's own words, pulled arm log"))
+        else:
+            lines.append(_fact("Why", NO_STATUS, 0.0, None, "asked"))
         lines.append(_fact("Setup", NO_STATUS, 0.0, None, "asked"))
     release = box_sessions.last_release(arm_log)
     if release:
