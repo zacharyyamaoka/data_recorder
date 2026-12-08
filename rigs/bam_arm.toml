@@ -81,11 +81,15 @@ port = 47800
 
 # The LAN door (2026-12-07): the arm's mini PC sends one `box.dump` coded event here per dump it writes (bam-cell-provisioning
 # release/recorder, RECORDER_WORKSTATION_TAP=<this machine's LAN IP>:47801); the "box dump" rule below keeps this ring (the OBSBOT
-# side view) for the same moment. Any LAN host can reach it: a datagram can ask for a dump, nothing else.
+# side view) for the same moment. A door open to the LAN takes coded events only (joints, faults, lanes, audio and control
+# datagrams are refused and counted: discovery doc `doors`), and `allow` lists who it listens to: the arm's mini PC.
+# WHY this is a tidy door, not a lock: a UDP source address can be forged by any LAN host, so a forged `box.dump` can still ask
+# for a dump (rate limited: [ring] min_interval_s), nothing else. If the box's address changes, change it here too.
 [[tap]]
 kind = "udp"
 host = "0.0.0.0"
 port = 47801
+allow = ["192.168.1.67"]
 
 [[tap]]
 kind = "jpeg-file"

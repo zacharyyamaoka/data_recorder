@@ -111,7 +111,11 @@ rec.close()                                   # also a context manager
 - `LowRateSink(dir, rate_hz=2.0, image_rate_hz=0.2, rotate_s=3600, max_bytes=5 GiB)` is always on. It keeps
   at most `rate_hz` records per entity per second (`image_rate_hz` for images). `StateChange` and `TextLog` records are
   always kept. It rotates to a new file every `rotate_s`. When the directory passes `max_bytes`, it deletes the oldest of
-  **its own** segment files (pattern `lowrate_*.rrd`) and nothing else.
+  **its own** segment files (pattern `lowrate_*.rrd`) and nothing else. Its rows are **batched** (2026-12-08): the file
+  gets one chunk per entity every `sinks.LOWRATE_FLUSH_S` seconds, not one per row (one per row made a segment 330-720 MB an
+  hour). The cost: the file on disk trails the arm by up to that long, and a `kill -9` or power cut loses that tail (up to
+  two ticks in a segment's first minute). `close()` and rotation write everything; the live view, the ring and its dumps are
+  separate streams and are not batched.
 - `LowRateRunSink(root, robot=, rig=, backend="real", rate_hz=2.0, image_every_s=60, rotate_s=3600)` (added 2026-12-07,
   adds-only; on when `[lowrate] mcap = true`) writes the same low tier as a **run/1.x low-tier run** (`run.json`
   `fidelity = {"tier": "low", "rate_hz": 2.0}`, `robot` = the rig), one run per `rotate_s` of record time, under the runs
@@ -204,6 +208,46 @@ Every coded event is also logged into the ring and low-rate log as `[code] sourc
 appended to `<output.dir>/events.jsonl` (`{"wall", "code", "level", "text", "source", "args"}`; past 64 MiB it rolls to
 `events.1.jsonl`), which `catalog.events()` / `robot-view --find` list as moments.
 
+### History lists each thing once (`catalog.py`, 2026-12-08)
+
+The real arm has two recorders: the box's own (pulled into `/archive/datasets/bam_rig/minipc`) and the workstation's, whose
+SSH tap relays what it reads off the box (source `box:<host>`). Both keep writing; the read side (`catalog.events()`,
+`robot-view --find` / `--today`, the hub's event upload) removes the copies:
+
+- **The box recorder's copy wins.** A relayed `arm.phase`, `session.start` or `session.end` is dropped when the box's own
+  recorder logged the same one (`catalog.drop_relayed`; same phase text within `catalog.TWIN_WINDOW_S`, same session
+  folder, or same session number). The box's row carries the level, the why, rc and attempts. A relay with no twin stays
+  (the box recorder was down, or sampled past a short phase).
+- **A pulled session folder is the one record of its own start and end**: a coded `session.start` / `session.end` that
+  names the folder is dropped.
+- **A box dump pair is listed once.** The box's dump and the ring the workstation kept for the same moment are two files
+  of one event: `catalog.fold_box_dump_pairs` lists them as one entry (`<reason> (box ring + workstation ring)`, both
+  files in `extra["files"]`) and `events()` gives one moment. `timeline()` still returns both items, because the viewer
+  and the hub load each file.
+- **Which dumps count as real faults** (`catalog.real_fault`, on each dump as `extra["real_fault"]`): `True` for a board's
+  fault code or a coded event that is not on `catalog.NOT_A_FAULT_CODES` (a trip, any coded ERROR); `False` for a dump the
+  recorder did not flag (an operator asked for it) or whose every cause is on that list (`arm.phase` = the arm stopped,
+  `session.empty_streak_start`, `session.empty_streak`); `None` (unknown, shown as unknown) for a workstation copy whose
+  `box.dump` event is gone. Only a real fault is an ERROR moment; `last_fault` prefers real ones, then unknown ones.
+
+### Coded tree events from the mind feed (`mind_feed.py`, `mind_state.TreeSteps`, 2026-12-08)
+
+`data-recorder-mind.service` reads the pick tree's rows off the box and sends each one to the loopback door as a coded
+event, so `robot-view bam-arm --find` lists the steps of a real session under the same codes as the sim loop:
+
+| code | when | level |
+|---|---|---|
+| `pick.step.left` | a leaf call returned, or a controller play ended (step, result, took_s, error) | INFO, WARN on fail |
+| `pick.step.entered` | a controller play started. A leaf call has no "entered" row on the box, and none is invented | INFO |
+| `pick.decision` | a grasp check (plan, point, grasp, result) | INFO, WARN on fail |
+| `pick.loop.event` | a loop event with no leaf (e.g. a wrist trip retaken) | WARN |
+| `pick.loop.stop`, `pick.loop.finished` | the loop stopped or finished (reason, picks) | INFO |
+| `pick.tree.error` | the tree reported an error | WARN |
+
+None of these fires a ring dump: a failed node is `pick.step.left` at WARN, never the stock `bt.node_failure` (on the real
+arm every missed grasp fails a node; `mind_state.TreeSteps` has the measured count). The feed also draws each finished
+move's tracking error in Rerun under `/tracking_errors/<max_mm|end_mm|j1_deg>/<move>/real`.
+
 ### Taps (inputs; each reads, none writes what it reads)
 
 - `bam-joint-state`: polls `~/.local/state/bam_viewer/joints.json` (`bam-joint-state/1`, bam_live_viewer/docs/SEAM.md)
@@ -211,7 +255,21 @@ appended to `<output.dir>/events.jsonl` (`{"wall", "code", "level", "text", "sou
   voltage, temp_c, fault, mode)` at `wall = board stamp`. If `bam-homed/1` (`homed` path) has an entry for that CAN id with a
   zero, it also logs `joints({urdf_joint: sign*(board_rad - zero_board_rad) + joint_at_zero_rad}, velocities=sign*qd)`.
   A missing or invalid file is counted and skipped, never raised.
-- `udp`: binds `127.0.0.1:<port>` (default 47800) and receives wire `data-recorder-tap/1` (below).
+- `udp`: binds `<host>:<port>` (default `127.0.0.1:47800`) and receives wire `data-recorder-tap/1` (below). A rig can have
+  several. **The door rule** (2026-12-08, `taps.UdpTap`, pinned by `tests/test_box_dump_door.py`):
+  - a door on a loopback address takes every stream from any local sender, as before;
+  - a door other machines can reach (`host` is not loopback, e.g. `0.0.0.0`) takes **coded events only** (an `event`
+    datagram with a `code`). Joints, devices, faults, lanes, notes, audio, control and plain event lines are refused: nothing
+    is logged, and the door's `refused` count goes up;
+  - `allow = ["<ip>", ...]` lists the sender addresses a door listens to (IP addresses, not host names; empty or absent =
+    any sender). A datagram from anyone else is refused before it is read (`refused` and `refused_sender`).
+  - the discovery doc lists each door under `doors`: `host`, `port`, `coded_events_only`, `allow`, `datagrams`, `refused`,
+    `refused_sender`, `dropped`.
+
+  `rigs/bam_arm.toml` has two: `127.0.0.1:47800` (every local producer, the microphone bridge included) and the LAN door
+  `0.0.0.0:47801` with `allow = ["192.168.1.67"]`, where the arm's mini PC sends one `box.dump` event per dump it writes.
+  This is a tidy door, not authentication: a UDP source address can be forged by any host on the LAN, so a forged
+  `box.dump` can still ask for a ring dump (rate limited by `[ring] min_interval_s`) and nothing more.
 - `jpeg-file`: polls a latest-frame file (`path`, written atomically by its producer). When its mtime changes it logs
   `image(camera, bytes)`.
 - `box-joint-state` (box_tap.py, 2026-12-07): the arm's mini PC streams the same `bam-joint-state/1` document over ONE
@@ -296,6 +354,7 @@ rig = "bam-arm"                       # the discovery doc's rig:<name>
 [output]  dir = "/archive/datasets/bam_rig/recorder", discovery = "~/.cache/data-recorder/rerun.json"
 [[tap]]   kind = "bam-joint-state", path = "~/.local/state/bam_viewer/joints.json", homed = "/archive/datasets/bam_rig/full_arm/homed/latest.json"
 [[tap]]   kind = "udp", port = 47800
+[[tap]]   kind = "udp", host = "0.0.0.0", port = 47801, allow = ["192.168.1.67"]   # a LAN door: coded events only (Taps, above)
 [[tap]]   kind = "jpeg-file", camera = "obsbot", path = "~/.local/state/data-recorder/cameras/obsbot.jpg"
 [[tap]]   kind = "box-joint-state", box = "cell-3lf70284", host = "192.168.1.67", ssh_port = 22222, ssh_key = "~/.ssh/id_ed25519_cell", rate_hz = 10.0, stale_after_s = 3.0, link_timeout_s = 10.0, enabled = true
 [[device]] name = "can_17", key = "moteus:FDA81D29/can:17", label = "claw (CAN 17)"

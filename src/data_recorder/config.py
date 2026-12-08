@@ -6,6 +6,7 @@ Deliberately imports nothing from rerun, so `data-recorder status` and `dump` st
 
 from __future__ import annotations
 
+import ipaddress
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -117,6 +118,9 @@ class TapConfig:
     # udp: the address it binds (added 2026-12-07, adds-only; the parser defaults it to "127.0.0.1"). WHY: the workstation's LAN
     # door ("0.0.0.0") takes the arm box's `box.dump` events; the stock door stays loopback-only. box-joint-state: the box's address.
     host: str = ""
+    # udp: the sender addresses this door listens to (added 2026-12-08, adds-only; empty = any sender). A tidy-door measure,
+    # not authentication: a UDP source address can be forged on the LAN (taps.UdpTap says what that leaves open).
+    allow: tuple[str, ...] = ()
     # box-joint-state (box_tap.py): the arm's mini PC streams its joints over one read-only SSH session
     box: str = ""
     ssh_port: int = 22222
@@ -191,6 +195,20 @@ def _path(value: Any) -> Path:
     return Path(str(value)).expanduser()
 
 
+def _sender_addresses(value: Any, where: str) -> tuple[str, ...]:
+    """The udp tap's `allow` list as IP addresses. WHY no host names: the tap compares each datagram's source address and
+    must never wait on DNS; a name that stops resolving would silently shut the door on the box."""
+    if not isinstance(value, list):
+        raise ConfigError(f"{where}.allow: expected a list of IP addresses, got {value!r}")
+    senders = []
+    for sender in value:
+        try:
+            senders.append(str(ipaddress.ip_address(sender)))
+        except ValueError:
+            raise ConfigError(f"{where}.allow: {sender!r} is not an IP address (host names are not looked up)") from None
+    return tuple(senders)
+
+
 def _typed(raw: dict[str, Any], key: str, kind: type, where: str, default: Any) -> Any:
     value = raw.get(key, default)
     is_bool = isinstance(value, bool)
@@ -240,8 +258,9 @@ def _tap(raw: Any, index: int) -> TapConfig:
         table = _table(raw, where, {"kind", "path", "homed"})
         return TapConfig(kind, path=_path(table.get("path", DEFAULT_JOINTS_FILE)), homed=_path(table.get("homed", DEFAULT_HOMED_FILE)))
     if kind == "udp":
-        table = _table(raw, where, {"kind", "port", "host"})
-        return TapConfig(kind, port=_typed(table, "port", int, where, 47800), host=str(table.get("host", "127.0.0.1")))
+        table = _table(raw, where, {"kind", "port", "host", "allow"})
+        return TapConfig(kind, port=_typed(table, "port", int, where, 47800), host=str(table.get("host", "127.0.0.1")),
+                         allow=_sender_addresses(table.get("allow", []), where))
     if kind == "jpeg-file":
         table = _table(raw, where, {"kind", "camera", "path"})
         if "camera" not in table:
