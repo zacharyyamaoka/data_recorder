@@ -299,11 +299,8 @@ def _hub(args: argparse.Namespace) -> int:
         since = catalog.parse_time(args.since)
         name = hub.device_name(args.device)
         if args.hub_command == "status":
-            rows = hub.ledger(name)
-            sent = sum(int(row.get("bytes") or 0) for row in rows if row.get("kind") == "upload")
-            print(f"device {name}: ledger {hub.ledger_path(name)}: {sum(r.get('kind') == 'staged' for r in rows)} staged, "
-                  f"{sum(r.get('kind') == 'upload' for r in rows)} uploaded ({sent / 1e9:.2f} GB), "
-                  f"{sum(r.get('kind') == 'event' for r in rows)} events posted")
+            # WHY: one wording for the ledger everywhere (staged, expired, uploaded) - hub.ledger_status owns it.
+            print(hub.ledger_status(name))
             key = hub.api_key()
             if not key:
                 print(hub.no_key_message())

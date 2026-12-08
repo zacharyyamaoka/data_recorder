@@ -324,7 +324,7 @@ def run_hub_events(path: Path) -> list:
                catalog.Moment(robot, end, f"run end: {item.label} ({item.extra['status']})", "INFO", None, item.id),
                *catalog.run_events(item)]
     device = hub.device_name(robot)
-    return [hub.event_of(moment, device) for moment in sorted(moments, key=lambda moment: moment.t)]
+    return hub.events_of(sorted(moments, key=lambda moment: moment.t), device)
 
 
 @dataclasses.dataclass(frozen=True)

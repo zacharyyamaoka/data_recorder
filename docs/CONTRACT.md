@@ -269,7 +269,7 @@ move's tracking error in Rerun under `/tracking_errors/<max_mm|end_mm|j1_deg>/<m
   `rigs/bam_arm.toml` has two: `127.0.0.1:47800` (every local producer, the microphone bridge included) and the LAN door
   `0.0.0.0:47801` with `allow = ["192.168.1.67"]`, where the arm's mini PC sends one `box.dump` event per dump it writes.
   This is a tidy door, not authentication: a UDP source address can be forged by any host on the LAN, so a forged
-  `box.dump` can still ask for a ring dump (rate limited by `[ring] min_interval_s`) and nothing more.
+  `box.dump` can still ask for a ring dump (rate limited by `[ring] min_interval_s`); any other forged coded event is written to `events.jsonl` like a real one, so it would show in history. Nothing else gets in.
 - `jpeg-file`: polls a latest-frame file (`path`, written atomically by its producer). When its mtime changes it logs
   `image(camera, bytes)`.
 - `box-joint-state` (box_tap.py, 2026-12-07): the arm's mini PC streams the same `bam-joint-state/1` document over ONE
