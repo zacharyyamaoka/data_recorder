@@ -493,3 +493,35 @@ def test_full_rate_is_for_picks_faults_warnings_and_dumps_not_for_bookkeeping():
     assert worth("session.end", "WARN") and worth("look.nothing_admissible", "WARN") and worth("control.jitter", "ERROR")
     # bookkeeping is not: a session opening or ending well, the arm changing phase, a routine reading
     assert not worth("session.start") and not worth("session.end") and not worth("arm.phase") and not worth("control.jitter")
+
+
+def test_a_chunk_still_being_written_waits_for_the_next_sync(tmp_path, monkeypatch):
+    """An upload is remembered by its key for good, so a chunk sent while the recorder is still writing it would stay on
+    Foxglove cut short. Seen 2026-12-08: the open low-tier run's two newest chunks were in every plan."""
+    import time
+
+    from data_recorder import catalog, runs
+
+    run = runs.record("lowrate bam-arm", robot="bam-arm", root=tmp_path, live=False)
+    run.log("/servo/state", {"position": [0.1]}, t=time.time())
+    deadline = time.time() + 10.0
+    while not runs.chunks(run.path) and time.time() < deadline:  # the writer thread flushes within a second
+        time.sleep(0.05)
+    item = Item("bam-arm", "run", run.run_id, run.started, time.time(), "lowrate bam-arm", run.path, "runs", {})
+    monkeypatch.setattr(catalog, "timeline", lambda robot, since, until: [item])
+    (open_chunk,) = hub.recordings("bam-arm", 0.0, 2e9)
+    assert open_chunk.being_written
+    plan = hub.plan_uploads([dataclasses.replace(open_chunk, tier="low")], [])
+    assert not plan.uploads and [skip.reason for skip in plan.skipped] == ["still being written"]
+    run.close()
+    (closed_chunk,) = hub.recordings("bam-arm", 0.0, 2e9)
+    assert not closed_chunk.being_written and closed_chunk.key == open_chunk.key
+    assert [u.reason for u in hub.plan_uploads([dataclasses.replace(closed_chunk, tier="low")], []).uploads] == ["low tier"]
+    # a chunk a crashed recorder never closed is not held back for ever: once the file has been still long enough it goes up
+    stale = time.time() - runs.CRASHED_AFTER_S - 60
+    os.utime(closed_chunk.path, (stale, stale))
+    monkeypatch.setattr(runs, "chunks", lambda path: [dataclasses.replace(chunk, closed=False) for chunk in runs_chunks(path)])
+    assert not hub.recordings("bam-arm", 0.0, 2e9)[0].being_written
+
+
+from data_recorder.runs import chunks as runs_chunks  # noqa: E402  (the real reader, for the test above)
