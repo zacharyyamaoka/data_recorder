@@ -129,8 +129,9 @@ def _as_tuple(archetype: Any) -> tuple:
     return tuple(archetype) if isinstance(archetype, (tuple, list)) else (archetype,)
 
 
-def _new_stream(path: Path | None = None) -> rr.RecordingStream:
-    stream = rr.RecordingStream(APPLICATION_ID, recording_id=str(uuid.uuid4()))
+def _new_stream(path: Path | None = None, batcher_config: rr.ChunkBatcherConfig | None = None) -> rr.RecordingStream:
+    """A sink's own stream. `batcher_config` None keeps Rerun's default batcher (0.2 s tick), which the live view needs."""
+    stream = rr.RecordingStream(APPLICATION_ID, recording_id=str(uuid.uuid4()), batcher_config=batcher_config)
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         stream.save(path)
@@ -321,6 +322,8 @@ class RingSink(Sink):
         return path
 
 
+LOWRATE_FLUSH_S = 30.0  # seconds of low-rate rows gathered per chunk (about 60 rows per entity at 2 Hz); WHY: LowRateSink._rotate
+
 _RATE_EPS = 1e-6  # wall times near 1.7e9 s carry ~2e-7 s of float noise; an interval is never missed by it
 
 
@@ -382,7 +385,14 @@ class LowRateSink(Sink):
             self._writer.close()
         self._segment = self._segment_path(clock)
         self._segment_start = clock
-        self._writer = StreamWriter(_new_stream(self._segment))
+        # WHY a long tick on THIS stream only: Rerun cuts a chunk per entity every batcher tick, and at the default 0.2 s a
+        # 2 Hz tier never has two rows of one entity in a tick, so every row became its own ~2 KB chunk (330-720 MB an hour,
+        # measured 2026-12-08). The live view, the ring and its dumps own other streams and keep the default.
+        # The cost: this file's tail trails by up to LOWRATE_FLUSH_S, and a kill -9 or power cut loses that tail
+        # (close() and rotation flush; the ring dump and the low-rate MCAP run are separate copies).
+        batcher = rr.ChunkBatcherConfig.DEFAULT()
+        batcher.flush_tick = LOWRATE_FLUSH_S
+        self._writer = StreamWriter(_new_stream(self._segment, batcher))
         for static in self._statics.values():
             self._writer.write(static)
         self._trim()
