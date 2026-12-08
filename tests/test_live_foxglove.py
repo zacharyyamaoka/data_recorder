@@ -289,3 +289,51 @@ def test_foxglove_app_command_is_the_desktop_deep_link(tmp_path: Path):
         "/snap/bin/foxglove-studio", "foxglove://open?ds=foxglove-websocket&ds.url=ws://127.0.0.1:8770"]
     # recorder down: --open opens nothing and says why (exit 1), like plain --foxglove
     assert robot_view._open_foxglove("bam-arm", discovery=tmp_path / "missing.json") == 1
+
+
+def test_a_runs_live_topics_are_advertised_under_the_schema_names_its_mcap_carries(tmp_path: Path):
+    """A script's own live server (runs.record(live="foxglove"), what the sim uses): /servo/state and /servo/command are
+    advertised under the schema names the run's MCAP gives them, so one Foxglove layout reads the live run and its file."""
+    import numpy as np
+    from mcap.reader import make_reader
+    from robot_msgs.control import ServoCommand, ServoState
+
+    from data_recorder import runs
+
+    run = runs.record("schema-names", kind="sim", live=("foxglove",), root=tmp_path, announce_live=False)
+    client = None
+    channels: dict[str, dict] = {}
+    try:
+        (foxglove_live,) = run.live
+        client = websocket.create_connection(f"ws://127.0.0.1:{foxglove_live.inner.port}", timeout=2,
+                                             subprotocols=["foxglove.websocket.v1", "foxglove.sdk.v1"])
+        joints = ("revolute_5", "revolute_11")
+        run.log("/servo/state", ServoState(name=joints, position=np.array([0.5, -0.25])))
+        run.log("/servo/command", ServoCommand(name=joints, position=np.array([0.5, -0.25])))
+        run.log("/notes", {"text": "a plain dict with no _type"})
+
+        def advertised(frame) -> bool:
+            if isinstance(frame, str):
+                message = json.loads(frame)
+                if message.get("op") == "advertise":
+                    channels.update({channel["topic"]: channel for channel in message["channels"]})
+            return {"/servo/state", "/servo/command", "/notes"} <= set(channels)
+
+        _read(client, advertised)
+    finally:
+        if client is not None:
+            client.close()
+        run.close()
+
+    in_the_file: dict[str, tuple[str, dict]] = {}
+    for shard in sorted(Path(run.path).glob("*.mcap")):
+        with open(shard, "rb") as handle:
+            summary = make_reader(handle).get_summary()
+            for channel in summary.channels.values():
+                schema = summary.schemas[channel.schema_id]
+                in_the_file[channel.topic] = (schema.name, json.loads(schema.data))
+    assert in_the_file["/servo/state"][0] == "control/ServoState" and in_the_file["/servo/command"][0] == "control/ServoCommand"
+    for topic in ("/servo/state", "/servo/command", "/notes"):
+        file_name, file_schema = in_the_file[topic]
+        assert channels[topic]["schemaName"] == file_name, f"{topic}: live says {channels[topic]['schemaName']!r}, the file {file_name!r}"
+        assert json.loads(channels[topic]["schema"]) == file_schema
