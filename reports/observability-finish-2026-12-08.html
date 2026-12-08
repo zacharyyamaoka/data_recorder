@@ -1,0 +1,194 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>Observability finish · 2026-12-08</title><style>
+:root{--bg:#fbfaf7;--ink:#1d1d1b;--mute:#66655f;--card:#fff;--rule:#e3e1db;--ok:#2e7d32;--warn:#a85f00;--warnbg:#fff3dc;--accent:#2f6fde;--chg:#e7f0ff;--term:#f4f3ef}
+@media (prefers-color-scheme:dark){:root{--bg:#141517;--ink:#e8e6e1;--mute:#a09e95;--card:#1b1d20;--rule:#2f3238;--ok:#7bc67f;--warn:#f0b354;--warnbg:#3a2c12;--accent:#6ea6ff;--chg:#1d2c47;--term:#101113}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif}
+main{max-width:1120px;margin:0 auto;padding:24px 16px 80px}h1{font-size:25px;line-height:1.3;margin:0 0 10px}h2{margin:40px 0 8px;font-size:20px}
+h3{margin:26px 0 6px;font-size:16px}.lede{font-size:17px}.mute{color:var(--mute)}code{font:13px/1.45 ui-monospace,monospace;overflow-wrap:anywhere}
+.term{background:var(--term);border:1px solid var(--rule);border-radius:8px;padding:10px 12px;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:10px 0;min-width:0}
+.term div{white-space:pre-wrap;overflow-wrap:anywhere;padding-left:var(--hang);text-indent:calc(-1*var(--hang))}
+.term .termhead{font:600 12px system-ui,sans-serif;color:var(--mute);padding:0 0 6px;text-indent:0;letter-spacing:.02em;text-transform:uppercase}
+.term .chg{background:var(--chg);box-shadow:-12px 0 0 var(--chg),12px 0 0 var(--chg)}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media (max-width:900px){.pair{grid-template-columns:1fr}}
+table{border-collapse:collapse;width:100%;font-size:14px}td,th{border-bottom:1px solid var(--rule);padding:6px 8px;text-align:left;vertical-align:top}
+th{color:var(--mute);font-weight:600}td.n{font-variant-numeric:tabular-nums;white-space:nowrap}.wrap{overflow-x:auto}
+mark{background:var(--chg);color:inherit;padding:0 4px;border-radius:3px;font-weight:600}
+.dark{background:var(--warnbg);border-left:4px solid var(--warn);padding:8px 12px;border-radius:0 8px 8px 0;margin:12px 0}
+.card{background:var(--card);border:1px solid var(--rule);border-radius:10px;padding:12px 14px;margin:12px 0}
+ul{padding-left:20px;margin:6px 0}li{margin:5px 0}
+svg{width:100%;height:auto;display:block}svg text{font:12px system-ui,sans-serif;fill:var(--ink)}svg .s{font-size:10.5px;fill:var(--mute)}
+svg .box{fill:var(--card);stroke:var(--mute);stroke-width:1}svg .new{stroke:var(--accent);stroke-width:2.2}svg .zone{fill:none;stroke:var(--rule);stroke-width:1.2;stroke-dasharray:5 4}
+svg .e{stroke:var(--mute);stroke-width:1.3;fill:none}svg .en{stroke:var(--accent);stroke-width:2.2;fill:none}
+svg .ed{stroke:var(--warn);stroke-width:2.6;fill:none;stroke-dasharray:6 4}svg .eb{stroke:var(--mute);stroke-width:1.3;fill:none;stroke-dasharray:2 4}
+svg .wt{fill:var(--warn);font-weight:600}svg .at{fill:var(--accent)}
+</style></head><body><main>
+<h1>"Why isn't the robot doing anything useful right now?" now has a one-screen, sourced answer, and today's history reads true</h1>
+<p class="lede"><b>Landed on <code>data_recorder</code> <code>main</code> @ <code>f8c2276</code>, pushed; both workstation services
+restarted at 12:40 MST from it and active.</b>
+Nothing went to the rig: the arm's live joints still go dark for 93–151 s in each pick
+session until the box owner pushes the branch prepared for it.</p>
+<p class="mute">63 commits, 7 lane merges (50 files changed, 6443 insertions(+), 243 deletions(-)), 1b415d6 → f8c2276. Two waves of lanes; every lane
+was re-run by a second agent, and where the two disagreed this page uses the second agent's number. Page built 12:48 MST from live data,
+read-only.</p>
+
+<div class="term" style="--hang:16ch"><div class="termhead">robot-view bam-arm --now · the real arm, captured when this page was built</div><div>BAM five-bar arm (bam_fb_v2) [bam-arm] - now, Tue 08 Dec 12:48:46 MST</div><div>&nbsp;</div><div>STATE  what the arm is doing</div><div>  Phase         session 30: belt +47.1 mm from home (within 100), for 21 s  (box heartbeat, 22 s ago)</div><div>  Why           not stated by the box  (the box's own words, 22 s ago)</div><div>  Setup         program bt; belt step; learned off; mode run (belt is the setting; moving or blocked: not reported by the box)  (box heartbeat, 22 s ago)</div><div>  Release       00d45d18 (pin name: not reported by the box)  (pulled arm log, started, 15 min ago)</div><div>  Session       session 4 ended 28 min ago with rc 1: 6 attempts, 1 held; started 12:19; 20261208T191752Z  (box recorder, 0 s ago)</div><div>  Last 10 min   21 sessions, 0 attempts, 0 held; why nothing was picked:  (pulled copy, 11 s ago)</div><div>                20 x the look itself was refused (belt check)  [LOOK_REFUSED_BELT] (sessions ended at planning)</div><div>                1 x the box stated no reason (its plan log has none)  [NO_REASON_STATED] (sessions ended at planning)</div><div>&nbsp;</div><div>HEALTH  is the equipment answering (apart from what the arm is doing)</div><div>  Box           reachable: its status page answered  (box heartbeat, 22 s ago)</div><div>  Boards        7 of 7 answering on CAN (motor power: not reported by the box)  (box recorder, newest sample, 0 s ago)</div><div>  Joints here   7 of 7 CAN boards streaming to this workstation  (workstation recorder, oldest sample, 1 s ago)</div><div>  Camera        RealSense D435 overhead (overhead_d435): plugged into the box (serial 042222070792 in its heartbeat), not streamed here; streaming on the box: not reported by the box  (box heartbeat, 22 s ago)</div><div>  Camera        RealSense D435 side (side_d435): no frame at this workstation; whether the box has it: not reported by the box  (workstation recorder, no sample yet)</div><div>  Camera        RealSense D405 (wrist_d405): no frame at this workstation; whether the box has it: not reported by the box  (workstation recorder, no sample yet)</div><div>  Camera        OBSBOT Tiny 4K (obsbot): streaming here  (workstation recorder, newest frame, 2 s ago)</div><div>  Box link      live: box cell-3lf70284 (192.168.1.67), tap says 'live'  (ssh tap, newest joints, 0 s ago)</div><div>  Flight rec    workstation recorder running  (its discovery doc, 1 s ago)</div><div>  Flight rec    box recorder running, up 37 min  (box recorder, 0 s ago)</div><div>  Control loop  1.6 % of ticks late (&gt;25 ms), p99.9 59 ms, worst 111 ms, longest late run 4 ticks; USB round trip p99 7.5 ms - normal [control.jitter: green]  (session 12:17, pulled copy, ended, 28 min ago)</div><div>  Pulled        last good pull  (pulled copy, 11 s ago)</div></div>
+<p class="mute">What the screen does (new today): <b>STATE</b> (what the arm is doing) is kept apart from <b>HEALTH</b> (is the equipment
+answering); every line ends with where the fact came from and how old it is; a fact past its age limit is marked STALE; a fact the
+box does not send reads "not reported by the box" instead of a guess. Text the box wrote itself (a phase, a refusal) is printed
+uncut.</p>
+
+<h2>What changed, before and after</h2>
+
+<h3>1 · The day's summary (<code>--today</code>) tells the truth about idle sessions</h3>
+<p>Same data, same minute, yesterday's code against today's. Yesterday's code did not count a session that ended at planning
+(the look found nothing it was allowed to plan a pick for), filed nearly every refused look under "other", and called a session
+an operator paused "complete".</p>
+<div class="wrap"><table><tr><th>Number on the screen</th><th>before (1b415d6)</th><th>after (f8c2276)</th></tr><tr><td>Sessions counted today</td><td>24</td><td><mark>79</mark></td></tr><tr><td>of them, ended at planning (no pick tried, nothing admissible)</td><td>not counted at all</td><td><mark>55</mark></td></tr><tr><td>Sessions that ended without trying a pick</td><td>5 of 24 sessions (21 %)</td><td><mark>60 of 79 sessions (76 %)</mark></td></tr><tr><td>Refused looks labelled only 'other' [OTHER]</td><td>66 of 67</td><td><mark>0 of 67</mark></td></tr><tr><td>Looks read in total</td><td>not printed</td><td><mark>176</mark></td></tr><tr><td>Sessions stopped by an operator PAUSE</td><td>shown as 'complete' (3)</td><td><mark>named 'held by PAUSE before the first cycle' (3)</mark></td></tr><tr><td>Exit codes line</td><td>rc 1 x12, rc unknown x6, rc 0 x6</td><td><mark>rc 1 x18, rc 0 x6; 55 ended at planning (no exit code)</mark></td></tr></table></div>
+<p class="mute">These are this build's live numbers. When the lane was checked earlier today the same change read:
+52 of 53 refused looks read 'other'; after: 0 of 53 (of 131 looks); 19 sessions counted; after: 43, of which 24 ended at planning. The rows under "How the sessions ended" now add up to the headline count.
+Tinted lines below are the ones that differ.</p>
+<div class="pair"><div class="term" style="--hang:16ch"><div class="termhead">before · yesterday's code (1b415d6) on today's data</div><div>BAM five-bar arm (bam_fb_v2) [bam-arm] - Tue 08 Dec, 12:48 MST</div><div>&nbsp;</div><div class="chg">  Right now     session 30: seed 0.1811,-0.2702 (graspable amber_bottle)  (mode run, status 1 s old; ready)</div><div class="chg">  Today         24 sessions since 00:00: 109 pick attempts in 19 of them, 9 picked; a new session every 4.0 min (median)</div><div>  Last attempt  12:20 (28 min ago), pick_loop_full_arm_repick_real_20261208T191752Z</div><div class="chg">                5 of 24 sessions (21 %) ended without trying a pick</div><div>  … Control loop block: identical before and after, cut here …</div><div>&nbsp;</div><div>  How the sessions ended</div><div>        7  picked at least one item  [pick.attempts]</div><div>        7  tried to pick, held nothing: mostly the claw closed on air  [pick.attempts: CLAW_CLOSED_ON_AIR]</div><div class="chg">        3  complete  [session.end]</div><div class="chg">        2  tried to pick, held nothing: mostly plant trip  [pick.attempts: PLANT_TRIP]</div><div class="chg">        2  tried to pick, held nothing: mostly dropped during the lift no hold  [pick.attempts: DROPPED_DURING_THE_LIFT_NO_HOLD]</div><div class="chg">        2  nothing it could pick, mostly other  [pick.nothing_admissible: OTHER]</div><div class="chg">           exit codes: rc 1 x12, rc unknown x6, rc 0 x6</div><div>&nbsp;</div><div class="chg">  Why looks found nothing to pick (67 of 67 looks)</div><div class="chg">       66  other  [OTHER]</div><div class="chg">        1  item's top out of reach  [TOP_OUT_OF_REACH]</div><div>&nbsp;</div><div>  Newest        session 4: picked at 12:17 (pick_loop_full_arm_repick_real_20261208T191752Z)</div><div>  Box disk      39 GB free of 248 GB (16 %), as of the last pull</div><div class="chg">  Pulled        last good pull 13 s ago into /archive/datasets/bam_rig/minipc</div></div><div class="term" style="--hang:16ch"><div class="termhead">after · main (f8c2276)</div><div>BAM five-bar arm (bam_fb_v2) [bam-arm] - Tue 08 Dec, 12:48 MST</div><div>&nbsp;</div><div class="chg">  Right now     session 30: belt +47.1 mm from home (within 100) - why: not stated by the box  (mode run, status 23 s old; update lock: ready)</div><div class="chg">  Today         79 sessions since 00:00: 109 pick attempts in 19 of them, 9 picked; a new session every 1.1 min (median)</div><div>  Last attempt  12:20 (28 min ago), pick_loop_full_arm_repick_real_20261208T191752Z</div><div class="chg">                60 of 79 sessions (76 %) ended without trying a pick</div><div>  … Control loop block: identical before and after, cut here …</div><div>&nbsp;</div><div>  How the sessions ended</div><div class="chg">       55  ended at planning: nothing admissible to plan  [look.nothing_admissible]</div><div>        7  picked at least one item  [pick.attempts]</div><div>        7  tried to pick, held nothing: mostly the claw closed on air  [pick.attempts: CLAW_CLOSED_ON_AIR]</div><div class="chg">        3  held by PAUSE before the first cycle  [session.end]</div><div class="chg">        2  tried to pick, held nothing: mostly a safety trip stopped the arm mid-move (plant trip: a drive off its command, or a collision)  [pick.attempts: PLANT_TRIP]</div><div class="chg">        2  tried to pick, held nothing: mostly the claw was empty after the lift (nothing held)  [pick.attempts: DROPPED_DURING_THE_LIFT_NO_HOLD]</div><div class="chg">        1  tried to pick, held nothing  [pick.attempts]</div><div class="chg">        1  nothing it could pick, mostly neighbours stand over where the pads would close  [pick.nothing_admissible: CLUTTER_OVER_TOP]</div><div class="chg">        1  nothing it could pick, mostly outside J1's pan range  [pick.nothing_admissible: J1_RANGE]</div><div class="chg">           exit codes: rc 1 x18, rc 0 x6; 55 ended at planning (no exit code)</div><div>&nbsp;</div><div class="chg">  Why looks found nothing to pick (67 of 176 looks)</div><div class="chg">       24  the blob is not an item (too few cells)  [CLUTTER_NOT_AN_ITEM]</div><div class="chg">       20  spot skipped after closing on air there in a row  [EXCLUDED_AFTER_AIR_CLOSES]</div><div class="chg">        8  neighbours stand over where the pads would close  [CLUTTER_OVER_TOP]</div><div class="chg">        6  outside J1's pan range  [J1_RANGE]</div><div class="chg">        3  spot skipped after full-close misses there  [EXCLUDED_AFTER_MISSES]</div><div class="chg">        2  a joint pair sits in a refused region (the box's line is cut off there)  [JOINT_PAIR_REGION]</div><div class="chg">        4  3 rarer reasons</div><div>&nbsp;</div><div class="chg">  Why sessions ended at planning (55)</div><div class="chg">       40  the look itself was refused (belt check)  [LOOK_REFUSED_BELT]</div><div class="chg">        8  the box stated no reason (its plan log has none)  [NO_REASON_STATED]</div><div class="chg">        7  the belt under the item reads higher than the measured belt plane  [BELT_RESIDUAL]</div><div>&nbsp;</div><div>  Newest        session 4: picked at 12:17 (pick_loop_full_arm_repick_real_20261208T191752Z)</div><div class="chg">  Not ended     1 more started and has no end line yet in the pulled arm log (running, or the container was replaced); newest: session 30: belt +47.1 mm from home (within 100) (33 s ago)</div><div>  Box disk      39 GB free of 248 GB (16 %), as of the last pull</div><div class="chg">  Pulled        last good pull 11 s ago into /archive/datasets/bam_rig/minipc</div></div></div>
+
+<h3>2 · "The last fault" finds a real fault, and a box dump is listed once</h3>
+<p>Before, the newest dump of any kind won, so <code>--last-fault</code> opened on a routine box dump. Now a dump caused by a real
+fault (a coded error) is preferred over an "arm stopped" hold, the header says when the box itself wrote it, and the box's
+copy and the workstation's copy of one dump are one row ("box ring + workstation ring") that still loads both files.</p>
+<div class="pair"><div class="term" style="--hang:4ch"><div class="termhead">before · 1b415d6</div><div class="chg">bam-arm · last fault: box dump: box.dump box:cell-3lf70284 (2026-12-08T12:36:03-07:00)</div><div class="chg">  window  2026-12-08T12:29:04-07:00 -&gt; 2026-12-08T12:38:03-07:00</div><div>  live    rerun+http://127.0.0.1:9877/proxy (workstation)</div><div>  lowrate  2026-12-08T11:30:57-07:00 -&gt; 12:30:57-07:00  low-rate log lowrate_20261208T183057Z.rrd  480 MB</div><div>  run      2026-12-08T11:30:58-07:00 -&gt; 12:30:56-07:00  lowrate bam-arm</div><div class="chg">  lowrate  2026-12-08T12:11:34-07:00 -&gt; 12:43:32-07:00  low-rate log lowrate_20261208T191134Z.rrd  208 MB</div><div class="chg">  dump     2026-12-08T12:28:47-07:00 -&gt; 12:33:47-07:00  arm stopped: arm.phase box_recorder</div><div class="chg">  dump     2026-12-08T12:29:01-07:00 -&gt; 12:34:01-07:00  box dump: box.dump box:cell-3lf70284</div><div class="chg">  dump     2026-12-08T12:30:45-07:00 -&gt; 12:35:44-07:00  first empty session of a streak: session.empty_streak_start box_recorder</div><div class="chg">  lowrate  2026-12-08T12:30:57-07:00 -&gt; 12:40:34-07:00  low-rate log lowrate_20261208T193057Z.rrd  117 MB</div><div class="chg">  run      2026-12-08T12:30:58-07:00 -&gt; 12:40:33-07:00  lowrate bam-arm</div><div class="chg">  dump     2026-12-08T12:31:04-07:00 -&gt; 12:36:03-07:00  box dump: box.dump box:cell-3lf70284</div><div>  … rest cut …</div></div><div class="term" style="--hang:4ch"><div class="termhead">after · f8c2276</div><div class="chg">bam-arm · last fault: any coded error: pick.trip_recovery box_recorder (the box dumped at 2026-12-08T11:32:57-07:00; box ring + workstation ring)</div><div class="chg">  window  2026-12-08T11:26:09-07:00 -&gt; 2026-12-08T11:35:09-07:00</div><div>  live    rerun+http://127.0.0.1:9877/proxy (workstation)</div><div class="chg">  lowrate  2026-12-08T10:30:56-07:00 -&gt; 11:30:57-07:00  low-rate log lowrate_20261208T173056Z.rrd  600 MB</div><div class="chg">  run      2026-12-08T10:30:58-07:00 -&gt; 11:30:56-07:00  lowrate bam-arm</div><div class="chg">  lowrate  2026-12-08T11:23:22-07:00 -&gt; 11:47:36-07:00  low-rate log lowrate_20261208T182322Z.rrd  104 MB</div><div class="chg">  dump     2026-12-08T11:28:46-07:00 -&gt; 11:33:46-07:00  arm stopped: arm.phase box_recorder (box ring + workstation ring)</div><div class="chg">  dump     2026-12-08T11:28:09-07:00 -&gt; 11:33:09-07:00  any coded error: pick.trip_recovery box_recorder (box ring + workstation ring)</div><div class="chg">  session  2026-12-08T11:30:00-07:00 -&gt; 11:33:23-07:00  session 1: attempted, nothing held (PLANT_TRIP)</div><div>  lowrate  2026-12-08T11:30:57-07:00 -&gt; 12:30:57-07:00  low-rate log lowrate_20261208T183057Z.rrd  480 MB</div><div>  run      2026-12-08T11:30:58-07:00 -&gt; 12:30:56-07:00  lowrate bam-arm</div><div class="chg">  moments (829):</div><div>  … rest cut …</div></div></div>
+<div class="wrap"><table><tr><th>Same nine minutes (11:26–11:35 MST today), <code>--between … --find</code></th><th>before</th><th>after</th></tr>
+<tr><td>Events ("moments") listed</td><td class="n">815</td><td class="n"><mark>802</mark></td></tr>
+<tr><td>Dump rows listed</td><td class="n">4</td><td class="n"><mark>2</mark></td></tr>
+<tr><td>Arm phase rows [arm.phase], today 00:00–11:10 <span class="mute">(lane verifier's count)</span></td><td class="n">1378</td><td class="n"><mark>696</mark></td></tr>
+<tr><td>All events, same window <span class="mute">(lane verifier's count)</span></td><td class="n">10,320</td><td class="n"><mark>9,537</mark></td></tr>
+<tr><td>Dump files in the archive → entries listed <span class="mute">(lane verifier's count)</span></td><td class="n">124</td><td class="n"><mark>70</mark> (54 are pairs)</td></tr>
+</table></div>
+<p class="mute">Why events were doubled: each arm phase arrived twice, once relayed by the workstation's SSH tap and once from the
+box recorder's own log. The relayed twin is now dropped when the box's own row exists; a lone relay is kept. The tap also stopped
+missing session ends when a new session reused a number [box_tap session.end].</p>
+
+<h3>3 · The live "Mind" view follows the tree the arm is actually running</h3>
+<ul>
+<li>The mind feed (the small service that turns the box's behaviour-tree log into live lanes) re-reads the tree description when
+the release pin changes. It had been drawing the tree of pin <code>next69</code>; it now resolves <code>next88</code>.</li>
+<li>New series and view: <b>tracking error per move</b> (how far the arm was from its commanded path, per move of a cycle).
+On today's 52 run folders 1,438 of 1,606 moves carry a tracking record.</li>
+<li>Tree rows now arrive as coded events: 3,969 rows → 3,969 events, one each, without triggering a
+ring dump per failed node.</li>
+<li><b>Overhead look frame in the live view: built, blocked.</b> The box's file server (:8077) serves no <code>looks/</code> files, so
+the picture the robot decided on does not appear yet.</li>
+</ul>
+<p class="dark"><b>No picture of the live view on this page.</b> The tracking-error plots fill only when the arm finishes a pick cycle,
+and none finished after the 12:40 restart: the capture above reads "21 sessions, 0 attempts, 0 held; why nothing was picked:".
+An empty plot would prove nothing, so the headless capture (<code>docs/capture_live_tabs.py</code>) was not run.</p>
+
+<h3>4 · The always-on low-rate log is written in 10-second chunks</h3>
+<p>The low-rate log (2 Hz of everything, kept for history) wrote one row per chunk, which is mostly overhead. It now writes about
+ten seconds of rows per chunk [<code>LOWRATE_FLUSH_S = 10.0</code> in <code>sinks.py</code>]. Measured on the same synthetic ten minutes:
+<b>98.95 MB → about 18.2 MB (about 5.5× smaller, the lane's figure)</b>; with a 30 s tick the second agent re-measured 15.27 MB,
+and 10 s was chosen because a hard kill loses less. Worst measured loss on SIGKILL: 9.3 s while records keep arriving, up to
+20 s when the tap has gone quiet.</p>
+<div class="wrap"><table><tr><th>Real recorder, this build</th><th>segment</th><th>size</th><th>span</th><th>rate</th><th>rows</th><th>chunks</th><th>rows per chunk</th></tr><tr><td>before the restart, closed (1 row per chunk code)</td><td><code>lowrate_20261208T193057Z.rrd</code></td><td class='n'>122.2 MB</td><td class='n'>9.6 min</td><td class='n'>12.7 MB/min</td><td class='n'>64,915</td><td class='n'>62,228</td><td class='n'><mark>1.04</mark></td></tr><tr><td>after the restart, STILL OPEN (a snapshot, not a closed-segment measurement)</td><td><code>lowrate_20261208T194036Z.rrd</code></td><td class='n'>34.8 MB</td><td class='n'>8.3 min</td><td class='n'>4.2 MB/min</td><td class='n'>61,947</td><td class='n'>3,713</td><td class='n'><mark>16.68</mark></td></tr></table></div>
+<p class='dark'><b>Closed-segment size after the restart: not yet measured on the real recorder.</b> No low-rate segment has closed since 12:40 (they close on the hour's :30 mark or at a restart). The still-open file is shown as a snapshot only: its first minutes carry the one-time layout rows, and the arm was idle, so its MB/min is not the before/after size number.</p>
+
+<h3>5 · The LAN door only takes coded events from the box</h3>
+<p>The recorder's UDP door on the LAN (:47801), which the box uses to say "I just wrote a dump", used to accept any stream from
+anyone. It now accepts coded events only, and only from the addresses listed in <code>rigs/bam_arm.toml</code>. This is a tidy door,
+not authentication: a forged event from that address can still write a moment into history and ask for a ring dump.</p>
+<div class="wrap"><table><tr><th>door</th><th>takes</th><th>from</th><th>datagrams</th><th>refused</th><th>refused sender</th><th>dropped</th></tr><tr><td class='n'>127.0.0.1:47800</td><td>every stream (loopback)</td><td>anyone on that address</td><td class='n'>1006</td><td class='n'>0</td><td class='n'>0</td><td class='n'>0</td></tr><tr><td class='n'>0.0.0.0:47801</td><td>coded events only</td><td>192.168.1.67</td><td class='n'>0</td><td class='n'>0</td><td class='n'>0</td><td class='n'>0</td></tr></table></div>
+<p class="mute">Read from <code>~/.cache/data-recorder/rerun.json</code> [doors], written 0 s before this build.
+The LAN door has seen 0 datagrams since the restart, so the allow list has not yet met a real box dump.</p>
+
+<h3>6 · Smaller fixes that landed with it</h3>
+<ul>
+<li>Attempt failures in plain words (the box's code in brackets), unknown codes printed verbatim; a phase's "for N s" never borrowed
+from an older identical phase; cut text ends with an explicit ellipsis; a test that could not fail is now pinned (it goes red
+under mutation).</li>
+<li>Foxglove upload path (never yet run against the real service): no duplicate event after a server error, a run is dated from its
+first record's clock, a one-frame low-rate chunk is uploaded, staged rows expire, an event's key no longer changes when its wording
+does, a chunk still being written is skipped. 14 of 16 deliberate breakages were caught by the tests.</li>
+<li>The sim's live Foxglove topics are advertised under the same schema names the recorded file carries.</li>
+<li><code>README.md</code> and <code>docs/CONTRACT.md</code> describe <code>--now</code>, the dedupe rules, real faults, low-rate batching and the door rule.</li>
+<li>The 2-minute pull now also brings the box's plan logs: 543 are in the pulled copy at this build.</li>
+</ul>
+
+<h2>The data path, and where it is still dark</h2>
+<div class="card"><svg viewBox="0 0 1080 470" role="img" aria-label="data path from the pick program on the box to Rerun, Foxglove and robot-view"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" fill="context-stroke"/></marker></defs><rect class="zone" x="10" y="28" width="330" height="372" rx="10"/><text class="s" x="20" y="22">the box: mini PC at the arm (192.168.1.67) - nothing here changed today</text><rect class="zone" x="440" y="28" width="630" height="372" rx="10"/><text class="s" x="450" y="22">this workstation - both services restarted 12:40 MST from today's code</text><rect class="box" x="30" y="50" width="150" height="46" rx="7"/><text x="105.0" y="73.0" text-anchor="middle">pick program</text><text class="s" x="105.0" y="88.0" text-anchor="middle">arm container</text><rect class="box" x="200" y="50" width="130" height="46" rx="7"/><text x="265.0" y="73.0" text-anchor="middle">run folders</text><text class="s" x="265.0" y="88.0" text-anchor="middle">sessions, plan logs</text><rect class="box" x="30" y="170" width="150" height="46" rx="7"/><text x="105.0" y="193.0" text-anchor="middle">joints.json</text><text class="s" x="105.0" y="208.0" text-anchor="middle">7 boards, live</text><rect class="box" x="30" y="300" width="150" height="52" rx="7"/><text x="105.0" y="326.0" text-anchor="middle">box recorder :8077</text><text class="s" x="105.0" y="341.0" text-anchor="middle">status page, ring, files</text><rect class="box new" x="470" y="50" width="170" height="46" rx="7"/><text x="555.0" y="73.0" text-anchor="middle">pulled copy</text><text class="s" x="555.0" y="88.0" text-anchor="middle">/archive/…/minipc</text><rect class="box new" x="470" y="166" width="170" height="52" rx="7"/><text x="555.0" y="192.0" text-anchor="middle">workstation recorder</text><text class="s" x="555.0" y="207.0" text-anchor="middle">data-recorder.service</text><rect class="box new" x="470" y="320" width="170" height="46" rx="7"/><text x="555.0" y="343.0" text-anchor="middle">mind feed</text><text class="s" x="555.0" y="358.0" text-anchor="middle">tree steps, tracking error</text><rect class="box new" x="880" y="50" width="170" height="46" rx="7"/><text x="965.0" y="73.0" text-anchor="middle">robot-view</text><text class="s" x="965.0" y="88.0" text-anchor="middle">--now, --today, --find</text><rect class="box new" x="880" y="136" width="170" height="46" rx="7"/><text x="965.0" y="159.0" text-anchor="middle">low-rate log + dumps</text><text class="s" x="965.0" y="174.0" text-anchor="middle">10 s chunks</text><rect class="box" x="880" y="222" width="170" height="40" rx="7"/><text x="965.0" y="246.0" text-anchor="middle">Rerun live :9877</text><rect class="box new" x="880" y="300" width="170" height="46" rx="7"/><text x="965.0" y="323.0" text-anchor="middle">Foxglove :8765</text><text class="s" x="965.0" y="338.0" text-anchor="middle">schema names match file</text><path class="ed" d="M105 96 V168" marker-end="url(#a)"/><text class="wt" x="114" y="128">dark 93–151 s</text><text class="wt" x="114" y="143">in each pick session</text><path class="e" d="M180 73 H198" marker-end="url(#a)"/><path class="e" d="M105 216 V298" marker-end="url(#a)"/><path class="en" d="M330 73 H468" marker-end="url(#a)"/><text class="at" x="346" y="65">pull, every 2 min</text><text class="s" x="346" y="89">now brings plan logs</text><path class="en" d="M180 190 H468" marker-end="url(#a)"/><text class="at" x="300" y="182">SSH tap</text><text class="s" x="300" y="205">session end counted once</text><path class="en" d="M180 314 C300 314 330 208 468 208" marker-end="url(#a)"/><text class="at" x="336" y="284">LAN door :47801</text><text class="s" x="336" y="299">coded events only,</text><text class="s" x="336" y="313">from the box only</text><path class="eb" d="M180 343 H468" marker-end="url(#a)"/><text class="s" x="200" y="360">look frame: built, but the box serves</text><text class="s" x="200" y="374">no looks/ files (blocked)</text><path class="en" d="M555 320 V220" marker-end="url(#a)"/><text class="s" x="563" y="274">local door :47800</text><path class="en" d="M640 73 H878" marker-end="url(#a)"/><path class="en" d="M640 180 C760 180 760 159 878 159" marker-end="url(#a)"/><path class="e" d="M640 194 C760 194 760 242 878 242" marker-end="url(#a)"/><path class="en" d="M640 208 C740 208 760 323 878 323" marker-end="url(#a)"/><path class="e" d="M965 136 V98" marker-end="url(#a)"/><text class="s" x="973" y="121">catalog</text><path class="en" d="M20 432 H70"/><text x="78" y="436">changed today (code on main, service restarted)</text><path class="ed" d="M380 432 H430"/><text x="438" y="436">still dark during a pick (fix waits on the box)</text><path class="e" d="M730 432 H780"/><text x="788" y="436">unchanged</text><path class="eb" d="M880 432 H930"/><text x="938" y="436">built, not served</text><text class="s" x="20" y="460">A block diagram of who sends what to whom: positions carry no physical meaning beyond left = source, right = where you read it.</text></svg></div>
+<p class="dark"><b>The one dark hop.</b> While the pick program runs, it does not write the live joints file, so joints and boards go
+stale for 93–151 s in each pick session, exactly when you most want to watch. The fix is
+written and tested off-rig (the pick publishes joints every tick; measured cost on the workstation median about 30-35, p99 about 76-98 microseconds per call;
+switch <code>BAM_PICK_LIVE_JOINTS=0</code>) and waits on the box owner's next push.</p>
+
+<h2>Decision surface</h2>
+
+<h3>Done and proved</h3>
+<ul>
+<li><b><code>robot-view bam-arm --now</code></b> answers on the real arm (hero above): STATE apart from HEALTH, source and age on every line.</li>
+<li><b><code>--today</code> is truthful</b>: table and side-by-side above, yesterday's code against today's on the same data.</li>
+<li><b>History shows each event once; <code>--last-fault</code> prefers real faults</b>: capture above plus the verifier's counts.</li>
+<li><b>Mind feed</b>: tree reload on pin change, tracking error per move, tree rows as coded events. Proved by tests and an offline replay of
+a real session; the live tabs were not looked at (see Not verified).</li>
+<li><b>Low-rate log batched</b>: synthetic size and kill loss measured; rows per chunk on the real recorder rose from
+1.04 to 16.68 in the first open segment.</li>
+<li><b>LAN door</b>: the running recorder reports <code>coded_events_only</code> true and allow <code>["192.168.1.67"]</code>.</li>
+<li><b>Services</b>: <code>data-recorder.service</code> active since Tue 2026-12-08 12:40:35 MST; <code>data-recorder-mind.service</code> since Tue 2026-12-08 12:40:40 MST.</li>
+</ul>
+
+<h3>Decided for you</h3>
+<div class="wrap"><table><tr><th>Call taken</th><th>Undo (run it yourself)</th></tr>
+<tr><td>Landed lane <code>claude/obs-door-docs</code>: LAN door rule and allow list, README and CONTRACT</td><td><code>git -C /home/bam/data_recorder revert -m 1 4b42974</code></td></tr><tr><td>Landed lane <code>claude/obs-hub-fixes</code>: Foxglove upload fixes, low-rate tick 10 s</td><td><code>git -C /home/bam/data_recorder revert -m 1 91e8ea6</code></td></tr><tr><td>Landed lane <code>claude/obs-wiring-fixups</code>: plain words for attempt failures, phase duration, ellipsis on cut text, the pinned test</td><td><code>git -C /home/bam/data_recorder revert -m 1 4aa9256</code></td></tr><tr><td>Landed lane <code>claude/obs-recorder-small</code>: low-rate log batched, sim Foxglove schema names</td><td><code>git -C /home/bam/data_recorder revert -m 1 dc3b736</code></td></tr><tr><td>Landed lane <code>claude/obs-mind-feed</code>: tree reload on a new pin, tracking error per move, tree rows as coded events</td><td><code>git -C /home/bam/data_recorder revert -m 1 30c216c</code></td></tr><tr><td>Landed lane <code>claude/obs-catalog-dedupe</code>: each event once, box dump pair folded, real faults preferred, session-end fix in the tap</td><td><code>git -C /home/bam/data_recorder revert -m 1 2683a3f</code></td></tr><tr><td>Landed lane <code>claude/obs-front-door</code>: the --now screen, truthful --today, plan logs pulled</td><td><code>git -C /home/bam/data_recorder revert -m 1 6344b40</code></td></tr>
+<tr><td>Low-rate tick 10 s (not 30 s): about 3 MB more per synthetic 10 min, a hard kill loses at most 20 s instead of 60 s</td><td>edit <code>LOWRATE_FLUSH_S</code> in <code>src/data_recorder/sinks.py</code>, then restart the recorder</td></tr>
+<tr><td>LAN door allow list is the box's one address, <code>192.168.1.67</code></td><td>edit <code>allow</code> in <code>rigs/bam_arm.toml</code>, then restart the recorder</td></tr>
+<tr><td>Both workstation services restarted at 12:40 MST from <code>f8c2276</code> (a new low-rate segment started then)</td><td>after any revert: <code>systemctl --user restart data-recorder.service data-recorder-mind.service</code></td></tr>
+<tr><td>A dump caused by a coded jitter report [control.jitter] counts as a real fault, so it can outrank a stop in <code>--last-fault</code></td><td>add the code to <code>NOT_A_FAULT_CODES</code> in <code>src/data_recorder/catalog.py</code></td></tr>
+<tr><td>Two branches prepared for the box, not pushed to it: <code>origin/claude/pick-live-joints</code> (bam_ws) and <code>claude/recorder-truth</code> @ <code>1ffd2c7</code></td><td>nothing to undo: neither is merged, pinned or on the rig</td></tr>
+</table></div>
+
+<h3>Left</h3>
+<ul>
+<li><b>Live joints during a pick</b> (waits on the box owner session "Robot pick rate optimization"): <code>bam_ws</code>
+<code>origin/claude/pick-live-joints</code> = <code>pin/next87</code> + <code>c861a50fb</code> + <code>4a400e8d4</code>.</li>
+<li><b>Box recorder truth</b> (waits on the same push): clone <code>/archive/datasets/worktrees/provisioning-recorder-truth</code>, branch
+<code>claude/recorder-truth</code> @ <code>1ffd2c7</code>: true refusal reasons; no ring dump when an operator presses PAUSE (a replay of today's index
+drops 25 of 26 "arm stopped" dumps); a missed attempt logged at WARN; the heartbeat gains the pin name,
+bus voltage and the time of the last look.</li>
+<li><b>Overhead look frame in the live view</b> (blocked): waits on the box serving <code>looks/</code>.</li>
+<li><b>Plan-only sessions with no reason</b> (blocked on the box): 24 of 31 plan logs print no refusal
+line, so those sessions read "the box stated no reason".</li>
+<li><b>Commanded vs actual, per tick</b> (next): needs the live-joints branch on the box, then a small change in <code>taps.py</code>.</li>
+<li><b>Scan of the trajectory controller's log after each session</b> (next): not built.</li>
+<li><b><code>--find --json</code> consumers</b> (next): a box dump pair is now one item carrying both file paths; any script that
+counted two must be told.</li>
+</ul>
+
+<h3>Needs you</h3>
+<ul>
+<li><b>A Foxglove API key or device token</b>, only if you want uploads or remote access. Nothing has ever been uploaded.
+Recommendation: leave it off until the box branches land, so the first upload carries clean events.</li>
+<li><b>Pruning the workstation's dump folder.</b> It holds 9.4 GiB of a 20 GiB ceiling at this build (8.1 GiB when measured earlier
+today, then estimated at about 4 days of room at today's rate). Much of today's growth is "arm stopped" dumps, which stop once the box
+branch lands. Deleting data is your call. Recommendation: land the box branch first, then prune dumps older than a week.</li>
+<li><b>The box's own run folders</b> (box disk as printed by <code>--today</code>: 39 GB free of 248 GB (16 %), as of the last pull). Same: your call.</li>
+</ul>
+
+<h3>Not verified</h3>
+<ul>
+<li><b>Nothing on the rig.</b> Both box branches are proved off-rig only; the live-joints cost is measured on the workstation, not the box CPU or a powered session.</li>
+<li><b>The LAN door's allow list has not met a real box dump since the restart</b> (0 datagrams, refused sender 0).
+After the next box dump, <code>doors[].refused_sender</code> in <code>~/.cache/data-recorder/rerun.json</code> must stay 0; if it rises, the box sends from another address.</li>
+<li><b>Foxglove against the real service</b>: every upload fix is proved on a mock; the event-listing call's parameters come from the docs only.</li>
+<li><b>Low-rate size on the real recorder</b>: no closed segment since the restart yet. The 10 s tick's 18.2 MB and the kill-loss table were measured by the building agent and not re-measured by the second.</li>
+<li><b>The live Rerun tabs</b> were not opened after the restart, so the new tracking plots and the stage-lane wording are unseen.</li>
+<li><b>Proven by test only, not on real data</b>: the "older than the pull window" wording for old plan logs (0 such rows today); the
+arm-log fallback for a phase's duration; the wording for a non-404 answer from the box's file server; fetching look frames over SSH (never run against the box); that a sim's relative clock is never used as a date.</li>
+<li><b>Whole test suite</b>: the second agents ran the test files of the touched modules one at a time; this page carries no single whole-suite run at <code>f8c2276</code>.</li>
+</ul>
+
+<h3>Deliberately not done</h3>
+<ul>
+<li>No push to the box, no pin change, no arm image rebuild: the rig belongs to the pick-rate session.</li>
+<li>No Foxglove upload and no key created: needs your credential.</li>
+<li>No data deleted (dumps, run folders, already-doubled events in old files).</li>
+<li>No viewer of our own: Rerun and Foxglove stay stock.</li>
+<li>No headless capture of the live tabs for this page: the plots it was meant to show were empty (above).</li>
+</ul>
+<p class="mute">Builder: <code>docs/build_observability_finish_report.py</code> · lane reports: this session's task outputs (wave 1, wave 2, scouts).</p>
+</main></body></html>
