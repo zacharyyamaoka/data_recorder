@@ -4,6 +4,7 @@
     timeline("bam-arm", t0, t1)                what happened between t0 and t1: low-rate segments, fault dumps, script runs, box sessions
     events("bam-arm", t0, t1)                  the same window as moments: each dump's reason, each run's start/end/events
     last_fault("bam-arm")                      the newest dump a fault triggered
+    last_fault_listed("bam-arm")               the same, as one entry when it is a box dump and the workstation's copy of it
 
 Sources per robot (a `RobotSpec`):
   - each always-on data-recorder's output folder (`RecorderSource`): `dumps/index.jsonl` + `dumps/**/dump_*.rrd` (the ring,
@@ -425,7 +426,10 @@ def session_items(robot: str, source: RecorderSource) -> list[Item]:
                           {"number": session.number, "rc": session.rc, "attempts": session.attempts, "successes": session.successes,
                            "outcome": session.outcome, "reason": session.reason, "looks": session.looks,
                            "nothing_admissible": session.nothing_admissible, "refusals": dict(session.refusals),
-                           "failures": dict(session.failures), "has_timelines": session.has_timelines, "result": session.result}))
+                           "failures": dict(session.failures), "has_timelines": session.has_timelines, "result": session.result,
+                           # WHY the box's words ride along: `_session_moments` rebuilds the Session from this dict, and
+                           # without end_note a PAUSE-stopped session read "ended: rc 1" instead of "held by PAUSE ..."
+                           "end_note": session.end_note, "failure_said": dict(session.failure_said)}))
     return items
 
 
@@ -718,6 +722,21 @@ def last_fault(robot: str, specs: Iterable[RobotSpec] = ROBOTS) -> Item | None:
     """The newest dump of a real fault. With none, the newest flagged dump whose reason is unknown, then the newest
     flagged dump of any kind (its label says it was a stop or an empty streak)."""
     return _last_fault(timeline(robot, kinds=("dump",), specs=specs, runs=[]))
+
+
+def last_fault_listed(robot: str, specs: Iterable[RobotSpec] = ROBOTS) -> Item | None:
+    """`last_fault` as a listing shows it: when that dump is half of a box dump pair, the pair's ONE entry
+    (`fold_box_dump_pairs`: the box's own reason, both files, the box's own write time in `extra["written"]`), else the
+    dump itself. WHY beside `last_fault`: that one returns a single file's item (the hub and the viewer load it), and for
+    a pair it is the workstation copy, written 13 s after the box dumped."""
+    dumps = timeline(robot, kinds=("dump",), specs=specs, runs=[])
+    fault = _last_fault(dumps)
+    if fault is None:
+        return None
+    for entry in fold_box_dump_pairs(dumps):
+        if entry.extra.get("files") and fault.id in (entry.id, entry.extra.get("copy")):
+            return entry
+    return fault
 
 
 def _last_fault(items: Iterable[Item]) -> Item | None:
