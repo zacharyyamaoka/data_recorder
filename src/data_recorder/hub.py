@@ -147,6 +147,7 @@ class Recording:
     format: str  # "mcap" | "rrd" | "session"
     keep: bool = False  # run.json keep: always goes up
     topics: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    being_written: bool = False  # an MCAP chunk without its footer whose file changed lately: its recorder is not done
 
     @property
     def uploadable(self) -> bool:
@@ -207,7 +208,7 @@ class Upload:
 @dataclasses.dataclass(frozen=True)
 class Skip:
     recording: Recording
-    reason: str  # "not MCAP (.rrd)" | "raw camera at full rate" | "full rate, no event near" | "over budget" | "already up"
+    reason: str  # "not MCAP (.rrd)" | "raw camera at full rate" | "full rate, no event near" | "over budget" | "already up" | "still being written"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -723,8 +724,12 @@ def recordings(robot: str, since: float = float("-inf"), until: float = float("i
             sizes = {entry["path"]: entry.get("bytes") for entry in manifest.get("files", [])}
             for chunk in chunk_list:
                 size = sizes.get(chunk.path.name) or _size(chunk.path)
+                # WHY the file's age too: a crashed recorder never closes its last chunk; once the file has been still
+                # for as long as the catalog waits to call a run crashed, it is all there will ever be
+                being_written = not chunk.closed and time.time() - _changed(chunk.path) < runs.CRASHED_AFTER_S
                 found.append(Recording(robot, chunk.path, f"{item.id}/{chunk.path.name}", chunk.t_start, chunk.t_end, int(size),
-                                       chunk.tier, "run", "mcap", bool(manifest.get("keep")), dict(chunk.topics or {})))
+                                       chunk.tier, "run", "mcap", bool(manifest.get("keep")), dict(chunk.topics or {}),
+                                       being_written))
         elif item.kind in ("lowrate", "dump") and item.path is not None:
             found.append(Recording(robot, item.path, f"{item.source}/{item.path.name}", item.start, item.end, _size(item.path),
                                    "low" if item.kind == "lowrate" else "full", item.kind, item.path.suffix.lstrip(".")))
@@ -739,6 +744,13 @@ def _size(path: Path) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+def _changed(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _tree_size(path: Path) -> int:
@@ -756,8 +768,9 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
                  already: Iterable[str] = (), staged: Iterable[str] = ()) -> Plan:
     """Which recordings go up, in priority order, within the budget. Pure: same inputs, same plan.
 
-    1. never what Foxglove cannot index (.rrd, session folders), what is already up (`already` keys) or what waits in
-       Foxlet's outbox (`staged` keys: not up, but handed over; staging it again would change nothing);
+    1. never what Foxglove cannot index (.rrd, session folders), what is already up (`already` keys), what waits in
+       Foxlet's outbox (`staged` keys: not up, but handed over; staging it again would change nothing) or a chunk its
+       recorder is still writing (it goes up whole next time);
     2. never raw camera at full rate (a full-tier chunk with a camera topic);
     2b. raw audio (a full-tier chunk with a microphone's PCM, ~0.7 GB/h) only from a kept run or near a warning, a fault
        or a dump: never for routine pick or session events, which would send nearly every minute of a working day;
@@ -784,6 +797,10 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
             skipped.append(Skip(recording, "staged, Foxlet not confirmed"))
         elif not recording.uploadable:
             skipped.append(Skip(recording, f"not MCAP ({recording.format})"))
+        elif recording.being_written:
+            # WHY (2026-12-08): an upload is remembered by its key for good, so a chunk sent before its recorder closed
+            # it would stay on Foxglove cut short; it goes up whole on the next sync
+            skipped.append(Skip(recording, "still being written"))
         elif recording.tier == "low" and not recording.has_camera:
             wanted.append((0, -recording.start, Upload(recording, "low tier")))
         elif recording.has_camera and not recording.tier == "low":
