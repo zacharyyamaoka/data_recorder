@@ -13,7 +13,7 @@ Our domain, Foxglove's nouns (docs/FOXGLOVE_HUB.md):
 Verbs are plain functions over those values:
 
     recordings("bam-arm", since)              every local Recording of the robot (MCAP chunks, .rrd, sessions)
-    hub_events("bam-arm", since)              its catalog moments as HubEvents
+    hub_events("bam-arm", since)              its catalog moments as HubEvents (events_of: keyed by what each event is)
     plan_uploads(recordings, events, budget)  PURE: which recordings go up (low tier always; full rate only near events
                                               or in keep runs; never raw camera at full rate; within the budget)
     stage(plan, outbox)                       hand the plan to Foxlet: hard-link each MCAP into its watched folder
@@ -500,9 +500,20 @@ def ledger_budget(base: Budget | None = None, directory: Path | None = None, now
 # ---------------------------------------------------------------- events
 
 
-def event_of(moment: Any, device: str) -> HubEvent:
+def event_of(moment: Any, device: str, dump: str = "") -> HubEvent:
     """A catalog Moment as a Foxglove Event. Metadata values are strings (the API's type); a coded event's args
-    become `arg.<name>`. `key` is a stable hash of robot + time + text, so the same moment posts once."""
+    become `arg.<name>`. `dump` is the dump's identity (`dump_identity`) when the moment is a dump's.
+
+    `key` makes posting it idempotent, so it is built from what the event IS, never from how it reads:
+        a dump          robot + the dump's identity (its file's name and day)
+        a coded event   robot + code + source + its own time, to the millisecond
+        a run's event   robot + the run (ref) + the event's name (the word before the colon) + its time, to the ms
+    WHY not the display text (2026-12-08): the key used to be sha1(robot | time | text); that day's catalog work reworded
+    dump moments, moved them to the box's write time and put args into coded text, and each such change would have
+    posted the device's whole event history a second time. Nothing had been uploaded yet (no key, no ledger), so the
+    rule changed with nothing to migrate. Known limit: an event the catalog first shows from one origin and later from
+    another (the workstation's relay, then the box's own row or the pulled session folder: another source, another
+    stamp) is a new key; sync a window the box's pull has already covered."""
     end = moment.end if moment.end is not None and moment.end >= moment.t else moment.t
     metadata = {"text": str(moment.text)[:1000], "level": str(moment.level), "robot": str(moment.robot), "source": "data_recorder"}
     if moment.code:
@@ -511,9 +522,59 @@ def event_of(moment: Any, device: str) -> HubEvent:
         metadata["ref"] = str(moment.ref)
     for name, value in (moment.args or {}).items():
         metadata[f"arg.{name}"] = value if isinstance(value, str) else json.dumps(value)
-    key = hashlib.sha1(f"{moment.robot}|{moment.t:.6f}|{moment.text}".encode()).hexdigest()[:20]
+    millisecond = int(round(float(moment.t) * 1000))
+    if dump:
+        metadata["kind"], metadata["dump"] = "dump", dump
+        identity = f"{moment.robot}|dump|{dump}"
+    elif moment.code:
+        identity = f"{moment.robot}|{moment.code}|{getattr(moment, 'source', '')}|{millisecond}"
+    else:
+        identity = f"{moment.robot}|{moment.ref}|{str(moment.text).partition(':')[0]}|{millisecond}"
+    key = hashlib.sha1(identity.encode()).hexdigest()[:20]
     metadata["key"] = key
     return HubEvent(device, float(moment.t), float(end), metadata, key)
+
+
+def dump_identity(item: Any) -> str:
+    """A dump's name for good: `<UTC day>/<file stem>` of the ORIGINAL dump (the box's own, for the workstation's copy
+    of a box ring), the same whether only the copy is here yet or both.
+    WHY the day is worked out: a dump's file is named by its time of day only (dump_153904_<why>), so the same name comes
+    round again; the day is the one that puts that time of day nearest the dump's end (a copy ends seconds after the
+    box wrote its own; a workstation names its dumps in local time, hours off, never near twelve)."""
+    name = str(item.extra.get("box_dump") or item.id)
+    written = float(item.extra.get("written", item.end))
+    day = written - written % 86400
+    stamp = re.match(r"dump_(\d{2})(\d{2})(\d{2})", name)
+    if stamp:
+        hours, minutes, seconds = (int(part) for part in stamp.groups())
+        time_of_day = hours * 3600 + minutes * 60 + seconds
+        day = min((day - 86400, day, day + 86400), key=lambda candidate: abs(candidate + time_of_day - written))
+    return f"{datetime.fromtimestamp(day, timezone.utc):%Y-%m-%d}/{name}"
+
+
+def events_of(moments: Iterable[Any], device: str, items: Iterable[Any] = ()) -> list[HubEvent]:
+    """Catalog moments as HubEvents, each with its own key. `items` are the catalog items of the same window: they say
+    which moments are dumps (by the item, not by the moment's wording). Events that would share a key (the same code
+    from the same source in one millisecond) keep their order: the first has the plain key, the next ones a numbered one,
+    so a row added later never renames the rows before it."""
+    dumps: dict[str, list[Any]] = {}
+    for item in items:
+        if item.kind == "dump":
+            dumps.setdefault(item.id, []).append(item)
+    events: list[HubEvent] = []
+    taken: dict[str, int] = {}
+    for moment in moments:
+        same_name = dumps.get(moment.ref, ()) if not moment.code else ()
+        # the id carries no date: of the dumps with this name, the one written when the moment says
+        dump = min(same_name, key=lambda item: abs(float(item.extra.get("written", item.end)) - moment.t), default=None)
+        event = event_of(moment, device, dump_identity(dump) if dump is not None else "")
+        count = taken.get(event.key, 0)
+        taken[event.key] = count + 1
+        if count:
+            key = hashlib.sha1(f"{event.key}|{count}".encode()).hexdigest()[:20]
+            event = dataclasses.replace(event, key=key, metadata={**event.metadata, "key": key})
+        events.append(event)
+    return events
 
 
 def hub_events(robot: str, since: float, until: float | None = None) -> list[HubEvent]:
@@ -521,8 +582,8 @@ def hub_events(robot: str, since: float, until: float | None = None) -> list[Hub
     from data_recorder import catalog
 
     until = time.time() if until is None else until
-    name = device_name(robot)
-    return [event_of(moment, name) for moment in catalog.events(robot, since, until)]
+    items = catalog.timeline(robot, since, until)
+    return events_of(catalog.events(robot, since, until, items=items), device_name(robot), items)
 
 
 def upload_events(hub: Hub, events: Iterable[HubEvent], device: Device, directory: Path | None = None, *,
@@ -612,22 +673,35 @@ def _post_event(hub: Hub, event: HubEvent, device: Device, sleep: Any) -> dict[s
     raise AssertionError("unreachable")
 
 
+def _is_dump(event: HubEvent) -> bool:
+    # WHY the text too: a bare Moment (no catalog item beside it) still says "dump:"; events_of marks the kind itself
+    return event.metadata.get("kind") == "dump" or event.metadata.get("text", "").lower().startswith("dump:")
+
+
 def worth_raw_audio(event: HubEvent) -> bool:
     """An event whose SOUND is worth its bytes: a warning, an error or a dump. WHY narrower than worth_full_rate
-    (2026-12-08): raw sound is ~11 MB a minute, against ~0.5 MB for a minute of joints; a pick or session event happens
-    every minute or two of a working day, so the wider rule would upload ~0.7 GB/h, half the day's whole budget each hour."""
-    level = event.metadata.get("level", "INFO")
-    return level in ("WARN", "WARNING", "ERROR", "FATAL") or event.metadata.get("text", "").lower().startswith("dump:")
+    (2026-12-08): raw sound is ~11 MB a minute, against ~0.5 MB for a minute of joints; a pick happens every minute or
+    two of a working day, so the wider rule would upload ~0.7 GB/h, half the day's whole budget each hour."""
+    return event.metadata.get("level", "INFO") in ("WARN", "WARNING", "ERROR", "FATAL") or _is_dump(event)
+
+
+# The code families whose every event opens a full-rate window, whatever its level.
+FULL_RATE_CODES = ("pick", "fault")
 
 
 def worth_full_rate(event: HubEvent) -> bool:
-    """An event whose surroundings are kept at full rate: a fault or warning, a dump, a pick or a session outcome.
-    WHY these (Zach, 2026-12-07): "full-rate only for windows around events (faults, picks)"; the rest is low tier."""
-    level = event.metadata.get("level", "INFO")
-    code = event.metadata.get("code", "")
-    text = event.metadata.get("text", "").lower()
-    return (level in ("WARN", "WARNING", "ERROR", "FATAL") or code.split(".")[0] in ("pick", "fault", "session")
-            or text.startswith(("dump:", "pick", "fault")))
+    """An event whose surroundings are kept at full rate: a pick or a fault (by its code, or a run event named so), any
+    warning or error, a dump.
+
+    WHY these, and not `session.*` or `arm.phase` (Zach, 2026-12-07: "full-rate only for windows around events (faults,
+    picks)"): a pick and a fault are what gets replayed; anything that went wrong already says so in its level (a bad
+    session end, nothing to pick, a jittery loop are WARN or worse), and a dump means a ring was worth keeping. A session
+    opening or ending well and a phase change are bookkeeping: the picks inside them open their own windows. Measured on
+    bam-arm, 2026-12-08 00:00-12:00: once coded events carried their code the old rule (pick, fault, session) took 284
+    events / 4542 s of padded windows; this rule takes 233 / 3889 s (session.start alone was 46 windows)."""
+    return (event.metadata.get("level", "INFO") in ("WARN", "WARNING", "ERROR", "FATAL")
+            or event.metadata.get("code", "").split(".")[0] in FULL_RATE_CODES
+            or event.metadata.get("text", "").lower().startswith(("pick", "fault")) or _is_dump(event))
 
 
 # ---------------------------------------------------------------- local recordings
