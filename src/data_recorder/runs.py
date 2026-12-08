@@ -409,6 +409,12 @@ class Run:
             self._backpressure_ns += time.perf_counter_ns() - began
         self._queue.put(item)
 
+    def backlog(self) -> int:
+        """Messages handed to `log()` that the writer thread has not taken yet (added 2026-12-08). WHY public: a producer
+        of large messages (audio.AudioRunSink) keeps its own small drop-oldest ring and feeds the run only while this is
+        short, so a stalled disk cannot grow the run's queue by megabytes a second."""
+        return self._queue.qsize()
+
     def log(self, topic: str, value: Any, *, t: float | None = None, schema: Mapping[str, Any] | None = None) -> None:
         """Write one message on `topic`. `t` is seconds (run-relative or epoch, the producer's clock); default wall time.
         `schema` (optional, a JSON schema with a `title`) names the message type and is registered as its MCAP schema, so a

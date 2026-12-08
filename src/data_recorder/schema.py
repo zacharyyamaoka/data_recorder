@@ -74,6 +74,11 @@ def image_path(camera: str, domain: str) -> str:
     return f"{device_root(camera)}/image/{path_part(domain)}"
 
 
+def audio_path(microphone: str, domain: str) -> str:
+    """A microphone's PCM stream (foxglove.RawAudio on the Foxglove backends; never in an .rrd: Rerun plays no sound)."""
+    return f"{device_root(microphone)}/audio/{path_part(domain)}"
+
+
 def video_path(camera: str, domain: str) -> str:
     return f"{device_root(camera)}/video/{path_part(domain)}"
 

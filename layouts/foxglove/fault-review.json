@@ -136,6 +136,39 @@
         "imageTopic": "/devices/obsbot/image/real"
       },
       "foxglovePanelTitle": "Camera (/devices/obsbot/image/real)"
+    },
+    "Audio!microphone": {
+      "topic": "/devices/obsbot_mic/audio/real",
+      "foxglovePanelTitle": "Microphone (/devices/obsbot_mic/audio/real)"
+    },
+    "Plot!sound": {
+      "paths": [
+        {
+          "value": "/devices/obsbot_mic.sound_dbfs",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "all"
+        },
+        {
+          "value": "/devices/obsbot_mic.band_1_3khz_dbfs",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "1-3 kHz"
+        },
+        {
+          "value": "/devices/obsbot_mic.band_3_8khz_dbfs",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "3-8 kHz"
+        }
+      ],
+      "showLegend": true,
+      "legendDisplay": "top",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "foxglovePanelTitle": "Sound level (dBFS)"
     }
   },
   "globalVariables": {},
@@ -156,21 +189,31 @@
       "second": {
         "direction": "column",
         "first": "Plot!joints",
-        "second": "Plot!error",
-        "splitPercentage": 50.0
+        "second": {
+          "direction": "column",
+          "first": "Plot!error",
+          "second": "Plot!sound",
+          "splitPercentage": 66.7
+        },
+        "splitPercentage": 40.0
       },
-      "splitPercentage": 20.0
+      "splitPercentage": 16.7
     },
     "second": {
       "direction": "column",
       "first": "Image!camera",
       "second": {
         "direction": "column",
-        "first": "Log!events",
-        "second": "RawMessages!events",
-        "splitPercentage": 50.0
+        "first": "Audio!microphone",
+        "second": {
+          "direction": "column",
+          "first": "Log!events",
+          "second": "RawMessages!events",
+          "splitPercentage": 50.0
+        },
+        "splitPercentage": 33.3
       },
-      "splitPercentage": 50.0
+      "splitPercentage": 40.0
     },
     "splitPercentage": 60.0
   }

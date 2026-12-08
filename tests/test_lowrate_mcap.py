@@ -48,6 +48,7 @@ class FakeTap:
                 self.recorder.joints({"revolute_5": 0.55, "revolute_11": -0.2}, kind="command")
                 self.recorder.device("obsbot", temperature=31.0)
                 self.recorder.image("obsbot", JPEG)
+                self.recorder.audio("obsbot_mic", bytes(4 * 2400), sample_rate=48000, channels=2)  # 50 ms of silence
                 if step % 10 == 0:
                     self.recorder.event(f"box.phase picking #{step}", level="WARN")
             step += 1
@@ -91,7 +92,9 @@ def test_a_low_tier_run_exists_with_the_live_topics(recorded):
     schemas = {topic: schema for topic, schema, _t, _m in messages}
     assert schemas == {"/servo/state": "data_recorder/JointState", "/servo/command": "data_recorder/JointState",
                        "/devices/obsbot": "data_recorder/DeviceFields", "/devices/obsbot/image/real": "foxglove.CompressedImage",
-                       "/events": "data_recorder/Event", "/log": "foxglove.Log"}
+                       "/events": "data_recorder/Event", "/log": "foxglove.Log",
+                       # the microphone's level scalars; its PCM (/devices/obsbot_mic/audio/real) is never in the low tier
+                       "/devices/obsbot_mic": "data_recorder/DeviceFields"}
     state = [m for topic, _s, _t, m in messages if topic == "/servo/state"]
     assert state[0]["name"] == ["revolute_5", "revolute_11"] and state[0]["position"] == pytest.approx([0.5, -0.25])
     assert state[0]["position_deg"] == pytest.approx([28.6478897565, -14.3239448783])
@@ -113,7 +116,11 @@ def test_the_same_layouts_read_it(recorded):
     root = recorded[0]
     topics = {topic for topic, *_ in _messages(next(root.glob("*/*")))}
     for layout in (layouts.live_arm(), layouts.fault_review()):
-        assert layout.topics <= topics, (layout.name, sorted(layout.topics - topics))
+        # WHY minus the microphone's PCM (2026-12-08): the low tier carries its LEVEL (/devices/obsbot_mic, asserted here);
+        # the sound itself is full rate or nothing and lives in the audio run on the same timeline (tests/test_audio.py)
+        assert layouts.REAL_ARM.audio_topic not in topics
+        wanted = layout.topics - {layouts.REAL_ARM.audio_topic}
+        assert wanted <= topics, (layout.name, sorted(wanted - topics))
 
 
 def test_the_catalog_and_the_hub_plan_take_it_as_the_device_timeline(recorded, monkeypatch):

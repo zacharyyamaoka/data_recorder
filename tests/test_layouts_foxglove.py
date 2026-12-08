@@ -42,6 +42,13 @@ def _record_fixture(root: Path, profile: layouts.Profile, *, ndarray: bool) -> P
             if profile.image_topic:  # as sinks.LowRateRunSink writes a camera frame: JSON foxglove.CompressedImage
                 run.log(profile.image_topic, {"timestamp": runs.foxglove_time(t), "format": "jpeg", "frame_id": "obsbot", "data": ""},
                         t=t, schema=runs.KNOWN_SCHEMAS[runs.IMAGE_TYPE])
+            if profile.audio_topic:  # as audio.AudioRunSink writes a microphone chunk: JSON foxglove.RawAudio
+                from data_recorder import audio
+
+                chunk = audio.AudioFrames(bytes(4 * 480), 48000, 2)
+                run.log(profile.audio_topic, audio.raw_audio_message(chunk, t), t=t, schema=audio.RAW_AUDIO_SCHEMA)
+            if profile.sound_level_topic:  # as sinks.FoxgloveTopics writes a device's scalars: {field: value}
+                run.log(profile.sound_level_topic, {"sound_dbfs": -40.0, "band_1_3khz_dbfs": -50.0, "band_3_8khz_dbfs": -55.0}, t=t)
             for topic in profile.extra_topics:
                 run.log(topic, {"step": step}, t=t)
         if ndarray:  # the sims send NaN for joints they did not sample (seen in every sppm five-bar message, 2026-12-03)
@@ -63,7 +70,8 @@ def _schemas(run_path: Path) -> dict[str, set[str]]:
 
 
 # What a panel type needs to draw anything (Foxglove picks by schema name); a panel on another schema is a dead panel.
-PANEL_NEEDS = {"Log": {"foxglove.Log"}, "Image": {"foxglove.CompressedImage", "foxglove.RawImage"}}
+PANEL_NEEDS = {"Log": {"foxglove.Log"}, "Image": {"foxglove.CompressedImage", "foxglove.RawImage"},
+               "Audio": {"foxglove.RawAudio", "foxglove.CompressedAudio"}}
 
 
 def _channels(run_path: Path) -> set[str]:
@@ -137,7 +145,8 @@ def test_json_on_disk_is_byte_identical_to_a_fresh_generation(tmp_path):
 def test_angles_are_shown_in_degrees():
     for layout in layouts.all_layouts():
         for config in layout.data["configById"].values():
-            if "paths" in config and config.get("xAxisVal"):
+            # every plot of joints (2026-12-08: the sound-level plot is dBFS, not an angle, and reads its own topic)
+            if "paths" in config and config.get("xAxisVal") and "Sound level" not in config["foxglovePanelTitle"]:
                 assert "(deg)" in config["foxglovePanelTitle"]
                 assert all(series["value"].startswith(layouts.SCRIPT_TOPIC + ".") for series in config["paths"])
 
@@ -159,7 +168,7 @@ def test_no_dead_panel_every_panel_reads_the_schema_it_needs(layout, fixture_run
     schemas = _schemas(fixture_runs["sim" if layout.profile == layouts.SIM_FIVEBAR.name else "real"])
     for panel_id, config in layout.data["configById"].items():
         needs = PANEL_NEEDS.get(panel_id.split("!", 1)[0])
-        topic = config.get("topicToRender") or (config.get("imageMode") or {}).get("imageTopic")
+        topic = config.get("topicToRender") or (config.get("imageMode") or {}).get("imageTopic") or config.get("topic")
         if needs:
             assert schemas.get(topic, set()) & needs, f"{layout.name} {panel_id}: {topic} recorded as {schemas.get(topic)}"
 
@@ -188,6 +197,8 @@ def test_real_arm_topics_are_what_the_recorders_foxglove_backend_publishes():
     assert layouts.REAL_ARM.events_topic == sinks.EVENTS_TOPIC
     assert layouts.REAL_ARM.log_topic == sinks.LOG_TOPIC == runs.LOG_TOPIC
     assert layouts.REAL_ARM.image_topic == schema.image_path("obsbot", "real")
+    assert layouts.REAL_ARM.audio_topic == schema.audio_path("obsbot_mic", "real")
+    assert layouts.REAL_ARM.sound_level_topic == "/devices/obsbot_mic"
 
 
 # ---------------------------------------------------------------- the user script, executed

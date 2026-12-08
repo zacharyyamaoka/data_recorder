@@ -31,6 +31,7 @@ class Service:
         self.live: LiveSink | None = None
         self.foxglove: FoxgloveSink | None = None
         self.lowrate_runs: LowRateRunSink | None = None
+        self.audio_runs: Any = None  # audio.AudioRunSink when [audio] run = true
         self.stats = {"dumps": 0, "dump_errors": 0, "discovery_errors": 0}
         self.last_error = ""
         self._taps: list[Any] = []
@@ -82,12 +83,23 @@ class Service:
                 robot=lowrate.mcap_robot or config.rig, rig=config.rig, backend=config.domain, rate_hz=lowrate.rate_hz,
                 image_every_s=lowrate.mcap_image_every_s, rotate_s=lowrate.rotate_s)
             sinks.append(self.lowrate_runs)
+        if config.audio.run:
+            from data_recorder import runs
+            from data_recorder.audio import AudioRunSink
+
+            audio = config.audio
+            # WHY a sink of its own: sound is full rate or nothing, and its bytes must stay retirable (audio.py says more)
+            self.audio_runs = AudioRunSink(Path(audio.run_root).expanduser() if audio.run_root else runs.roots()[0],
+                                           robot=audio.run_robot or config.rig, rig=config.rig, backend=config.domain,
+                                           rotate_s=audio.rotate_s)
+            sinks.append(self.audio_runs)
         blueprint: Any = True
         if config.live.layout == "live_tabs":
             from data_recorder.rerun_layouts import live_tabs_layout
 
             blueprint = live_tabs_layout(config)
         self.recorder = Recorder(domain=config.domain, sinks=sinks, source=config.rig, blueprint=blueprint)
+        self.recorder.audio_level_rate_hz = config.audio.level_rate_hz
         self.recorder.on_trigger(self.request_dump)
         try:
             for tap in config.taps:
@@ -242,6 +254,10 @@ class Service:
                                        getattr(self.live, "recording_id", None), sources=sources, links=links)
             if self.foxglove is not None:  # robot-view --foxglove prints this; app.foxglove.dev opens `open`
                 document["foxglove"] = self.foxglove.status()
+            microphones = self.recorder.audio_stats()
+            if microphones:  # what each microphone's stream lost before it got here, and what the audio run dropped
+                document["audio"] = {"microphones": microphones,
+                                     "run": dict(self.audio_runs.stats) if self.audio_runs is not None else None}
             write_discovery(document, self.config.output.discovery)
         except Exception as error:  # noqa: BLE001
             self.stats["discovery_errors"] += 1

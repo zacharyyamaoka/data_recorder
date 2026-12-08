@@ -59,7 +59,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from data_recorder.schema import image_path
+from data_recorder.schema import audio_path, device_root, image_path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 OUTPUT_DIR = PACKAGE_ROOT / "layouts" / "foxglove"
@@ -69,7 +69,7 @@ HUB_FOLDER = "data_recorder"  # the Foxglove layout folder the pushed layouts li
 # push. Read-only for the org says so up front; "Save as" makes a personal copy anyone can change.
 HUB_PERMISSION = "ORG_READ"
 TIMESTAMP_METHOD = "receiveTime"  # MCAP log time: runs.py stamps it with the producer's absolute clock
-PANEL_TYPES = frozenset({"Plot", "Image", "Log", "StateTransitions", "RawMessages", "3D", "Table", "Indicator"})
+PANEL_TYPES = frozenset({"Plot", "Image", "Log", "StateTransitions", "RawMessages", "3D", "Table", "Indicator", "Audio"})
 
 
 # ---------------------------------------------------------------- the domain
@@ -86,6 +86,10 @@ class Profile:
     events_topic: str = "/events"
     log_topic: str = "/log"  # foxglove.Log: what the Log panel renders (run/1.3 runs and the live backend both write it)
     image_topic: str | None = None
+    # A microphone (2026-12-08): its sound (foxglove.RawAudio, the Audio panel plays it with the timeline) and the topic
+    # its level scalars are on (sinks.FoxgloveTopics: /devices/<microphone> {sound_dbfs, sound_peak_dbfs, band_*_dbfs}).
+    audio_topic: str | None = None
+    sound_level_topic: str | None = None
     extra_topics: tuple[str, ...] = ()  # shown raw (RawMessages), e.g. a sim's object pose
 
 
@@ -113,6 +117,8 @@ REAL_ARM = Profile(
     name="bam-arm",
     joints=("revolute_3", "revolute_6", "revolute_7", "revolute_11", "revolute_14", "revolute_17", "revolute_5"),
     image_topic=image_path("obsbot", "real"),
+    audio_topic=audio_path("obsbot_mic", "real"),  # the OBSBOT's own microphone (obsbot_ptz_camera's obsbot_microphone node)
+    sound_level_topic=device_root("obsbot_mic"),
 )
 
 # The five-bar pick sim (catalog "sim:Robot3.FiveBar_CrabClaw", the sppm runs): names as its /servo/state carries them.
@@ -194,6 +200,19 @@ def image(title: str, topic: str) -> dict[str, Any]:
     return {"imageMode": {"imageTopic": topic}, "foxglovePanelTitle": title}
 
 
+def audio(title: str, topic: str) -> dict[str, Any]:
+    """Foxglove's Audio panel: plays a foxglove.RawAudio (or CompressedAudio) topic in step with the timeline, live or
+    from a recording, and draws its waveform."""
+    return {"topic": topic, "foxglovePanelTitle": title}
+
+
+def sound_level(profile: Profile) -> dict[str, Any]:
+    """How loud the cell is, dB re full scale: overall and the two bands the arm's clicks and squeals live in."""
+    topic = profile.sound_level_topic
+    return plot("Sound level (dBFS)", [(f"{topic}.sound_dbfs", "all"), (f"{topic}.band_1_3khz_dbfs", "1-3 kHz"),
+                                       (f"{topic}.band_3_8khz_dbfs", "3-8 kHz")])
+
+
 def log(title: str, topic: str) -> dict[str, Any]:
     """Foxglove's Log panel: needs foxglove.Log messages (`/log`: FoxgloveSink live, runs.event() in every run/1.3 MCAP)."""
     return {"topicToRender": topic, "searchTerms": [], "minLogLevel": 1, "foxglovePanelTitle": title}
@@ -243,11 +262,19 @@ def live_arm(profile: Profile = REAL_ARM, name: str = "Live arm") -> Layout:
     if profile.image_topic:
         config["Image!camera"] = image(f"Camera ({profile.image_topic})", profile.image_topic)
         right.insert(0, "Image!camera")
+    if profile.audio_topic:  # under the picture: what the camera sees and what its microphone hears, one cursor
+        config["Audio!microphone"] = audio(f"Microphone ({profile.audio_topic})", profile.audio_topic)
+        right.insert(len(right) - 1, "Audio!microphone")
     for topic in profile.extra_topics:
         panel_id = f"RawMessages!{topic.strip('/').replace('/', '-')}"
         config[panel_id] = raw(topic, topic)
         right.append(panel_id)
-    left = split("column", ["Plot!joints", "StateTransitions!events"], [3, 1])
+    left_panels, left_weights = ["Plot!joints", "StateTransitions!events"], [3.0, 1.0]
+    if profile.sound_level_topic:
+        config["Plot!sound"] = sound_level(profile)
+        left_panels.insert(1, "Plot!sound")
+        left_weights.insert(1, 1.0)
+    left = split("column", left_panels, left_weights)
     tree = split("row", [left, split("column", right)], [3, 2])
     return Layout(name, _document(config, tree, _user_nodes(profile)), profile.name)
 
@@ -265,8 +292,19 @@ def fault_review(profile: Profile = REAL_ARM, name: str = "Fault review") -> Lay
     if profile.image_topic:
         config["Image!camera"] = image(f"Camera ({profile.image_topic})", profile.image_topic)
         right.insert(0, "Image!camera")
-    left = split("column", ["StateTransitions!events", "Plot!joints", "Plot!error"], [1, 2, 2])
-    tree = split("row", [left, split("column", right, [2, 1, 1][:len(right)])], [3, 2])
+    right_weights = [2.0, 1.0, 1.0][:len(right)]
+    if profile.audio_topic:
+        config["Audio!microphone"] = audio(f"Microphone ({profile.audio_topic})", profile.audio_topic)
+        at = 1 if profile.image_topic else 0
+        right.insert(at, "Audio!microphone")
+        right_weights.insert(at, 1.0)
+    left_panels, left_weights = ["StateTransitions!events", "Plot!joints", "Plot!error"], [1.0, 2.0, 2.0]
+    if profile.sound_level_topic:
+        config["Plot!sound"] = sound_level(profile)
+        left_panels.append("Plot!sound")
+        left_weights.append(1.0)
+    left = split("column", left_panels, left_weights)
+    tree = split("row", [left, split("column", right, right_weights)], [3, 2])
     return Layout(name, _document(config, tree, _user_nodes(profile)), profile.name)
 
 
@@ -332,7 +370,7 @@ def panel_topics(data: Mapping[str, Any]) -> frozenset[str]:
     for config in data.get("configById", {}).values():
         for path in config.get("paths", []):
             topics.add(path_topic(path["value"]))
-        for key in ("topicToRender", "topicPath"):
+        for key in ("topicToRender", "topicPath", "topic"):  # Log, RawMessages, Audio
             if config.get(key):
                 topics.add(path_topic(config[key]))
         if (config.get("imageMode") or {}).get("imageTopic"):

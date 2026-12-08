@@ -486,6 +486,7 @@ class FoxgloveTopics:
         /positions_deg/<joint>/<series> ... (Scalars)  ->  /servo/state  JSON, one message per joint sample (all joints)
                                                            /servo/target, /servo/command for the .target/.command series
         /devices/<camera>/image/<domain> (EncodedImage) ->  same topic, foxglove.CompressedImage (Image panel)
+        /devices/<microphone>/audio/<domain> (kind "audio") -> same topic, foxglove.RawAudio pcm-s16 (Audio panel)
         TextLog anywhere (coded events, faults)         ->  /events data_recorder/Event + /log foxglove.Log
         /devices/<device>/<field>/<series> (Scalars)    ->  /devices/<device>  JSON {field: value} per sample
         StateChange (stage, flags, lanes)               ->  same topic, JSON {"state": ...}
@@ -511,6 +512,9 @@ class FoxgloveTopics:
         return time.time() if self._stamp_now else record.t
 
     def write(self, record: Record) -> None:
+        if record.kind == "audio":  # audio.AudioFrames: the microphone's samples as they are (Recorder.audio)
+            self._emit(TopicMessage(record.entity, {}, {"frames": record.archetype}, self._stamp(record), "audio"))
+            return
         if record.kind != "log" or record.static:
             return
         for archetype in _as_tuple(record.archetype):
@@ -613,6 +617,8 @@ class FoxgloveSink(Sink):
     `on_client_message(topic, message, client_id)` (default None: off, as the always-on service runs it) turns on the
     protocol's client publish, JSON only, and hands each client message to the callback (live.client_publish_options)."""
 
+    accepts_audio = True  # Recorder.audio's chunks: published as foxglove.RawAudio, which the Audio panel plays live
+
     def __init__(self, host: str = LOOPBACK, port: int = 8765, *, name: str = "data-recorder",
                  remote_access: bool = False, device_token: str | None = None, api_url: str | None = None,
                  on_client_message: Any = None) -> None:
@@ -695,6 +701,20 @@ class FoxgloveSink(Sink):
                 log_time=log_time)
             self.stats["messages"] += 1
             return
+        if out.kind == "audio":
+            from foxglove.messages import RawAudio, Timestamp
+
+            from data_recorder.audio import PCM_FORMAT
+
+            frames = out.message["frames"]
+            seconds = int(out.stamp)
+            # WHY the SDK's own protobuf channel, like the camera's: no base64, and the samples go out as they came in
+            self._channel(out.topic, "audio").log(
+                RawAudio(timestamp=Timestamp(sec=seconds, nsec=int((out.stamp - seconds) * 1e9)), data=frames.pcm,
+                         format=PCM_FORMAT, sample_rate=frames.sample_rate, number_of_channels=frames.channels),
+                log_time=log_time)
+            self.stats["messages"] += 1
+            return
         if out.kind == "event":
             name, fields = out.message["name"], out.message["fields"]
             pairs = ((EVENTS_TOPIC, KNOWN_SCHEMAS[EVENT_TYPE], event_message(name, out.stamp, out.stamp, fields)),
@@ -714,6 +734,10 @@ class FoxgloveSink(Sink):
             from foxglove.channels import CompressedImageChannel
 
             channel = CompressedImageChannel(topic, context=self.context)
+        elif schema == "audio":
+            from foxglove.channels import RawAudioChannel
+
+            channel = RawAudioChannel(topic, context=self.context)
         else:
             import json
 

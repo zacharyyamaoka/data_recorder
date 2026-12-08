@@ -78,6 +78,17 @@ class Publisher:
         matrix = T_base_grasp.tolist() if hasattr(T_base_grasp, "tolist") else T_base_grasp
         self._send({"stream": "grasp", "name": name, "matrix": matrix, "width": width_m}, wall)
 
+    def audio(self, device: str, pcm: bytes, *, sample_rate: int, channels: int, wall: float | None = None,
+              sample_index: int | None = None, stream_id: str = "") -> None:
+        """A chunk of a microphone's sound: interleaved S16_LE samples, `wall` = the time of the FIRST sample. Keep a chunk
+        under ~40 kB of samples (0.2 s of 48 kHz stereo): base64 in one datagram. `sample_index` (the first frame's count
+        since the stream started) lets the recorder count what a drop lost."""
+        import base64
+
+        self._send({"stream": "audio", "device": device, "sample_rate": int(sample_rate), "channels": int(channels),
+                    "sample_index": sample_index, "stream_id": stream_id,
+                    "pcm_b64": base64.b64encode(pcm).decode("ascii")}, wall)
+
     def stage(self, name: str, wall: float | None = None) -> None:
         self._send({"stream": "stage", "name": name}, wall)
 

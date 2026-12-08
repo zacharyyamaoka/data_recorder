@@ -45,6 +45,8 @@ class Recorder:
         self._devices: dict[str, dict[str, None]] = {}
         self._cameras: dict[str, None] = {}
         self._videos: dict[str, None] = {}
+        self._microphones: dict[str, tuple[Any, Any]] = {}  # name -> (StreamContinuity, SoundLevelMeter)
+        self.audio_level_rate_hz = 10.0  # sound-level scalars per second per microphone (0: none); the service sets it
         # WHY a callable is allowed: a review replay lays its view out differently from the live cell; it gets the same
         # (joints, devices, cameras, videos) the default layout does.
         self._blueprint_on = bool(blueprint)
@@ -154,6 +156,51 @@ class Recorder:
             self._note(self._cameras, camera)
             self._emit(schema.image_path(camera, self.domain), archetype)
             self._finish()
+
+    def audio(self, microphone: str, pcm: bytes | bytearray | memoryview, *, sample_rate: int, channels: int,
+              sample_index: int | None = None, stream_id: str = "") -> None:
+        """A chunk of a microphone's sound: interleaved S16_LE samples whose FIRST sample is at the pinned wall time
+        (`with recorder.at(wall=...)`). `sample_index` (the first frame's count since the stream started) lets the recorder
+        count what was lost on the way and drop a repeat; `stream_id` changes when that count restarts.
+
+        The samples go only to the sinks that play or store sound (`accepts_audio`: the Foxglove backend, the audio run),
+        never to an .rrd or the RAM ring; its level (audio.sound_levels, `audio_level_rate_hz` windows a second) goes to
+        every sink as this device's ordinary scalars, stamped at the middle of the window it measures."""
+        from data_recorder.audio import AudioFrames, SoundLevelMeter, StreamContinuity
+
+        frames = AudioFrames(bytes(pcm), int(sample_rate), int(channels), sample_index, str(stream_id))
+        if frames.frames == 0 or len(frames.pcm) % (2 * frames.channels):
+            self.stats["skipped_invalid"] += 1
+            return
+        with self._lock:
+            pinned = self._pinned if self._pinned is not None else self._resolve(None, None, None)
+            t_s, wall, step = pinned
+            if microphone not in self._microphones:
+                self._microphones[microphone] = (StreamContinuity(), SoundLevelMeter(self.audio_level_rate_hz))
+            continuity, meter = self._microphones[microphone]
+            verdict = continuity.check(frames)
+            if verdict == "repeat":
+                return
+            if verdict != "ok":
+                meter.reset()
+            self._touch(microphone)
+            self.stats["records"] += 1
+            record = Record(wall, t_s, step, schema.audio_path(microphone, self.domain), frames, False, "audio")
+            for sink in self.sinks:
+                if getattr(sink, "accepts_audio", False):
+                    try:
+                        sink.write(record)
+                    except Exception as error:  # noqa: BLE001 - see _sink_failed
+                        self._sink_failed(error)
+            for middle, levels in meter.add(frames, wall if wall is not None else t_s):
+                with self.at(wall=middle) if wall is not None else self.at(t_s=middle):
+                    self.device(microphone, **levels)
+
+    def audio_stats(self) -> dict[str, dict[str, int]]:
+        """Per microphone: chunks and frames taken, and what the stream lost before it got here (gaps, dropped_frames,
+        repeats, restarts), counted from the chunks' sample indexes."""
+        with self._lock:
+            return {name: dict(continuity.stats) for name, (continuity, _meter) in self._microphones.items()}
 
     def video(self, camera: str, mp4_path: str | Path, frame_walls: Sequence[float] = (), *,
               frame_times: Sequence[float] | None = None, domain: str | None = None) -> None:

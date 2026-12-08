@@ -70,6 +70,9 @@ UPLOADABLE = (".mcap", ".bag")  # what Foxglove indexes (docs: Foxlet WATCH_INCL
 # joints; the name rule alone dropped 910 of their chunks. 50 kB/s is ~4.3 GB/day, a 640x480 JPEG at ~1 Hz.
 CAMERA_TOPIC = re.compile(r"camera|image|jpe?g|rgb|depth|video|frame|cloud|obsbot|d4[0-9]5", re.IGNORECASE)
 RAW_CAMERA_BYTES_PER_S = 50_000
+# A microphone's PCM topic (schema.audio_path: /devices/<microphone>/audio/<domain>). 48 kHz stereo S16 is 192 kB/s raw.
+RAW_AUDIO_TOPIC = re.compile(r"/audio(/|$)")
+RAW_AUDIO_BYTES_PER_S = 50_000
 GB = 1e9
 TB = 1e12
 LOG = logging.getLogger("data_recorder.hub")
@@ -143,10 +146,18 @@ class Recording:
         return self.path.suffix in UPLOADABLE
 
     @property
+    def has_raw_audio(self) -> bool:
+        """A microphone's PCM topic (`.../audio/<domain>`, foxglove.RawAudio) at a sound-sized byte rate."""
+        seconds = max(self.end - self.start, 1.0)
+        return any(RAW_AUDIO_TOPIC.search(topic) for topic in self.topics) and self.bytes / seconds > RAW_AUDIO_BYTES_PER_S
+
+    @property
     def has_camera(self) -> bool:
         """A picture topic AND a picture-sized byte rate: raw camera, not a look's result."""
         seconds = max(self.end - self.start, 1.0)
-        return any(CAMERA_TOPIC.search(topic) for topic in self.topics) and self.bytes / seconds > RAW_CAMERA_BYTES_PER_S
+        # WHY not an audio topic: the OBSBOT's microphone is /devices/obsbot_mic/audio/..., camera-named but sound (rule 2b)
+        return (any(CAMERA_TOPIC.search(topic) and not RAW_AUDIO_TOPIC.search(topic) for topic in self.topics)
+                and self.bytes / seconds > RAW_CAMERA_BYTES_PER_S)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -484,6 +495,14 @@ def upload_events(hub: Hub, events: Iterable[HubEvent], device: Device, director
     return posted
 
 
+def worth_raw_audio(event: HubEvent) -> bool:
+    """An event whose SOUND is worth its bytes: a warning, an error or a dump. WHY narrower than worth_full_rate
+    (2026-12-08): raw sound is ~11 MB a minute, against ~0.5 MB for a minute of joints; a pick or session event happens
+    every minute or two of a working day, so the wider rule would upload ~0.7 GB/h, half the day's whole budget each hour."""
+    level = event.metadata.get("level", "INFO")
+    return level in ("WARN", "WARNING", "ERROR", "FATAL") or event.metadata.get("text", "").lower().startswith("dump:")
+
+
 def worth_full_rate(event: HubEvent) -> bool:
     """An event whose surroundings are kept at full rate: a fault or warning, a dump, a pick or a session outcome.
     WHY these (Zach, 2026-12-07): "full-rate only for windows around events (faults, picks)"; the rest is low tier."""
@@ -549,6 +568,8 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
     1. never what Foxglove cannot index (.rrd, session folders), what is already up (`already` keys) or what waits in
        Foxlet's outbox (`staged` keys: not up, but handed over; staging it again would change nothing);
     2. never raw camera at full rate (a full-tier chunk with a camera topic);
+    2b. raw audio (a full-tier chunk with a microphone's PCM, ~0.7 GB/h) only from a kept run or near a warning, a fault
+       or a dump: never for routine pick or session events, which would send nearly every minute of a working day;
     3. the low tier, always (newest first);
     4. runs marked keep, and sim runs whole (a sim device shows nothing otherwise; they are small);
     5. full rate only when the chunk overlaps an event worth it, padded by `budget.pad_s`;
@@ -561,6 +582,7 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
     staged = frozenset(staged) - already
     windows = [(event.start - budget.pad_s, event.end + budget.pad_s, event) for event in events if worth_full_rate(event)]
     windows.sort(key=lambda window: window[0])
+    serious = [window for window in windows if worth_raw_audio(window[2])]
     wanted: list[tuple[int, float, Upload]] = []
     skipped: list[Skip] = []
     for recording in recordings:
@@ -574,6 +596,12 @@ def plan_uploads(recordings: Sequence[Recording], events: Sequence[HubEvent], bu
             wanted.append((0, -recording.start, Upload(recording, "low tier")))
         elif recording.has_camera and not recording.tier == "low":
             skipped.append(Skip(recording, "raw camera at full rate"))
+        elif recording.has_raw_audio and recording.tier != "low" and not recording.keep:
+            near = _near(recording, serious)
+            if near is None:
+                skipped.append(Skip(recording, "raw audio, no warning or fault near"))
+            else:
+                wanted.append((2, -recording.start, Upload(recording, f"sound near {near.metadata.get('text', '')[:60]}")))
         elif recording.tier == "low":  # a low tier with pictures: only when something happened near it
             near = _near(recording, windows)
             if near is None:

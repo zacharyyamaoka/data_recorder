@@ -6,6 +6,7 @@ files producers already write atomically, and datagrams they fire and forget.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import math
@@ -308,6 +309,12 @@ class UdpTap:
                 if "fault" in fields and fields.get("mode") is not None and "limit" not in fields:
                     fields["fault"], fields["limit"] = moteus.split_fault(fields["fault"], fields["mode"])
                 rec.device(str(message["device"]), kind=str(message.get("kind") or "measured"), **fields)
+            elif stream == "audio":
+                # a microphone's chunk (added 2026-12-08): base64 of interleaved S16_LE, `wall` = its first sample
+                rec.audio(str(message["device"]), base64.b64decode(message["pcm_b64"]),
+                          sample_rate=int(message["sample_rate"]), channels=int(message["channels"]),
+                          sample_index=None if message.get("sample_index") is None else int(message["sample_index"]),
+                          stream_id=str(message.get("stream_id") or ""))
             elif stream == "stage":
                 rec.stage(str(message["name"]))
             elif stream == "flag":

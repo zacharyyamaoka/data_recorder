@@ -87,6 +87,21 @@ class LowRateConfig:
 
 
 @dataclass(frozen=True)
+class AudioConfig:
+    """`[audio]` (added 2026-12-08, adds-only): what the recorder does with microphone chunks (tap stream "audio",
+    audio.py). The live Foxglove backend always plays them; the sound-level scalars always go to every sink.
+
+    WHY `run` is off by default: a rig that says nothing keeps what it had (and a test's Service never writes into the
+    real runs root); rigs/bam_arm.toml turns it on."""
+
+    run: bool = False  # the full-rate audio run: foxglove.RawAudio in a run/1.x full-tier MCAP (audio.AudioRunSink)
+    run_root: str = ""  # "" = the runs root (runs.roots()[0])
+    run_robot: str = ""  # run.json `robot`; "" = the rig name
+    rotate_s: float = 3600.0  # one audio run per this much record time
+    level_rate_hz: float = 10.0  # sound-level windows a second (overall, peak, four bands); 0 = none
+
+
+@dataclass(frozen=True)
 class OutputConfig:
     dir: Path = Path(DEFAULT_OUTPUT_DIR)
     discovery: Path = Path(DEFAULT_DISCOVERY).expanduser()
@@ -155,6 +170,7 @@ class Config:
     # WHY in the rig TOML: the running service dumps on these; `[[trigger]]` tables replace the defaults (triggers.py)
     triggers: tuple[Rule, ...] = DEFAULT_RULES
     control_cycle: ControlCycleConfig = field(default_factory=ControlCycleConfig)  # added 2026-12-07, adds-only
+    audio: AudioConfig = field(default_factory=AudioConfig)  # added 2026-12-08, adds-only
     source_path: Path | None = None
 
     @property
@@ -272,7 +288,7 @@ def load_config(path: str | Path) -> Config:
     with path.open("rb") as handle:
         raw = tomllib.load(handle)
     _table(raw, str(path), {"domain", "rig", "live", "ring", "lowrate", "output", "tap", "device", "trigger",
-                                    "control_cycle"})
+                                    "control_cycle", "audio"})
     try:
         triggers = rules_from_tables(raw["trigger"], str(path)) if "trigger" in raw else DEFAULT_RULES
     except (ValueError, KeyError, TypeError) as error:
@@ -289,5 +305,6 @@ def load_config(path: str | Path) -> Config:
         devices=tuple(_device(dev, i) for i, dev in enumerate(raw.get("device", []))),
         triggers=triggers,
         control_cycle=_section(raw, "control_cycle", ControlCycleConfig),
+        audio=_section(raw, "audio", AudioConfig),
         source_path=path.resolve(),
     )

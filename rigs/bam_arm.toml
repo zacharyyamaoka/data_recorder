@@ -39,6 +39,16 @@ mcap_root = ""              # "" = the runs root, /archive/datasets/runs
 mcap_robot = ""             # "" = rig, "bam-arm" (catalog robot bam-arm)
 mcap_image_every_s = 60.0   # at most one frame per camera per minute (storage: Pro stores 1 TB in all)
 
+# Sound (2026-12-08): microphone chunks arrive on the UDP tap as stream "audio" (the OBSBOT's microphone, from the arm's
+# mini PC through obsbot-tap-bridge.service; device name obsbot_mic). Live: foxglove.RawAudio on /devices/obsbot_mic/audio/real
+# (the Audio panel). `run = true` also writes them, exact, into a full-tier run/1.x MCAP ("audio bam-arm", one per hour,
+# 60 s chunks, ~0.7 GB/h raw: kind dev, so the storage monitor retires it; the hub uploads audio only near a WARN/ERROR/dump
+# or from a kept run). The level scalars (/devices/obsbot_mic: sound_dbfs, sound_peak_dbfs, four bands) go everywhere.
+# Off: run = false (live sound and levels stay), or stop the bridge's audio (obsbot-net tap --no-audio).
+[audio]
+run = true
+level_rate_hz = 10.0
+
 [output]
 dir = "/archive/datasets/bam_rig/recorder"
 discovery = "~/.cache/data-recorder/rerun.json"

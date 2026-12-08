@@ -76,6 +76,39 @@
         "imageTopic": "/devices/obsbot/image/real"
       },
       "foxglovePanelTitle": "Camera (/devices/obsbot/image/real)"
+    },
+    "Audio!microphone": {
+      "topic": "/devices/obsbot_mic/audio/real",
+      "foxglovePanelTitle": "Microphone (/devices/obsbot_mic/audio/real)"
+    },
+    "Plot!sound": {
+      "paths": [
+        {
+          "value": "/devices/obsbot_mic.sound_dbfs",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "all"
+        },
+        {
+          "value": "/devices/obsbot_mic.band_1_3khz_dbfs",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "1-3 kHz"
+        },
+        {
+          "value": "/devices/obsbot_mic.band_3_8khz_dbfs",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "3-8 kHz"
+        }
+      ],
+      "showLegend": true,
+      "legendDisplay": "top",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "foxglovePanelTitle": "Sound level (dBFS)"
     }
   },
   "globalVariables": {},
@@ -93,14 +126,24 @@
     "first": {
       "direction": "column",
       "first": "Plot!joints",
-      "second": "StateTransitions!events",
-      "splitPercentage": 75.0
+      "second": {
+        "direction": "column",
+        "first": "Plot!sound",
+        "second": "StateTransitions!events",
+        "splitPercentage": 50.0
+      },
+      "splitPercentage": 60.0
     },
     "second": {
       "direction": "column",
       "first": "Image!camera",
-      "second": "Log!events",
-      "splitPercentage": 50.0
+      "second": {
+        "direction": "column",
+        "first": "Audio!microphone",
+        "second": "Log!events",
+        "splitPercentage": 50.0
+      },
+      "splitPercentage": 33.3
     },
     "splitPercentage": 60.0
   }
