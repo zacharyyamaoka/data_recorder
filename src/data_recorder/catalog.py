@@ -337,7 +337,13 @@ def _event_rows(source: RecorderSource) -> list[dict[str, Any]]:
             lines = path.read_text().splitlines()
         except OSError:
             continue
+        previous = None
         for line in lines:
+            # WHY: the workstation ledger holds byte-identical consecutive lines (2 of 3087 by 2026-12-08, same stamp to
+            # 100 ns): one event written twice, not two events
+            if line == previous:
+                continue
+            previous = line
             try:
                 row = json.loads(line)
                 row["wall"] = float(row["wall"])
