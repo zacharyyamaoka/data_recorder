@@ -317,7 +317,7 @@ class Box:
         name = REAL.format(stamp)
         folder = self.dest / "runs" / name
         folder.mkdir()
-        details = {f"grasp: full close - {failure} (jaw)": attempts} if failure else {}
+        details = {f"grasp: full close - {failure} (jaw)": attempts - successes} if failure else {}
         (folder / "summary.json").write_text(json.dumps({"schema": "bam-rack-twin/pick-loop-v1-summary", "result": "complete",
                                                          "attempts": attempts, "successes": successes, "failures": {"details": details}}))
         rows = [{"cycle": n + 1, "look_number": n + 1, "wall_start": utc(clock), "outcome": outcome} for n, (clock, outcome) in enumerate(cycles)]
@@ -399,3 +399,144 @@ def test_today_counts_refused_looks_against_every_look(box: Box):
     text = robot_view.today("bam-arm", since=utc("16:00:00"), now=utc("17:50:00"), status=None, specs=box.specs)
     assert "Why looks found nothing to pick (1 of 3 looks)" in text
     assert re.search(r"1  the blob is not an item \(too few cells\)  \[CLUTTER_NOT_AN_ITEM\]", text)
+
+
+# ---------------------------------------------------------------- --now: one calm screen, state apart from health
+
+import copy  # noqa: E402
+
+NOW_FIXTURES = Path(__file__).parent / "fixtures" / "now"   # GET /api/status and rerun.json as captured 2026-12-08 11:04 MST
+T_NOW = 1_796_753_088.0                                      # 1 s after the discovery doc, 4 s after the arm's heartbeat
+WHY = "A_TO_B WINDOW: filmed no-pick exercise for Zach (session Robot pick rate optimization)"
+CAMERAS = ("RealSense D435 overhead", "RealSense D435 side", "RealSense D405", "OBSBOT Tiny 4K")
+AGE = re.compile(r"\((?:[^()]|\([^()]*\))*\b(\d+(\.\d+)? (s|min|h) ago|no sample yet)\)$")
+
+
+@pytest.fixture
+def status() -> dict:
+    return json.loads((NOW_FIXTURES / "status.json").read_text())
+
+
+@pytest.fixture
+def discovery() -> dict:
+    return json.loads((NOW_FIXTURES / "discovery.json").read_text())
+
+
+def _raw(box: Box, stamp: str, text: str) -> None:
+    """An arm log line that is not a `session N:` line (PAUSE, release ...), `stamp` a full UTC stamp."""
+    box.lines.append(f"{stamp} arm[run] {text}")
+    (box.dest / "arm_log" / "arm_20261208.log").write_text("\n".join(box.lines) + "\n")
+
+
+def _pulled(box: Box, seconds_ago: float) -> None:
+    (box.dest / "box_status.json").write_text(json.dumps({"ok": True, "last_ok": T_NOW - seconds_ago, "free_bytes": 55e9, "size_bytes": 248e9}))
+
+
+def _fact(text: str, label: str) -> str:
+    return next(line for line in text.splitlines() if line.startswith(f"  {label}"))
+
+
+def test_now_is_one_screen_with_state_apart_from_health(box: Box, status, discovery):
+    _raw(box, "2026-12-08T17:58:38.262339000Z", 'release devices={"d435": "042222070792"} {"release": "e17878fa2a11a371a16f071465dfdc07", "pushed": "e17878fa2a11a371a16f071465dfdc07"}')
+    _pulled(box, 40)
+    text = robot_view.now_screen("bam-arm", now=T_NOW, status=status, discovery=discovery, specs=box.specs)
+    lines = text.splitlines()
+    assert len(lines) <= 40 and text.index("STATE") < text.index("HEALTH")
+    state, health = text.split("HEALTH", 1)[0], text.split("HEALTH", 1)[1]
+    # STATE: the phase, how long, and the box's own words for why
+    assert "PAUSE: holding at the session boundary" in _fact(state, "Phase") and "for 6 min" in _fact(state, "Phase")
+    assert WHY in _fact(state, "Why")
+    setup = _fact(state, "Setup")
+    assert "program bt" in setup and "belt step" in setup and "learned off" in setup
+    assert "e17878fa" in _fact(state, "Release") and "pin name: not reported by the box" in _fact(state, "Release")
+    session = _fact(state, "Session")
+    assert "session 9" in session and "rc 0" in session and "5 attempts, 1 held" in session
+    assert "0 sessions, 0 attempts, 0 held" in _fact(state, "Last 10 min")
+    # HEALTH: a separate block; nothing in it is a guess
+    assert "reachable" in _fact(health, "Box")
+    assert "7 of 7" in _fact(health, "Boards") and "motor power: not reported by the box" in _fact(health, "Boards")
+    for camera in CAMERAS:
+        assert sum(camera in line for line in health.splitlines()) == 1, camera
+    assert "streaming here" in next(line for line in health.splitlines() if "OBSBOT" in line)
+    overhead = next(line for line in health.splitlines() if "D435 overhead" in line)
+    assert "042222070792" in overhead and "not reported by the box" in overhead  # plugged into the box; streaming there is unknown
+    assert "Box link" in health and "Flight rec" in health and "Control loop" in health and "Pulled" in health
+    assert "STALE" not in text
+    # every fact line carries its age
+    for line in lines:
+        if re.match(r"  \S", line):
+            assert AGE.search(line), line
+
+
+def test_now_marks_what_is_older_than_its_freshness_limit(box: Box, status, discovery):
+    _pulled(box, 1200)
+    old = copy.deepcopy(status)
+    old["arm"].update(age_seconds=600, stale=True)
+    old["recorder"].update(age_seconds=600, stale=True)
+    for device in discovery["devices"]:
+        if "OBSBOT" in device["label"]:
+            device["last_t"] = T_NOW - 60
+    text = robot_view.now_screen("bam-arm", now=T_NOW, status=old, discovery=discovery, specs=box.specs)
+    for label in ("Phase", "Why", "Setup", "Boards", "Pulled"):
+        assert "STALE" in _fact(text, label), label
+    assert "10 min ago" in _fact(text, "Phase") and "20 min ago" in _fact(text, "Pulled")
+    obsbot = next(line for line in text.splitlines() if "OBSBOT" in line)
+    assert "STALE" in obsbot and "60 s ago" in obsbot
+    assert "STALE" not in _fact(text, "Box link")  # the link's own sample is fresh: only what is old is marked
+
+
+def test_now_without_the_status_page_says_so_and_prints_the_pulled_phase(box: Box, discovery):
+    box.flew(9, "174625", "17:48:20.0", attempts=5, successes=1)
+    _raw(box, "2026-12-08T17:58:39.462000000Z", "PAUSE: holding at the session boundary")
+    _pulled(box, 40)
+    text = robot_view.now_screen("bam-arm", now=T_NOW, status=None, discovery=discovery, specs=box.specs)
+    assert "did not answer" in _fact(text, "Box")
+    phase = _fact(text, "Phase")
+    assert "PAUSE: holding at the session boundary" in phase and "pulled arm log" in phase and "STALE" in phase
+    assert "unknown: the status page did not answer" in _fact(text, "Why")
+    assert "unknown: the status page did not answer" in _fact(text, "Setup")
+    assert "session 9" in _fact(text, "Session") and "pulled copy" in _fact(text, "Session")
+    assert "unknown: the status page did not answer" in _fact(text, "Boards")
+
+
+def test_now_never_fills_in_a_fact_the_box_did_not_report(box: Box, status, discovery):
+    del status["arm"]["belt"], status["recorder"]["boards_live"]
+    status["arm"]["why"] = ""
+    status["recorder"]["live"].pop("session")
+    text = robot_view.now_screen("bam-arm", now=T_NOW, status=status, discovery=discovery, specs=box.specs)
+    assert "belt: not reported by the box" in _fact(text, "Setup") and "program bt" in _fact(text, "Setup")
+    assert "not stated by the box" in _fact(text, "Why")
+    assert "not reported by the box" in _fact(text, "Boards") and "7 of 7" not in _fact(text, "Boards")
+    assert "no session pulled" in _fact(text, "Session")
+    assert "no release line" in _fact(text, "Release")
+
+
+def test_now_last_ten_minutes_counts_sessions_attempts_held_and_the_top_reasons(box: Box, status, discovery):
+    look = "[repick look] NOTHING ADMISSIBLE: 3 planned, 0 refused before planning; #325 at (-0.494, -0.147): CLUTTER_NOT_AN_ITEM: its object is no item\n"
+    box.flew(3, "162204", "16:23:56.0", attempts=4, successes=4, cycles=(("16:23:00", "success"),) * 4)  # an hour ago: outside the window
+    # T_NOW is 18:04:48Z: the window opens at 17:54:48Z
+    box.flew(7, "175500", "17:58:10.0", rc="rc 1", attempts=3, successes=1, failure="claw/closed on air", log=look * 3,
+             cycles=(("17:56:00", "missed"), ("17:57:00", "success"), ("17:57:30", "missed")))
+    box.planned_nothing(8, "17:58:19.0", "17:59:20.0")
+    box.planned_nothing(9, "18:00:00.0", "18:00:50.0")
+    box.planned_nothing(1, "18:01:00.0", "18:01:20.0", LOOK_REFUSED)
+    _pulled(box, 40)
+    text = robot_view.now_screen("bam-arm", now=T_NOW, status=status, discovery=discovery, specs=box.specs)
+    assert "4 sessions, 3 attempts, 1 held" in _fact(text, "Last 10 min")
+    block = text.split("Last 10 min", 1)[1].split("HEALTH", 1)[0]
+    reasons = re.findall(r"(\d+) x (.+?)  \[([A-Z0-9_]+)\]", block)
+    # the oracle, by hand: 3 refused looks, 2 failed attempts, 2 planning ends without a pulled log, 1 refused look-at-planning;
+    # the top three, ties by code
+    assert [(int(count), code) for count, _words, code in reasons] == [(3, "CLUTTER_NOT_AN_ITEM"), (2, "CLAW_CLOSED_ON_AIR"), (2, "PLAN_LOG_NOT_PULLED")]
+    assert reasons[0][1] == "the blob is not an item (too few cells)"  # plain words first, the code id in brackets
+
+
+def test_now_is_a_command(box: Box, status, discovery, monkeypatch, capsys):
+    args = robot_view._parser().parse_args(["bam-arm", "--now"])
+    assert args.now and not args.today
+    with pytest.raises(SystemExit):
+        robot_view._parser().parse_args(["bam-arm", "--now", "--today"])
+    seen = {}
+    monkeypatch.setattr(robot_view, "now_screen", lambda robot, **kwargs: seen.setdefault("robot", robot) and "the screen")
+    assert robot_view.main(["bam-arm", "--now"]) == 0 and seen["robot"] == "bam-arm"
+    assert "the screen" in capsys.readouterr().out

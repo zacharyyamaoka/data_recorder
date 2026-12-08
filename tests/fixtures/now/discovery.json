@@ -1,0 +1,121 @@
+{
+ "schema": "rerun-discovery/1",
+ "updated": 1796753086.9352884,
+ "recording_id": "fixture",
+ "devices": [
+  {
+   "key": "moteus:0607623A/can:11",
+   "label": "CAN 11",
+   "entity_root": "/devices/can_11",
+   "live": true,
+   "source": "box cell-3lf70284 (ssh 192.168.1.67)",
+   "last_t": 1796753086.8752885
+  },
+  {
+   "key": "moteus:0607623A/can:12",
+   "label": "CAN 12",
+   "entity_root": "/devices/can_12",
+   "live": true,
+   "source": "box cell-3lf70284 (ssh 192.168.1.67)",
+   "last_t": 1796753086.8752885
+  },
+  {
+   "key": "moteus:0607623A/can:13",
+   "label": "CAN 13 (five-bar)",
+   "entity_root": "/devices/can_13",
+   "live": true,
+   "source": "box cell-3lf70284 (ssh 192.168.1.67)",
+   "last_t": 1796753086.8752885
+  },
+  {
+   "key": "moteus:0607623A/can:14",
+   "label": "wrist W1 \u00b7 revolute_11 (CAN 14)",
+   "entity_root": "/devices/can_14",
+   "live": true,
+   "source": "box cell-3lf70284 (ssh 192.168.1.67)",
+   "last_t": 1796753086.8752885
+  },
+  {
+   "key": "moteus:0607623A/can:15",
+   "label": "wrist W2 \u00b7 revolute_14 (CAN 15)",
+   "entity_root": "/devices/can_15",
+   "live": true,
+   "source": "box cell-3lf70284 (ssh 192.168.1.67)",
+   "last_t": 1796753086.8752885
+  },
+  {
+   "key": "moteus:0607623A/can:16",
+   "label": "wrist W3 \u00b7 revolute_17 (CAN 16)",
+   "entity_root": "/devices/can_16",
+   "live": true,
+   "source": "box cell-3lf70284 (ssh 192.168.1.67)",
+   "last_t": 1796753086.8752885
+  },
+  {
+   "key": "moteus:0607623A/can:17",
+   "label": "claw \u00b7 revolute_5 (CAN 17)",
+   "entity_root": "/devices/can_17",
+   "live": true,
+   "source": "box cell-3lf70284 (ssh 192.168.1.67)",
+   "last_t": 1796753086.8752885
+  },
+  {
+   "key": "usb:8086:0b07:042222070792",
+   "label": "RealSense D435 overhead",
+   "entity_root": "/devices/overhead_d435",
+   "live": false,
+   "source": null,
+   "last_t": null
+  },
+  {
+   "key": "usb:8086:0b07:044322072026",
+   "label": "RealSense D435 side",
+   "entity_root": "/devices/side_d435",
+   "live": false,
+   "source": null,
+   "last_t": null
+  },
+  {
+   "key": "usb:8086:0b5b:218622274411",
+   "label": "RealSense D405",
+   "entity_root": "/devices/wrist_d405",
+   "live": false,
+   "source": null,
+   "last_t": null
+  },
+  {
+   "key": "usb:3564:fef4@1-2",
+   "label": "OBSBOT Tiny 4K",
+   "entity_root": "/devices/obsbot",
+   "live": true,
+   "source": null,
+   "last_t": 1796753086.8752885
+  }
+ ],
+ "links": [
+  {
+   "name": "box cell-3lf70284",
+   "host": "192.168.1.67",
+   "state": "live",
+   "joints_age_s": 0.1,
+   "line_age_s": 0.1,
+   "box_clock_skew_s": 0.029,
+   "devices": [
+    "can_11",
+    "can_12",
+    "can_13",
+    "can_14",
+    "can_15",
+    "can_16",
+    "can_17"
+   ],
+   "last_error": "",
+   "connects": 1,
+   "homed": 5,
+   "missing": 0,
+   "malformed": 0,
+   "timeouts": 0,
+   "errors": 0
+  }
+ ]
+}
