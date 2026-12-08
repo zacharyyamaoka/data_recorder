@@ -385,6 +385,24 @@ def client_publish_options(on_client_message: Any) -> dict[str, Any]:
             "server_listener": ClientMessages(on_client_message)}
 
 
+def schema_in_the_run_file(tree: Any) -> tuple[str, str] | None:
+    """(schema name, JSON schema text) the run's MCAP registers for the message `tree`, or None when the live message is
+    not the file's (a bare number or list is sent live wrapped as {"value": ...}).
+
+    WHY one helper: Foxglove picks panels and layouts by schema NAME, so a live topic must be advertised under the name
+    its file carries: a well-known type (foxglove.Log, data_recorder/Event) with its full schema, a robot_msgs message
+    (`/servo/state`) as "control/ServoState", exactly what runs._Shard.add writes. Without it the SDK invented a name
+    ("schema-f5wrpOiP") and a layout made on the live sim did not match the same run opened from disk.
+    """
+    from data_recorder.runs import KNOWN_SCHEMAS, _type_name
+
+    if not isinstance(tree, Mapping):
+        return None
+    name = _type_name(tree)
+    known = KNOWN_SCHEMAS.get(name)
+    return name, json.dumps(known if known else {"title": name, "type": "object"})
+
+
 class FoxgloveLive(LiveSink):
     """A Foxglove WebSocket server on loopback (port 8765, the next free one if taken), one JSON channel per topic.
 
@@ -415,14 +433,12 @@ class FoxgloveLive(LiveSink):
         self.url = f"{websocket_url} (Foxglove: Open connection > Foxglove WebSocket, or {open_in_foxglove(websocket_url)})"
 
     def log(self, topic: str, seconds: float, tree: Any, value: Any) -> None:
-        from data_recorder.runs import KNOWN_SCHEMAS, dumps_json
+        from data_recorder.runs import dumps_json
 
         if topic not in self._channels:
-            # WHY the run's schema: a well-known type (foxglove.Log on /log, data_recorder/Event on /events) is published
-            # under the same schema name and JSON schema the run's MCAP carries, so one layout reads live and history.
-            known = KNOWN_SCHEMAS.get(str(tree.get("_type"))) if isinstance(tree, Mapping) else None
-            schema = (self._foxglove.Schema(name=known["title"], encoding="jsonschema", data=json.dumps(known).encode())
-                      if known else None)
+            named = schema_in_the_run_file(tree)
+            schema = (self._foxglove.Schema(name=named[0], encoding="jsonschema", data=named[1].encode())
+                      if named else None)
             self._channels[topic] = self._foxglove.Channel(topic, schema=schema, message_encoding="json", context=self._context)
         payload = tree if isinstance(tree, Mapping) else {"value": tree}
         self._channels[topic].log(dumps_json(payload).encode(), log_time=int(round(seconds * 1e9)))
