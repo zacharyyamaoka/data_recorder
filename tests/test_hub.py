@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import pytest
 
 from data_recorder import cli, hub
-from data_recorder.catalog import Moment
+from data_recorder.catalog import Item, Moment
 
 KEY = "fox_sk_test_not_a_real_key"
 
@@ -408,3 +408,88 @@ def test_plan_takes_a_one_frame_low_tier_chunk_as_low_tier(tmp_path):
     assert [(s.recording.key, s.reason) for s in plan.skipped] == [
         (stream.key, "low-tier camera, no event near"), (burst.key, "low-tier camera, no event near"),
         (raw.key, "raw camera at full rate")]
+
+
+# ---------------------------------------------------------------- an event's key: what it IS, never how it reads
+
+
+def test_an_events_key_survives_a_change_of_wording():
+    """Wave 1 of 2026-12-08 reworded moments and filled their code and args; the old key hashed the display text, so
+    every such change would have posted the device's whole event history a second time."""
+    coded = Moment("bam-arm", 1796673478.790874, "[pick.attempt] box_recorder: pick 3 ok (n=3)", "INFO", None, "events.jsonl",
+                   "pick.attempt", {"n": 3}, "box_recorder", "pick 3 ok")
+    key = hub.event_of(coded, "bam-arm").key
+    reworded = dataclasses.replace(coded, text="[pick.attempt] box_recorder: attempt 3 succeeded", said="attempt 3 succeeded",
+                                   level="WARN", args={"attempt": 3, "outcome": "ok"}, ref="events.1.jsonl")  # and the file rolled
+    assert hub.event_of(reworded, "bam-arm").key == key
+    assert hub.event_of(dataclasses.replace(coded, code="pick.refusal"), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(coded, source="box:cell-3lf70284"), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(coded, t=coded.t + 1.0), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(coded, robot="sim:bam_fb_v2"), "bam-arm").key != key
+    # a run's own event has no code: its run, its name (the word before the colon) and its time
+    grasp = Moment("bam-arm", 120.5, "grasp: ok", "INFO", 121.0, "20261208T063051Z-pick-a1b2")
+    key = hub.event_of(grasp, "bam-arm").key
+    assert hub.event_of(dataclasses.replace(grasp, text="grasp: succeeded, force_n=12"), "bam-arm").key == key
+    assert hub.event_of(dataclasses.replace(grasp, text="place: ok"), "bam-arm").key != key
+    assert hub.event_of(dataclasses.replace(grasp, ref="20261208T073052Z-pick-c3d4"), "bam-arm").key != key
+
+
+BOX_DUMP = Item("bam-arm", "dump", "dump_153904_arm-stopped-arm-phase-box-recorder", 1796744043.7, 1796744344.74,
+                "arm stopped: arm.phase box_recorder",
+                Path("/archive/minipc/dumps/2026-12-08/dump_153904_arm-stopped-arm-phase-box-recorder.rrd"), "minipc", {"fault": True})
+WORKSTATION_COPY = Item("bam-arm", "dump", "dump_083910_box-dump-box-dump-box-cell-3lf70284", 1796744050.8, 1796744350.7,
+                        "box dump: box.dump box:cell-3lf70284",
+                        Path("/archive/recorder/dumps/2026-12-08/dump_083910_box-dump-box-dump-box-cell-3lf70284.rrd"), "workstation",
+                        {"fault": True, "box_dump": BOX_DUMP.id})
+
+
+def test_a_dumps_key_is_the_dump_not_its_label_or_the_time_it_is_shown_at():
+    """One dump is one event whether only the workstation's copy of the box's ring is here yet (labelled, timed at the
+    copy's end) or the box's own file too (another label, the box's write time), and whatever the label says."""
+    copy_only = Moment("bam-arm", WORKSTATION_COPY.end, "dump: box dump: box.dump box:cell-3lf70284", "ERROR", None, WORKSTATION_COPY.id)
+    (alone,) = hub.events_of([copy_only], "bam-arm", [WORKSTATION_COPY])
+    paired = Moment("bam-arm", BOX_DUMP.end, "dump: arm stopped: arm.phase box_recorder (box ring + workstation ring)", "INFO", None,
+                    BOX_DUMP.id)
+    (together,) = hub.events_of([paired], "bam-arm", [BOX_DUMP, WORKSTATION_COPY])
+    assert alone.key == together.key
+    assert together.metadata["kind"] == "dump" and together.metadata["dump"] == "2026-12-08/" + BOX_DUMP.id
+    # the file name carries no date: the same name a day later is another dump
+    tomorrow = dataclasses.replace(BOX_DUMP, start=BOX_DUMP.start + 86400, end=BOX_DUMP.end + 86400)
+    (later,) = hub.events_of([dataclasses.replace(paired, t=tomorrow.end)], "bam-arm", [BOX_DUMP, tomorrow])
+    assert later.key != together.key and later.metadata["dump"] == "2026-12-09/" + BOX_DUMP.id
+    # a dump is worth its surroundings however its label reads, and its sound too
+    relabelled = dataclasses.replace(paired, text="ring kept: operator pause")
+    (event,) = hub.events_of([relabelled], "bam-arm", [BOX_DUMP])
+    assert event.key == together.key and hub.worth_full_rate(event) and hub.worth_raw_audio(event)
+
+
+def test_events_in_one_millisecond_keep_separate_keys_that_do_not_move():
+    burst = [Moment("bam-arm", 100.0001 + index * 1e-5, f"[pick.refusal] planner: target {index}", "INFO", None, "events.jsonl",
+                    "pick.refusal", {"target": index}, "planner", f"target {index}") for index in range(3)]
+    keys = [event.key for event in hub.events_of(burst, "bam-arm")]
+    assert len(set(keys)) == 3
+    assert [event.key for event in hub.events_of(burst, "bam-arm")] == keys
+    assert keys[0] == hub.event_of(burst[0], "bam-arm").key  # the first keeps the plain key
+    assert [event.key for event in hub.events_of(burst[:2], "bam-arm")] == keys[:2]  # one more row never renames the others
+
+
+def test_hub_events_reads_the_catalog_once_and_knows_its_dumps(monkeypatch):
+    from data_recorder import catalog
+
+    paired = Moment("bam-arm", BOX_DUMP.end, "dump: arm stopped", "INFO", None, BOX_DUMP.id)
+    timelines = []
+    monkeypatch.setattr(catalog, "timeline", lambda robot, since, until: timelines.append(robot) or [BOX_DUMP, WORKSTATION_COPY])
+    monkeypatch.setattr(catalog, "events", lambda robot, since, until, items=None: [paired] if items else [])
+    (event,) = hub.hub_events("bam-arm", 0.0, 2e9)
+    assert event.device == "bam-arm" and event.metadata["kind"] == "dump" and timelines == ["bam-arm"]
+
+
+def test_full_rate_is_for_picks_faults_warnings_and_dumps_not_for_bookkeeping():
+    def worth(code: str, level: str = "INFO") -> bool:
+        return hub.worth_full_rate(_event(10.0, code=code, level=level, text=f"[{code}] something"))
+
+    assert worth("pick.attempt") and worth("pick.attempts") and worth("fault.can_12") and worth("pick.trip_recovery", "ERROR")
+    # a warning or worse is worth it whatever its code: a bad session end, nothing to pick, a jittery loop
+    assert worth("session.end", "WARN") and worth("look.nothing_admissible", "WARN") and worth("control.jitter", "ERROR")
+    # bookkeeping is not: a session opening or ending well, the arm changing phase, a routine reading
+    assert not worth("session.start") and not worth("session.end") and not worth("arm.phase") and not worth("control.jitter")
