@@ -368,3 +368,21 @@ def test_plan_sends_sim_runs_whole_but_never_their_raw_camera(tmp_path):
     plan = hub.plan_uploads([chunk, camera], [])
     assert [(u.recording.key, u.reason) for u in plan.uploads] == [(chunk.key, "sim run")]
     assert [s.reason for s in plan.skipped] == ["raw camera at full rate"]
+
+
+def test_plan_takes_a_one_frame_low_tier_chunk_as_low_tier(tmp_path):
+    """The always-on low tier's camera glance (one frame a minute) lands alone in a zero-length chunk; it is the low tier,
+    not raw camera. Measured 2026-12-08: 80 of 80 such chunks in two days were skipped 'low-tier camera, no event near'."""
+    glance = _recording(tmp_path, "glance", 1000.0, 1000.0, tier="low", size=298_567, topics={"/devices/obsbot/image/real": 1})
+    plan = hub.plan_uploads([glance], [])
+    assert [(u.recording.key, u.reason) for u in plan.uploads] == [(glance.key, "low tier")] and not plan.skipped
+    # still guarded: a "low" chunk that streams pictures (6 MB in its minute = 100 kB/s) goes up only near an event,
+    # and the same bytes at full tier never do
+    stream = _recording(tmp_path, "stream", 2000.0, 2060.0, tier="low", size=6_000_000, topics={"/devices/obsbot/image/real": 120})
+    burst = _recording(tmp_path, "burst", 3000.0, 3000.0, tier="low", size=6_000_000, topics={"/devices/obsbot/image/real": 1})
+    raw = _recording(tmp_path, "raw", 4000.0, 4000.0, size=298_567, topics={"/devices/obsbot/image/real": 1})
+    plan = hub.plan_uploads([stream, burst, raw], [])
+    assert not plan.uploads
+    assert [(s.recording.key, s.reason) for s in plan.skipped] == [
+        (stream.key, "low-tier camera, no event near"), (burst.key, "low-tier camera, no event near"),
+        (raw.key, "raw camera at full rate")]
