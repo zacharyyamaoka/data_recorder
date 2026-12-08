@@ -305,6 +305,23 @@ def test_a_pulled_session_folder_replaces_a_lone_relay_too(tmp_path: Path):
     assert [m.ref for m in coded(moments, "session.end")] == [FOLDER]
 
 
+def test_a_relayed_end_that_names_no_folder_is_still_the_end_of_the_pulled_session(tmp_path: Path):
+    """Real, 2026-12-08 09:23:56: "session 13: rc 1, never flew (REFUSED ...)" has no folder in the heartbeat, so the relay
+    cannot name one; the box's own row can, and the folder was pulled."""
+    relayed = [{"wall": T0 + 91.5, "code": "session.end", "level": "WARN", "source": RELAY, "text": "session 4 ended rc 1",
+                "args": {"session": "4", "rc": "1"}}]
+    own = [{"wall": T0 + 91.9, "code": "session.end", "source": "box_recorder", "text": "session 4 ended rc 1: 0 attempts, 0 successes",
+            "args": {"n": "4", "rc": "1", "attempts": "0", "successes": "0", "run": FOLDER}}]
+    both = two_recorders(tmp_path / "both", relayed, own)
+    assert [m.source for m in coded(catalog.events("arm", T0, T0 + 200, items=[], specs=(both,)), "session.end")] == ["box_recorder"]
+    for spec in (both, two_recorders(tmp_path / "box_down", relayed, None)):
+        ends = coded(catalog.events("arm", T0, T0 + 200, items=[session_item(T0, T0 + 91)], specs=(spec,)), "session.end")
+        assert [(m.t, m.ref) for m in ends] == [(T0 + 91, FOLDER)]
+    # another session 4, hours from the pulled one: its relayed end is not that folder's
+    late = two_recorders(tmp_path / "late", [{**relayed[0], "wall": T0 + 9000}], None)
+    assert len(coded(catalog.events("arm", T0, T0 + 9999, items=[session_item(T0, T0 + 91)], specs=(late,)), "session.end")) == 2
+
+
 # ---------------------------------------------------------------- a box dump: one entry, labelled with why, real faults apart
 
 
