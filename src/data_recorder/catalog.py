@@ -634,10 +634,11 @@ def drop_relayed(moments: Sequence[Moment], items: Sequence[Item] = ()) -> list[
        logged the same one; the box's row is kept (it has the level, the why, rc, attempts). Each box row stands in for at
        most one relay, and a relay with no twin stays (the box recorder was down, or sampled past a short phase).
            arm.phase      relay text == box args.phase, the box row 0..3 s around it
-           session.end    relay args.folder == box args.run; with no folder: same number, same rc, within 3 s
+           session.end    relay args.folder == box args.run; a relay with no folder: same number, same rc, within 3 s
            session.start  relay args.session == box args.n, the box row after it and before the relay's next session.start
     2. A pulled session folder (a `session` item) is the one record of its own start and end: a coded session.start /
-       session.end that names the folder is dropped, and so is a relayed start with the same number at the folder's start.
+       session.end that names the folder is dropped, and so is a relayed start / folder-less end with the same number
+       stamped at the folder's own start / end.
     """
     box_rows: dict[str, list[Moment]] = {code: [] for code in RELAYED_CODES}
     relays: dict[str, list[Moment]] = {code: [] for code in RELAYED_CODES}
@@ -663,7 +664,7 @@ def drop_relayed(moments: Sequence[Moment], items: Sequence[Item] = ()) -> list[
             pair(relay, (row for row in box_rows["session.end"] if str(row.args.get("run") or "") == folder))
         else:
             pair(relay, (row for row in box_rows["session.end"]
-                         if abs(row.t - relay.t) <= TWIN_WINDOW_S and not row.args.get("run")
+                         if abs(row.t - relay.t) <= TWIN_WINDOW_S
                          and str(row.args.get("n")) == str(relay.args.get("session")) and str(row.args.get("rc")) == str(relay.args.get("rc"))))
     starts = sorted(relays["session.start"], key=lambda m: m.t)
     for index, relay in enumerate(starts):
@@ -676,10 +677,14 @@ def drop_relayed(moments: Sequence[Moment], items: Sequence[Item] = ()) -> list[
         for moment in (*box_rows[code], *relays[code]):
             if str(moment.args.get("run") or moment.args.get("folder") or "") in sessions:
                 dropped.add(id(moment))
-    for relay in relays["session.start"]:
-        if any(str(item.extra.get("number")) == str(relay.args.get("session")) and abs(item.start - relay.t) <= TWIN_WINDOW_S
-               for item in sessions.values()):
-            dropped.add(id(relay))
+    # a relay that cannot name the folder (a start never can; an end like "rc 1, never flew" does not): same number, and
+    # stamped at the folder's own start / end (0.1-0.9 s apart over the 19 sessions of 2026-12-08)
+    for code, edge in (("session.start", "start"), ("session.end", "end")):
+        for relay in relays[code]:
+            if not relay.args.get("folder") and any(
+                    str(item.extra.get("number")) == str(relay.args.get("session"))
+                    and abs(getattr(item, edge) - relay.t) <= TWIN_WINDOW_S for item in sessions.values()):
+                dropped.add(id(relay))
     return [moment for moment in moments if id(moment) not in dropped]
 
 
