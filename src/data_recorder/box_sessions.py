@@ -98,10 +98,18 @@ REASON_WORDS = {
     "LOOK_REFUSED": "the look itself was refused",
     "LOOK_REFUSED_BELT": "the look itself was refused (belt check)",
     "PLAN_LOG_NOT_PULLED": "reason not read: its plan log is not pulled yet",
+    "PLAN_LOG_BEFORE_PULL_WINDOW": "reason not read: its plan log is not pulled (older than the pull window)",
     "NO_REASON_STATED": "the box stated no reason (its plan log has none)",
+    # attempt failures (summary.json's `failures.details`, coded by `attempt_failures`). Every value the pulled sessions
+    # carried by 2026-12-08 has a phrase here; one that appears later is printed as the box wrote it (`failure_words`).
+    "DROPPED_DURING_THE_LIFT_NO_HOLD": "the claw was empty after the lift (nothing held)",
+    "PLANT_TRIP": "a safety trip stopped the arm mid-move (plant trip: a drive off its command, or a collision)",
+    "NONE": "a grasp failed and the box named no cause",
+    "FIRSTGRASPSTOPPED_AT_FIRST_GRASP": "the first grasp was stopped before it finished (its next move could not be planned)",
 }
 # 4 (2026-12-08): any candidate number, the excluded-after / J1 / clutter codes, every look counted, rc lines with words
-CACHE_SCHEMA = 4
+# 5 (2026-12-08): each attempt failure's own words (`failure_said`)
+CACHE_SCHEMA = 5
 FAILURE = re.compile(r" - (?P<words>[^(]+?)\s*(\(|$)")  # "grasp: full close: the claw stopped at 7.0 mm - claw/closed on air (jaw ..."
 
 
@@ -136,6 +144,7 @@ class Session:
     has_timelines: bool
     failures: Mapping[str, int] = dataclasses.field(default_factory=dict)  # attempt failure code -> attempts (summary.json)
     end_note: str | None = None  # the rc line's own words, whole ("never flew (REFUSED: --session-stop-file: ...)")
+    failure_said: Mapping[str, str] = dataclasses.field(default_factory=dict)  # attempt failure code -> the box's words for it
 
     @property
     def reason(self) -> str | None:
@@ -399,6 +408,24 @@ def attempt_failures(summary: Mapping[str, Any]) -> dict[str, int]:
     """summary.json's failure details that are attempts (not the `no item` looks), as codes: `... - claw/closed on air (jaw
     ...)` -> CLAW_CLOSED_ON_AIR."""
     out: dict[str, int] = {}
+    for code, _said, count in _failure_rows(summary):
+        out[code] = out.get(code, 0) + count
+    return out
+
+
+def attempt_failure_said(summary: Mapping[str, Any]) -> dict[str, str]:
+    """Each attempt failure code -> the box's own words it was coded from (the first seen): `dropped during the lift (no
+    hold)` for DROPPED_DURING_THE_LIFT_NO_HOLD. WHY kept: the code is those words upper-cased with the punctuation gone,
+    so a failure nobody has worded yet can only be printed truthfully from the words themselves."""
+    out: dict[str, str] = {}
+    for code, said, _count in _failure_rows(summary):
+        out.setdefault(code, said)
+    return out
+
+
+def _failure_rows(summary: Mapping[str, Any]) -> list[tuple[str, str, int]]:
+    """(code, the box's words, attempts) per summary.json failure detail that is an attempt (not a `no item` look)."""
+    rows = []
     details = ((summary.get("failures") or {}).get("details") or {}) if isinstance(summary, Mapping) else {}
     for text, count in details.items():
         if str(text).endswith("no item"):
@@ -406,8 +433,8 @@ def attempt_failures(summary: Mapping[str, Any]) -> dict[str, int]:
         match = FAILURE.search(str(text))
         words = match.group("words") if match else str(text).split(":")[-1]
         code = re.sub(r"[^A-Z0-9]+", "_", words.upper()).strip("_")[:40] or "OTHER"
-        out[code] = out.get(code, 0) + int(count or 0)
-    return out
+        rows.append((code, words.strip(), int(count or 0)))
+    return rows
 
 
 def summarise(folder: Path, phases: Mapping[str, list[Phase]] | None = None) -> Session | None:
@@ -441,7 +468,7 @@ def summarise(folder: Path, phases: Mapping[str, list[Phase]] | None = None) -> 
                    int(summary["successes"]) if summary.get("successes") is not None else None,
                    summary.get("result"), looks, dict(reasons), sum(reasons.values()),
                    (folder / "j1.npz").exists() or (folder / "timeline.npz").exists(), attempt_failures(summary),
-                   ended[-1].note if ended else None)
+                   ended[-1].note if ended else None, attempt_failure_said(summary))
 
 
 def phases_by_folder(phases: Iterable[Phase]) -> dict[str, list[Phase]]:
@@ -529,8 +556,9 @@ def plan_log_reason(lines: Iterable[str]) -> str:
 def planning_ends(dest: Path | str, phases: Iterable[Phase] | None = None) -> list[PlanningEnd]:
     """The sessions that ended "nothing admissible to plan", oldest first, each with the reason the box gave: the line's
     own "look refused (<check>)", else its plan log's (`dest/runs/<plan log>`, pulled by box_pull), else that the log is
-    not pulled yet."""
+    not pulled yet - or, for a log stamped before the pull's floor, that it is older than the pull window."""
     dest = Path(dest)
+    floor = pull_floor(dest)
     out = []
     for start in session_starts(read_arm_log(dest / "arm_log") if phases is None else phases):
         if start.ended != "nothing_to_plan" or start.last is None:
@@ -544,11 +572,25 @@ def planning_ends(dest: Path | str, phases: Iterable[Phase] | None = None) -> li
             try:
                 reason = plan_log_reason((dest / "runs" / line.plan_log).read_text(errors="replace").splitlines())
             except OSError:
-                reason = "PLAN_LOG_NOT_PULLED"
+                # WHY two codes: the pull never asks for a log stamped before its floor, so "yet" would promise a file
+                # that will not come; inside the window (or with no floor known) it may still arrive
+                stamp = re.search(r"_plan_(\d{8}T\d{6}Z)\.log$", line.plan_log)  # the pull compares the name's stamp
+                made = stamp_time(stamp.group(1)) if stamp else start.t
+                reason = "PLAN_LOG_BEFORE_PULL_WINDOW" if floor is not None and made < floor else "PLAN_LOG_NOT_PULLED"
         else:
             reason = "NO_REASON_STATED"
         out.append(PlanningEnd(start.t, line.t, start.number, reason, line.text, line.plan_log))
     return out
+
+
+def pull_floor(dest: Path | str) -> float | None:
+    """How far back box_pull fetches into `dest` (its state file's `since`, epoch seconds): it asks for no session and no
+    plan log stamped before this. None when the folder has no pull state (the floor is then not known, never assumed)."""
+    try:
+        since = json.loads((Path(dest) / ".box_pull_state.json").read_text()).get("since")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) else None
 
 
 def sessions(dest: Path | str, cache: Path | None = None) -> list[Session]:
@@ -624,6 +666,15 @@ def reason_words(code: str) -> str:
     return code.replace("_", " ").lower()
 
 
+def failure_words(code: str, said: str | None = None) -> str:
+    """An attempt failure in plain words: the phrase written for its code, else the box's own words for it, whole (`said`,
+    from `Session.failure_said`), else the code itself. Never the code spelled out in lower case: that drops the box's
+    punctuation ("dropped during the lift no hold") and reads like a sentence nobody wrote."""
+    if code in REASON_WORDS:
+        return REASON_WORDS[code]
+    return said or code
+
+
 def session_moments(session: Session) -> list[dict[str, Any]]:
     """The session's outcome as moments (`t`, `text`, `level`, `code`, `args`): plain words first, the code in brackets.
 
@@ -642,7 +693,8 @@ def session_moments(session: Session) -> list[dict[str, Any]]:
                     "text": f"nothing it could pick in {session.nothing_admissible} of {session.looks} looks, mostly "
                             f"{reason_words(reason)} [pick.nothing_admissible: {reason}]"})
     if session.attempts is not None:
-        why = "".join(f"; {count} x {reason_words(code)}" for code, count in sorted(session.failures.items(), key=lambda kv: -kv[1]))
+        why = "".join(f"; {count} x {failure_words(code, session.failure_said.get(code))}"
+                      for code, count in sorted(session.failures.items(), key=lambda kv: -kv[1]))
         out.append({"t": session.end, "code": "pick.attempts", "level": "INFO" if session.successes else "WARN",
                     "args": {"attempts": session.attempts, "successes": session.successes, "failures": dict(session.failures)},
                     "text": f"{session.attempts} attempts, {session.successes or 0} picked{why} [pick.attempts]"})

@@ -215,6 +215,17 @@ def test_refusals_in_plain_words():
     assert "[IK]" in mind_state.refusal_in_words("NOTHING ADMISSIBLE: #4 at (-0.03, -0.02): no yaw / family solves: 74.6 deg")
 
 
+def test_a_refusal_nobody_worded_is_cut_with_an_ellipsis_never_silently():
+    # verbatim shape (2026-12-08): a wording with no code of ours, longer than the card's line
+    long = ("NOTHING ADMISSIBLE: 2 planned, 0 refused before planning; #7 at (-0.212, -0.118): the cycle bound in the walk: 9.1 s over 8.0 s; "
+            "#8 at (-0.230, -0.101): excluded after 2 refusals / stops / overruns there (clutter.ITEM_7)")
+    said = mind_state.refusal_in_words(long)
+    shown = said.removeprefix("nothing admissible: ")
+    assert shown.endswith("…") and long.startswith(shown[:-1]) and len(shown) <= mind_state.REFUSAL_SHOWN + 1
+    short = "NOTHING ADMISSIBLE: 1 planned; #1 at (0.0, 0.0): a new wording"
+    assert mind_state.refusal_in_words(short) == f"nothing admissible: {short}"  # one that fits is whole, with no ellipsis
+
+
 def test_record_walls_use_the_records_own_clock():
     records = [json.loads(line) for line in (V1_FOLDER / "attempts.jsonl").read_text().splitlines()]
     walls = mind_state.record_walls(records, mind_state.folder_start(V1_FOLDER.name))
@@ -606,8 +617,12 @@ def test_tracking_rows_read_each_move_of_a_finished_cycle():
     # cycles of this session, 1796751777.238; wall_start - plant_t_start_s wanders by seconds)
     assert {round(o.record["wall_end"] - o.record["plant_t_end_s"], 2) for o in observations if "legs" in o.record} == {1796751777.24}
     hover_end = record["wall_end"] - (record["plant_t_end_s"] - record["legs"][0]["t1"])
-    assert first_cycle[("park->hover", "max_mm")].wall == pytest.approx(hover_end)
-    assert record["wall_start"] < hover_end < first_cycle[("lift->park", "max_mm")].wall <= record["wall_end"]
+    # WHY abs: the default tolerance is relative (1e-6 of a unix time is +-1800 s), which passed with every move stamped
+    # at the cycle's end; and the order is checked row against row, not against the test's own arithmetic
+    hover, lift_park = first_cycle[("park->hover", "max_mm")], first_cycle[("lift->park", "max_mm")]
+    assert hover.wall == pytest.approx(hover_end, abs=1e-3)
+    assert record["wall_start"] < hover.wall < lift_park.wall <= record["wall_end"]
+    assert record["wall_end"] - hover.wall > 1.0  # the hover ended seconds before the cycle did
     looks = [row for row in rows if row.move == "look" and row.quantity == "j1_deg"]
     assert len(looks) == 13 and looks[0].value == pytest.approx(0.32307795029709113)  # the 13 j1_tracking lines
 
@@ -748,10 +763,27 @@ def test_a_look_frame_that_is_old_torn_or_refused_is_never_shown_as_live(tmp_pat
     feed.handle_line("L look_0003.jpg")
     assert feed.deliver_look() is False and not target.exists()
     assert "HTTP 404" in feed.state.look_note and "look_0003.jpg" in feed.state.look_note
+    assert "a file it does not serve" in feed.state.look_note
     # WHY no second ask straight away: each refused GET bumps the box server's `refused` counter
     feed.handle_line("L look_0004.jpg")
     assert feed.deliver_look() is False and answers == []  # the fetcher was not called again
     assert feed.state.stats["looks_written"] == 0
+
+
+def test_a_look_fetch_error_that_is_not_404_says_its_own_code_and_reason(tmp_path: Path, monkeypatch):
+    import urllib.error
+
+    def broken(folder, name):
+        raise urllib.error.HTTPError("http://box:8077/files/runs/x/looks/look_0001.jpg", 503, "Service Unavailable", None, None)
+
+    feed = look_feed(tmp_path, monkeypatch, broken)
+    feed.handle_line("F pick_loop_full_arm_repick_real_20261208T174137Z")
+    feed.handle_line(f"K {time.time()}")
+    feed.handle_line("L look_0001.jpg")
+    assert feed.deliver_look() is False
+    note = feed.state.look_note
+    assert "HTTP 503 Service Unavailable" in note and "look_0001.jpg" in note
+    assert "does not serve" not in note  # only a 404 means the file is not served
 
 
 def test_no_look_file_configured_means_no_fetch(tmp_path: Path, monkeypatch):

@@ -489,3 +489,61 @@ def test_pull_brings_plan_logs_as_small_files_and_stops_asking_once_they_settled
     inputs.clear()
     box_pull.pull(dest, box=box_pull.Box("box", runner=spy))
     assert not any(recent in names for _small, names in inputs)
+
+
+# ── wave 2: attempt failures in plain words, and a plan log that will never be pulled ────────────────────────────
+
+# every failure detail the pulled sessions' summary.json carried by 2026-12-08 (2116 session entries; numbers vary, shapes do not):
+# 6160 closed on air, 36 dropped at the lift, 33 plant trips, 3 with no cause named, 1 first-grasp stop
+REAL_FAILURES = [
+    ("grasp: full close: the claw stopped at 10.6 mm - claw/closed on air (jaw 0.002 of the span from its target)", "CLAW_CLOSED_ON_AIR"),
+    ("grasp: dropped during the lift (no hold)", "DROPPED_DURING_THE_LIFT_NO_HOLD"),
+    ("tracking: plant trip", "PLANT_TRIP"),
+    ("grasp: None", "NONE"),
+    ("tracking: FirstGraspStopped at first grasp", "FIRSTGRASPSTOPPED_AT_FIRST_GRASP"),
+]
+
+
+@pytest.mark.parametrize("detail,code", REAL_FAILURES)
+def test_every_attempt_failure_seen_on_the_box_has_plain_words_of_its_own(detail: str, code: str):
+    summary = {"failures": {"details": {detail: 2, "grasp: no item": 5}}}
+    assert box_sessions.attempt_failures(summary) == {code: 2}  # the codes are unchanged; a `no item` look is not an attempt
+    words = box_sessions.failure_words(code, box_sessions.attempt_failure_said(summary).get(code))
+    assert words != code.replace("_", " ").lower() and not words.isupper()  # a phrase somebody wrote, not the code spelled out
+
+
+def test_an_attempt_failure_nobody_worded_is_printed_as_the_box_wrote_it(tmp_path: Path):
+    summary = {"attempts": 3, "successes": 0,
+               "failures": {"details": {"grasp: wedged under the guard (J2 stalled)": 2, "grasp: dropped during the lift (no hold)": 1}}}
+    assert box_sessions.attempt_failure_said(summary) == {"WEDGED_UNDER_THE_GUARD_J2_STALLED": "wedged under the guard (J2 stalled)",
+                                                          "DROPPED_DURING_THE_LIFT_NO_HOLD": "dropped during the lift (no hold)"}
+    assert box_sessions.failure_words("WEDGED_UNDER_THE_GUARD_J2_STALLED", "wedged under the guard (J2 stalled)") == "wedged under the guard (J2 stalled)"
+    assert box_sessions.failure_words("WEDGED_UNDER_THE_GUARD_J2_STALLED") == "WEDGED_UNDER_THE_GUARD_J2_STALLED"  # no words kept: the code, unchanged
+    assert box_sessions.failure_words("DROPPED_DURING_THE_LIFT_NO_HOLD", "dropped during the lift (no hold)") == "the claw was empty after the lift (nothing held)"
+    # the session carries the box's words, through the cache and into its moment
+    name = "pick_loop_full_arm_repick_real_20261208T172831Z"
+    _session_folder(tmp_path, name, summary=summary)
+    session = box_sessions.sessions(tmp_path, cache=tmp_path / "cache")[0]
+    again = box_sessions.sessions(tmp_path, cache=tmp_path / "cache")[0]  # read back from the cache
+    assert session == again and session.failure_said["WEDGED_UNDER_THE_GUARD_J2_STALLED"] == "wedged under the guard (J2 stalled)"
+    tried = next(row for row in box_sessions.session_moments(session) if row["code"] == "pick.attempts")
+    assert "2 x wedged under the guard (J2 stalled)" in tried["text"] and "1 x the claw was empty after the lift (nothing held)" in tried["text"]
+    assert "no hold" not in tried["text"]
+    assert box_sessions.CACHE_SCHEMA >= 5  # schema 4 rows carry no failure_said
+
+
+def test_a_plan_log_older_than_the_pull_window_is_not_called_not_pulled_yet(tmp_path: Path):
+    dest = _planning_dest(tmp_path)
+    # the pull never asks for anything stamped before its floor (box_pull's state `since`): 17:46:00Z here, between the two plan logs
+    (dest / ".box_pull_state.json").write_text(json.dumps({"since": box_sessions.stamp_time("2026-12-08T17:46:00.0Z")}))
+    ends = box_sessions.planning_ends(dest)
+    assert [(end.number, end.reason) for end in ends] == [(1, "LOOK_REFUSED_BELT"), (8, "PLAN_LOG_BEFORE_PULL_WINDOW"), (9, "PLAN_LOG_NOT_PULLED")]
+    assert box_sessions.reason_words("PLAN_LOG_BEFORE_PULL_WINDOW") == "reason not read: its plan log is not pulled (older than the pull window)"
+    assert "yet" in box_sessions.reason_words("PLAN_LOG_NOT_PULLED")  # inside the window it may still arrive
+    # a log that IS here is read whatever its age
+    (dest / "runs" / PLAN_LOG).write_text(PLAN_LOG_REFUSED + "\n")
+    assert [end.reason for end in box_sessions.planning_ends(dest)][1] == "BELT_RESIDUAL"
+    # no pull state at all (a hand-copied folder): the floor is not known, so nothing is claimed about a window
+    (dest / "runs" / PLAN_LOG).unlink()
+    (dest / ".box_pull_state.json").unlink()
+    assert [end.reason for end in box_sessions.planning_ends(dest)][1] == "PLAN_LOG_NOT_PULLED"
