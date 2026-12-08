@@ -13,6 +13,17 @@ Sources per robot (a `RobotSpec`):
     "session", each with its outcome as coded moments (session.start, pick.nothing_admissible, pick.attempts, session.end).
 A run that matches no robot is still catalogued, under `sim:<robot>` (any non-real backend) or its own robot name.
 
+History shows each thing once (2026-12-08). One arm has two recorders, and both keep writing (the workstation's SSH tap feeds
+the live view, the box's own recorder feeds the box's trigger rules), so the read side folds what they both saw:
+  - `events()`: a phase / session start / session end the workstation relayed (source `box:<host>`) is dropped when the box's
+    own recorder logged the same one (`drop_relayed`); the relay stays when the box has no row (its recorder was down). A
+    pulled session folder is the one record of that session's start and end.
+  - a box dump and the ring the workstation kept because of it are two files of one event: the workstation copy is labelled
+    with why the box dumped (from its `box.dump` event), `fold_box_dump_pairs` lists the pair as one entry holding both
+    files, and `events()` gives it one moment. `timeline()` still returns both items: the viewer and the hub load each file.
+  - a dump's `real_fault` tells a fault (a board's fault code, a trip, a coded ERROR) from "the arm stopped" (an operator
+    pause) and "first empty session of a streak"; `last_fault` prefers real ones.
+
 WHY one module and no database (Zach, 2026-12-07, "Find is the biggest gap"): every source already writes a self-describing
 index (index.jsonl, run.json, a timestamped file name); the catalog is a read of those, so nothing can drift. The run scan
 reads only run.json (never stats every chunk the way `runs.catalog()` does: 800 runs on the HDD took minutes) and caches each
@@ -112,6 +123,8 @@ class Moment:
     ref: str = ""  # the item id it comes from
     code: str = ""  # a coded moment's code (session.end, pick.nothing_admissible), "" for plain text
     args: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    source: str = ""  # who emitted a coded event ("box_recorder", "box:<host>" for the workstation's relay), "" otherwise
+    said: str = ""  # a coded event's own words, without the `[code] source:` and `(args)` that `text` wraps around them
 
 
 @dataclasses.dataclass(frozen=True)
@@ -230,6 +243,7 @@ def dump_items(robot: str, source: RecorderSource) -> list[Item]:
     """Every dump in `dumps/index.jsonl` (its `wall` is when the dump was written, after `seconds` of ring); a `dump_*.rrd`
     on disk the index does not name (a copied-in dump) is added from its mtime."""
     items: dict[str, Item] = {}
+    box_dumps = _box_dump_events(source)
     for index in sorted({*source.dir.glob("dumps/index.jsonl"), *source.dir.glob("index.jsonl")}):
         for line in index.read_text().splitlines():
             try:
@@ -245,8 +259,18 @@ def dump_items(robot: str, source: RecorderSource) -> list[Item]:
             # WHY the row's own flag first: since 2026-12-07 a trigger rule over a coded event dumps too ("any coded error:
             # observability.selftest ..."), and the service writes `fault`; older rows only had fault-edge reasons
             fault = bool(row["fault"]) if isinstance(row.get("fault"), bool) else reason.startswith("fault")
-            items[path.name] = Item(robot, "dump", path.stem, wall - seconds, wall, reason, path, source.name,
-                                    {"reason": reason, "fault": fault, "seconds": seconds})
+            extra: dict[str, Any] = {"reason": reason, "fault": fault, "seconds": seconds}
+            label, why = reason, reason
+            if _trigger_codes(reason) == {BOX_DUMP_CODE}:
+                # this recorder kept its ring because the box said it dumped: the box's reason is in that event, not here
+                event = _nearest_before(box_dumps, wall, BOX_DUMP_EVENT_WINDOW_S)
+                why = str((event or {}).get("args", {}).get("reason") or "")
+                if event is not None and why:
+                    label = f"box dump: {why}"
+                    extra |= {"box_reason": why, "box_dump": Path(str(event["args"].get("box_path") or "")).stem,
+                              "box_event_wall": float(event["wall"])}
+            extra["real_fault"] = real_fault(why, fault) if why else None
+            items[path.name] = Item(robot, "dump", path.stem, wall - seconds, wall, label, path, source.name, extra)
     for path in sorted(source.dir.glob("**/dump_*.rrd")):
         if path.name not in items:
             try:
@@ -254,15 +278,60 @@ def dump_items(robot: str, source: RecorderSource) -> list[Item]:
             except FileNotFoundError:
                 continue
             reason = path.stem.split("_", 2)[-1].replace("-", " ")
+            fault = reason.startswith("fault")
             items[path.name] = Item(robot, "dump", path.stem, end - 300.0, end, reason, path, source.name,
-                                    {"reason": reason, "fault": reason.startswith("fault"), "seconds": None, "unindexed": True})
+                                    {"reason": reason, "fault": fault, "seconds": None, "unindexed": True, "real_fault": fault})
     return sorted(items.values(), key=lambda item: item.start)
 
 
-def coded_events(robot: str, source: RecorderSource, start: float = float("-inf"), end: float = float("inf")) -> list[Moment]:
-    """The recorder's coded events (`events.jsonl`, rolled to `events.1.jsonl`; what `tap.emit` and the trigger rules
-    see) as moments, written like the ring's text: ``[code] source: text (arg=value)``."""
-    moments: list[Moment] = []
+# ---------------------------------------------------------------- why a dump was taken
+
+BOX_DUMP_CODE = "box.dump"  # the box's recorder told the workstation "I dumped my ring" (its LAN door carries only this)
+BOX_DUMP_EVENT_WINDOW_S = 30.0  # the workstation writes its ring 5.0 s after that event (54 of 54, 2026-12-08)
+# WHY codes, not rule names: a dump's reason is `<rule name>: <code> <source>`; the rule names are the box's config words,
+# the codes are the contract. These two dump the ring with fault=true but are not faults: `arm.phase` at WARN is "the arm
+# stopped" (an operator PAUSE: 28 of the box's 54 dumps by 2026-12-08) and an empty streak is "nothing to pick". Anything
+# NOT listed stays a fault, so a rule added on the box tomorrow is never buried.
+NOT_A_FAULT_CODES = frozenset({"arm.phase", "session.empty_streak_start", "session.empty_streak"})
+_TRIGGER = re.compile(r"^(?P<rule>.+): (?P<code>[a-z0-9_]+(?:\.[a-z0-9_]+)+) (?P<source>\S+)$")
+
+
+def _trigger_parts(reason: str) -> list[tuple[str, str | None]]:
+    """A dump reason split into its causes: (text, the coded event's code or None). `a; b; c (+2 more)` is several."""
+    parts = []
+    for part in re.sub(r" \(\+\d+ more\)$", "", reason).split("; "):
+        match = _TRIGGER.match(part.strip())
+        parts.append((part.strip(), match["code"] if match else None))
+    return parts
+
+
+def _trigger_codes(reason: str) -> set[str | None]:
+    return {code for _, code in _trigger_parts(reason)}
+
+
+def real_fault(reason: str, fault: bool = True) -> bool | None:
+    """Was this dump taken because something went wrong? True: a board's fault code, or a coded event that is not on the
+    not-a-fault list (a trip, any coded ERROR). False: the recorder did not flag it (an operator asked for the dump), or
+    every cause is "the arm stopped" / an empty streak. None: the reason does not say (a workstation copy of a box dump
+    whose `box.dump` event is gone)."""
+    if not fault:
+        return False
+    verdicts: list[bool | None] = []
+    for text, code in _trigger_parts(reason):
+        if code == BOX_DUMP_CODE:
+            verdicts.append(None)
+        elif code is None:
+            verdicts.append(True)  # `fault can_11 code 33`, or words the recorder flagged as a fault
+        else:
+            verdicts.append(code not in NOT_A_FAULT_CODES)
+    if any(verdict is True for verdict in verdicts):
+        return True
+    return None if any(verdict is None for verdict in verdicts) else False
+
+
+def _event_rows(source: RecorderSource) -> list[dict[str, Any]]:
+    """Every row of the recorder's coded-event ledger (`events.1.jsonl` then `events.jsonl`), oldest first."""
+    rows: list[dict[str, Any]] = []
     for path in (source.dir / "events.1.jsonl", source.dir / "events.jsonl"):
         try:
             lines = path.read_text().splitlines()
@@ -271,15 +340,68 @@ def coded_events(robot: str, source: RecorderSource, start: float = float("-inf"
         for line in lines:
             try:
                 row = json.loads(line)
-                t = float(row["wall"])
+                row["wall"] = float(row["wall"])
             except (ValueError, KeyError, TypeError):
                 continue
-            if not start <= t <= end:
-                continue
-            args = " ".join(f"{name}={value}" for name, value in (row.get("args") or {}).items())
-            text = " ".join(part for part in (f"[{row.get('code', '')}]", f"{row['source']}:" if row.get("source") else "",
-                                              str(row.get("text", "")), f"({args})" if args else "") if part)
-            moments.append(Moment(robot, t, text, str(row.get("level") or "INFO"), None, path.name))
+            if not isinstance(row.get("args"), Mapping):
+                row["args"] = {}
+            row["_file"] = path.name
+            rows.append(row)
+    return rows
+
+
+def _box_dump_events(source: RecorderSource) -> list[dict[str, Any]]:
+    return sorted((row for row in _event_rows(source) if row.get("code") == BOX_DUMP_CODE), key=lambda row: row["wall"])
+
+
+def _nearest_before(rows: Sequence[Mapping[str, Any]], wall: float, window_s: float) -> Mapping[str, Any] | None:
+    near = [row for row in rows if 0.0 <= wall - row["wall"] <= window_s]
+    return max(near, key=lambda row: row["wall"]) if near else None
+
+
+def fold_box_dump_pairs(items: Iterable[Item]) -> list[Item]:
+    """The same items with each box dump and the workstation's copy of it as ONE entry (for a listing or a count).
+
+    The entry is the box's own dump (the origin: its reason, its file) over the two rings' span, labelled `<reason> (box
+    ring + workstation ring)`, with both files in `extra["files"]`, the copy's id in `extra["copy"]` and the box's own
+    write time in `extra["written"]`. A copy whose box
+    dump is not here (not pulled yet) stands alone, already labelled with the box's reason."""
+    items = list(items)
+    originals = {item.id: item for item in items if item.kind == "dump" and not item.extra.get("box_dump")}
+    copies: dict[str, Item] = {}
+    for item in items:
+        twin = originals.get(str(item.extra.get("box_dump") or "")) if item.kind == "dump" else None
+        if twin is not None and twin.source != item.source and twin.id not in copies:
+            copies[twin.id] = item
+    paired = {id(copy) for copy in copies.values()}
+    out = []
+    for item in items:
+        if id(item) in paired:
+            continue
+        copy = copies.get(item.id) if item.kind == "dump" and originals.get(item.id) is item else None
+        if copy is not None:
+            files = [str(path) for path in (item.path, copy.path) if path]
+            item = dataclasses.replace(item, start=min(item.start, copy.start), end=max(item.end, copy.end),
+                                       label=f"{item.label} (box ring + workstation ring)", source=f"{item.source}+{copy.source}",
+                                       extra={**item.extra, "files": files, "copy": copy.id, "written": item.end})
+        out.append(item)
+    return out
+
+
+def coded_events(robot: str, source: RecorderSource, start: float = float("-inf"), end: float = float("inf")) -> list[Moment]:
+    """The recorder's coded events (`events.jsonl`, rolled to `events.1.jsonl`; what `tap.emit` and the trigger rules
+    see) as moments, written like the ring's text: ``[code] source: text (arg=value)``. Each keeps its code, args and
+    source, so a reader can key on them (the relay dedupe does)."""
+    moments: list[Moment] = []
+    for row in _event_rows(source):
+        t = row["wall"]
+        if not start <= t <= end:
+            continue
+        args = " ".join(f"{name}={value}" for name, value in row["args"].items())
+        text = " ".join(part for part in (f"[{row.get('code', '')}]", f"{row['source']}:" if row.get("source") else "",
+                                          str(row.get("text", "")), f"({args})" if args else "") if part)
+        moments.append(Moment(robot, t, text, str(row.get("level") or "INFO"), None, row["_file"], str(row.get("code") or ""),
+                              dict(row["args"]), str(row.get("source") or ""), str(row.get("text", ""))))
     return moments
 
 
@@ -461,18 +583,23 @@ def run_events(item: Item, limit: int = 2000) -> list[Moment]:
 
 def events(robot: str, start: float = float("-inf"), end: float = float("inf"), *, items: Sequence[Item] | None = None,
            run_detail: bool = True, specs: Iterable[RobotSpec] = ROBOTS) -> list[Moment]:
-    """What happened in the window, as moments: each dump (a fault is ERROR), each coded event the robot's recorders
-    received, each run's start and end, and (run_detail) every event the runs wrote."""
+    """What happened in the window, as moments, each thing once: each dump (a real fault is ERROR), each coded event the
+    robot's recorders received (a workstation relay of something the box's own recorder logged is dropped), each run's
+    start and end, and (run_detail) every event the runs wrote."""
     specs = tuple(specs)
     items = timeline(robot, start, end, specs=specs) if items is None else items
     moments: list[Moment] = []
     for source in spec(robot, specs).recorders:
         moments += coded_events(robot, source, start, end)
+    moments = drop_relayed(moments, items)
+    # WHY drop the box.dump event: the workstation ring it asked for is in the window and now says why the box dumped,
+    # so the event would be the same thing a second (with the box's own dump, a third) time
+    explained = {item.extra.get("box_event_wall") for item in items if item.kind == "dump"} - {None}
+    moments = [m for m in moments if not (m.code == BOX_DUMP_CODE and m.t in explained)]
+    for item in fold_box_dump_pairs(item for item in items if item.kind == "dump"):
+        moments.append(_dump_moment(item))
     for item in items:
-        if item.kind == "dump":
-            level = "ERROR" if item.extra.get("fault") else "INFO"
-            moments.append(Moment(robot, item.end, f"dump: {item.label}", level, None, item.id))
-        elif item.kind == "session":
+        if item.kind == "session":
             moments += _session_moments(item)
         elif item.kind == "run":
             moments.append(Moment(robot, item.start, f"run start: {item.label}", "INFO", item.end, item.id))
@@ -480,6 +607,80 @@ def events(robot: str, start: float = float("-inf"), end: float = float("inf"), 
             if run_detail:
                 moments += run_events(item)
     return sorted((m for m in moments if start <= m.t <= end), key=lambda m: m.t)
+
+
+def _dump_moment(item: Item) -> Moment:
+    """One moment per dump (a folded pair is one), when it was written (a pair: when the box wrote its own). ERROR only for a real fault: an
+    operator pause or an empty streak is not a problem (INFO); a flagged dump whose reason is not known here is WARN."""
+    real = item.extra.get("real_fault", bool(item.extra.get("fault")))
+    text = f"dump: {item.label}"
+    if real is None:
+        text += " (why the box dumped is not recorded here)"
+    return Moment(item.robot, float(item.extra.get("written", item.end)), text, {True: "ERROR", None: "WARN", False: "INFO"}[real], None, item.id)
+
+
+# ---------------------------------------------------------------- one arm, two recorders: each coded event once
+
+RELAY_PREFIX = "box:"  # the workstation's SSH tap (box_tap.py) emits what it reads off the box as source `box:<host>`
+RELAYED_CODES = ("arm.phase", "session.start", "session.end")  # what the tap derives from the box's heartbeat
+TWIN_WINDOW_S = 3.0  # relay -> box row for the same change: 0.0-1.5 s over 2191 pairs (2026-12-07/08)
+SESSION_START_LAG_S = 600.0  # the box stamps session.start when the run folder appears: 40-100 s after the relay's
+
+
+def drop_relayed(moments: Sequence[Moment], items: Sequence[Item] = ()) -> list[Moment]:
+    """`moments` without the copies of one event. Both recorders keep writing; this is the read side's dedupe.
+
+    1. A relayed arm.phase / session.start / session.end (source `box:<host>`) is dropped when the box's own recorder
+       logged the same one; the box's row is kept (it has the level, the why, rc, attempts). Each box row stands in for at
+       most one relay, and a relay with no twin stays (the box recorder was down, or sampled past a short phase).
+           arm.phase      relay text == box args.phase, the box row 0..3 s around it
+           session.end    relay args.folder == box args.run; with no folder: same number, same rc, within 3 s
+           session.start  relay args.session == box args.n, the box row after it and before the relay's next session.start
+    2. A pulled session folder (a `session` item) is the one record of its own start and end: a coded session.start /
+       session.end that names the folder is dropped, and so is a relayed start with the same number at the folder's start.
+    """
+    box_rows: dict[str, list[Moment]] = {code: [] for code in RELAYED_CODES}
+    relays: dict[str, list[Moment]] = {code: [] for code in RELAYED_CODES}
+    for moment in moments:
+        if moment.code in RELAYED_CODES:
+            (relays if moment.source.startswith(RELAY_PREFIX) else box_rows)[moment.code].append(moment)
+    dropped: set[int] = set()
+    taken: set[int] = set()
+
+    def pair(relay: Moment, candidates: Iterable[Moment]) -> None:
+        free = [row for row in candidates if id(row) not in taken]
+        if free:
+            taken.add(id(min(free, key=lambda row: abs(row.t - relay.t))))
+            dropped.add(id(relay))
+
+    for relay in relays["arm.phase"]:
+        phase = relay.said[:200]
+        pair(relay, (row for row in box_rows["arm.phase"]
+                     if abs(row.t - relay.t) <= TWIN_WINDOW_S and str(row.args.get("phase", ""))[:200] == phase))
+    for relay in relays["session.end"]:
+        folder = str(relay.args.get("folder") or "")
+        if folder:
+            pair(relay, (row for row in box_rows["session.end"] if str(row.args.get("run") or "") == folder))
+        else:
+            pair(relay, (row for row in box_rows["session.end"]
+                         if abs(row.t - relay.t) <= TWIN_WINDOW_S and not row.args.get("run")
+                         and str(row.args.get("n")) == str(relay.args.get("session")) and str(row.args.get("rc")) == str(relay.args.get("rc"))))
+    starts = sorted(relays["session.start"], key=lambda m: m.t)
+    for index, relay in enumerate(starts):
+        until = min(starts[index + 1].t if index + 1 < len(starts) else float("inf"), relay.t + SESSION_START_LAG_S)
+        pair(relay, (row for row in box_rows["session.start"]
+                     if relay.t <= row.t < until and str(row.args.get("n")) == str(relay.args.get("session"))))
+
+    sessions = {item.id: item for item in items if item.kind == "session"}
+    for code in ("session.start", "session.end"):
+        for moment in (*box_rows[code], *relays[code]):
+            if str(moment.args.get("run") or moment.args.get("folder") or "") in sessions:
+                dropped.add(id(moment))
+    for relay in relays["session.start"]:
+        if any(str(item.extra.get("number")) == str(relay.args.get("session")) and abs(item.start - relay.t) <= TWIN_WINDOW_S
+               for item in sessions.values()):
+            dropped.add(id(relay))
+    return [moment for moment in moments if id(moment) not in dropped]
 
 
 def _session_moments(item: Item) -> list[Moment]:
@@ -502,8 +703,17 @@ def find_session(name: str, specs: Iterable[RobotSpec] = ROBOTS) -> Item | None:
 
 
 def last_fault(robot: str, specs: Iterable[RobotSpec] = ROBOTS) -> Item | None:
-    dumps = [item for item in timeline(robot, kinds=("dump",), specs=specs, runs=[]) if item.extra.get("fault")]
-    return max(dumps, key=lambda item: item.end) if dumps else None
+    """The newest dump of a real fault. With none, the newest flagged dump whose reason is unknown, then the newest
+    flagged dump of any kind (its label says it was a stop or an empty streak)."""
+    return _last_fault(timeline(robot, kinds=("dump",), specs=specs, runs=[]))
+
+
+def _last_fault(items: Iterable[Item]) -> Item | None:
+    # WHY real ones first (2026-12-08): the box dumps its ring on every operator PAUSE and on the first empty session of a
+    # streak, flagged like a fault; `--last-fault` opened those and the one real board fault of the day sat under them
+    rank = {True: 2, None: 1, False: 0}
+    dumps = [item for item in items if item.kind == "dump" and item.extra.get("fault")]
+    return max(dumps, key=lambda item: (rank[item.extra.get("real_fault", True)], item.end)) if dumps else None
 
 
 def live(robot: str, specs: Iterable[RobotSpec] = ROBOTS) -> LiveEndpoint | None:
@@ -541,10 +751,9 @@ def robots(specs: Iterable[RobotSpec] = ROBOTS, runs: Sequence[Mapping[str, Any]
         if not include_sims and robot.startswith("sim:"):
             continue
         counts: dict[str, int] = {}
-        for item in items:
+        for item in fold_box_dump_pairs(items):  # a box dump and the workstation's copy of it count as one dump
             counts[item.kind] = counts.get(item.kind, 0) + 1
-        faults = [item for item in items if item.kind == "dump" and item.extra.get("fault")]
         out.append(RobotSummary(robot, spec(robot, specs).label, live(robot, specs),
                                 min((i.start for i in items), default=None), max((i.end for i in items), default=None),
-                                counts, max(faults, key=lambda i: i.end) if faults else None))
+                                counts, _last_fault(items)))
     return sorted(out, key=lambda summary: (summary.id.startswith("sim:"), summary.id))
