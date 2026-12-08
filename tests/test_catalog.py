@@ -208,13 +208,15 @@ def test_a_relayed_phase_is_dropped_when_the_box_recorder_logged_it(tmp_path: Pa
 
 
 def test_a_ledger_line_written_twice_is_one_event(tmp_path: Path):
-    """Real: the workstation ledger holds 2 byte-identical consecutive lines (12-07 14:52:51 and 14:59:26, same stamp to
-    100 ns). The second copy found no box twin left and showed beside the box's row."""
+    """Real: the workstation ledger holds 2 byte-identical lines (12-07 14:52:51 and 14:59:26, same stamp to 100 ns): a
+    restarted recorder's tap reads the box's unchanged heartbeat and logs its phase again under the heartbeat's own stamp,
+    after its `box.link_up` line. The second copy found no box twin left and showed beside the box's row."""
     row = {"wall": T0, "code": "arm.phase", "source": RELAY, "text": "session 4: planning", "args": {"session": "4"}}
-    spec = two_recorders(tmp_path, [row, row, {**row, "wall": T0 + 0.001}],
+    link_up = {"wall": T0 + 55, "code": "box.link_up", "source": "data_recorder.box_tap", "text": "streaming joints"}
+    spec = two_recorders(tmp_path, [row, link_up, row, {**row, "wall": T0 + 0.001}],
                          box=[{"wall": T0 + 0.3, "code": "arm.phase", "source": "box_recorder", "text": "arm: session 4: planning",
                                "args": {"phase": "session 4: planning"}}])
-    assert len(catalog.coded_events("arm", spec.recorders[0])) == 2  # a line that differs at all (1 ms later) is another event
+    assert len(catalog.coded_events("arm", spec.recorders[0])) == 3  # a line that differs at all (1 ms later) is another event
     phases = coded(catalog.events("arm", T0 - 10, T0 + 10, items=[], specs=(spec,)), "arm.phase")
     assert [(m.t, m.source) for m in phases] == [(T0 + 0.001, RELAY), (T0 + 0.3, "box_recorder")]
 
