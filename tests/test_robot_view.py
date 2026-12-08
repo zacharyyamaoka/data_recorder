@@ -274,3 +274,128 @@ def test_a_long_span_degrades_to_a_shorter_history_with_its_reason(tmp_path, mon
     assert [item.id for item in plan.files] == ["lowrate_0.rrd", "lowrate_1.rrd"]
     assert [item.id for item, _reason in plan.skipped] == ["lowrate_2.rrd", "lowrate_3.rrd"]
     assert "history budget" in plan.skipped[0][1] and "2.0 h nearer the cursor" in plan.skipped[0][1]
+
+
+# ---------------------------------------------------------------- --today tells the truth (2026-12-08)
+
+import json  # noqa: E402
+import re  # noqa: E402
+
+from data_recorder import box_sessions  # noqa: E402
+
+ARM = "2026-12-08T{}Z arm[run] session {}: {}"
+REAL = "pick_loop_full_arm_repick_real_20261208T{}Z"
+PLAN = "nothing admissible to plan (/home/bam/bam_rig_runs/pick_loop_full_arm_repick_plan_20261208T{}Z.log) - ARM_BELT=off"
+LOOK_REFUSED = ("nothing admissible to plan (look: look refused (belt): /home/bam/bam_rig_runs/pick_loop_full_arm_background_20261208T161503Z/"
+                "background.npz: 561.6 mm under C1 at (420, 10) mm, tilted 1.13 deg; 1.40 deg from the hand) - no belt step on a refused look")
+PAUSED = ("rc 1, never flew (REFUSED: --session-stop-file: /data/runs/PAUSE exists at the cycle boundary after 0 cycles "
+          "(0 held at the lift top): the session ends here)")
+
+
+def utc(clock: str) -> float:
+    return box_sessions.stamp_time(f"2026-12-08T{clock}Z")
+
+
+class Box:
+    """A pulled box folder written line by line: an arm log and the session folders its lines name."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        self.dest = tmp_path / "minipc"
+        (self.dest / "arm_log").mkdir(parents=True)
+        (self.dest / "runs").mkdir()
+        self.lines: list[str] = []
+        monkeypatch.setenv("ROBOT_VIEW_CACHE", str(tmp_path / "cache"))
+        self.specs = (catalog.RobotSpec("bam-arm", "BAM five-bar arm", (catalog.RecorderSource("minipc", self.dest),)),)
+
+    def line(self, clock: str, number: int, text: str) -> None:
+        self.lines.append(ARM.format(clock, number, text))
+        (self.dest / "arm_log" / "arm_20261208.log").write_text("\n".join(self.lines) + "\n")
+
+    def flew(self, number: int, stamp: str, end: str, *, rc: str = "rc 0", attempts: int = 0, successes: int = 0, failure: str | None = None,
+             cycles: tuple[tuple[str, str], ...] = (), log: str = "") -> str:
+        """A session that got past planning: `stamp` HHMMSS names its folder; `cycles` are (wall clock, outcome) rows."""
+        name = REAL.format(stamp)
+        folder = self.dest / "runs" / name
+        folder.mkdir()
+        details = {f"grasp: full close - {failure} (jaw)": attempts} if failure else {}
+        (folder / "summary.json").write_text(json.dumps({"schema": "bam-rack-twin/pick-loop-v1-summary", "result": "complete",
+                                                         "attempts": attempts, "successes": successes, "failures": {"details": details}}))
+        rows = [{"cycle": n + 1, "look_number": n + 1, "wall_start": utc(clock), "outcome": outcome} for n, (clock, outcome) in enumerate(cycles)]
+        (folder / "attempts.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        (self.dest / "runs" / f"{name}.log").write_text(log)
+        clock = f"{stamp[:2]}:{stamp[2:4]}:{stamp[4:]}.0"
+        self.line(clock, number, "planning")
+        self.line(clock[:6] + "30.0", number, 'hand-over hold -> pick (rated25) {"out": "/home/bam/bam_rig_runs/%s"}' % name)
+        self.line(end, number, rc if rc.startswith("rc 1, never") else f"{rc} (/home/bam/bam_rig_runs/{name})")
+        return name
+
+    def planned_nothing(self, number: int, start: str, end: str, text: str | None = None) -> None:
+        self.line(start, number, "planning")
+        self.line(end, number, text or PLAN.format(start[:8].replace(":", "")))
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch) -> Box:
+    return Box(tmp_path, monkeypatch)
+
+
+def _ended_rows(text: str) -> list[tuple[int, str]]:
+    block = text.split("How the sessions ended", 1)[1].split("exit codes", 1)[0]
+    return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^\s+(\d+)  (\S.*)$", block, re.M)]
+
+
+def test_today_counts_the_sessions_that_ended_at_planning(box: Box):
+    box.planned_nothing(1, "16:15:03.0", "16:15:21.0", LOOK_REFUSED)
+    box.flew(7, "174137", "17:45:10.0", attempts=2, successes=1)
+    box.planned_nothing(8, "17:45:19.0", "17:46:20.0")
+    box.planned_nothing(9, "17:47:00.0", "17:47:50.0")
+    box.line("17:48:30.0", 10, "planning")  # started, no later line yet
+    text = robot_view.today("bam-arm", since=utc("16:00:00"), now=utc("17:50:00"), status=None, specs=box.specs)
+    # the oracle is the arm log: 5 `planning` lines, of which 4 have an end (1 flew, 3 ended at planning) and 1 has none yet
+    assert "4 sessions since" in text and "2 pick attempts in 1 of them, 1 picked" in text
+    assert "3 of 4 sessions (75 %) ended without trying a pick" in text
+    assert (3, "ended at planning: nothing admissible to plan  [look.nothing_admissible]") in _ended_rows(text)
+    assert "1 more started and has no end line yet" in text and "session 10" in text
+    reasons = text.split("Why sessions ended at planning", 1)[1]
+    assert re.search(r"2  reason not read: its plan log is not pulled yet  \[PLAN_LOG_NOT_PULLED\]", reasons)
+    assert re.search(r"1  the look itself was refused \(belt check\)  \[LOOK_REFUSED_BELT\]", reasons)
+
+
+def test_today_rows_of_how_the_sessions_ended_sum_to_the_headline(box: Box):
+    for n in range(14):  # 14 sessions, 14 different endings
+        box.flew(n + 1, f"17{n:02d}00", f"17:{n:02d}:50.0", rc="rc 1", attempts=1, failure=f"claw/ending number {chr(65 + n)}")
+    box.planned_nothing(15, "17:20:00.0", "17:20:40.0")
+    box.planned_nothing(16, "17:21:00.0", "17:21:40.0")
+    text = robot_view.today("bam-arm", since=utc("16:00:00"), now=utc("17:50:00"), status=None, specs=box.specs)
+    assert "16 sessions since" in text
+    rows = _ended_rows(text)
+    assert sum(count for count, _words in rows) == 16, rows
+
+
+def test_today_shows_a_session_the_pause_file_stopped(box: Box):
+    box.flew(13, "162204", "16:23:56.0", rc=PAUSED)
+    text = robot_view.today("bam-arm", since=utc("16:00:00"), now=utc("17:50:00"), status=None, specs=box.specs)
+    assert (1, "held by PAUSE before the first cycle  [session.end]") in _ended_rows(text)
+    assert "rc 1 x1" in text and "rc unknown" not in text and "complete" not in text
+
+
+def test_today_right_now_prints_the_boxs_own_reason(box: Box):
+    status = {"arm": {"phase": "PAUSE: holding at the session boundary", "mode": "run", "age_seconds": 4, "stale": False,
+                      "why": "push next87 with the belt back on (session Robot pick rate optimization)"},
+              "update_lock": {"phase": "ready"}}
+    text = robot_view.today("bam-arm", since=utc("16:00:00"), now=utc("17:50:00"), status=status, specs=box.specs)
+    right_now = next(line for line in text.splitlines() if "Right now" in line)
+    assert "PAUSE: holding at the session boundary" in right_now
+    assert "push next87 with the belt back on (session Robot pick rate optimization)" in right_now
+    status["arm"]["why"] = ""  # the box gave no reason: nothing is invented in its place
+    quiet = robot_view.today("bam-arm", since=utc("16:00:00"), now=utc("17:50:00"), status=status, specs=box.specs)
+    assert "why: not stated by the box" in next(line for line in quiet.splitlines() if "Right now" in line)
+
+
+def test_today_counts_refused_looks_against_every_look(box: Box):
+    look = "[repick look] NOTHING ADMISSIBLE: 3 planned, 0 refused before planning; #325 at (-0.494, -0.147): CLUTTER_NOT_AN_ITEM: its object is no item\n"
+    box.flew(7, "174137", "17:45:10.0", attempts=3, successes=1, log=look,
+             cycles=(("17:42:00", "missed"), ("17:43:00", "success"), ("17:44:00", "refused")))
+    text = robot_view.today("bam-arm", since=utc("16:00:00"), now=utc("17:50:00"), status=None, specs=box.specs)
+    assert "Why looks found nothing to pick (1 of 3 looks)" in text
+    assert re.search(r"1  the blob is not an item \(too few cells\)  \[CLUTTER_NOT_AN_ITEM\]", text)
