@@ -157,7 +157,7 @@ class BoxJointTap:
         self._last_joints: float | None = None
         self._phase: str | None = None
         self._session: str | None = None
-        self._ended: set[str] = set()
+        self._session_ended = False  # the session instance now in `_session` already had its session.end
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
@@ -335,15 +335,19 @@ class BoxJointTap:
         kind = phase_kind(phase)
         args = {"phase": kind, **({"session": session} if session else {})}
         self._emit(Event("arm.phase", args, INFO, phase[:200], f"box:{self.box}", stamp), lane=kind)
-        if session and session != self._session:
+        rc = RC.match(match["rest"]) if match else None
+        # WHY a session instance, not its number (2026-12-08): the box supervisor restarts its counter at 1, so a number
+        # comes round again. A once-only guard keyed on the number swallowed every later session.end (96 relayed vs 125 on
+        # the box in a day). A new instance is another number, or the same number working again after its rc line.
+        if session and (session != self._session or (self._session_ended and not rc)):
             self._session = session
+            self._session_ended = False
             # WHY not on first sight: joining mid-session we did not see it start, and a start stamped now would be a lie
             if not first_sight:
                 self._emit(Event("session.start", {"session": session}, INFO, f"session {session} started",
                                  f"box:{self.box}", stamp))
-        rc = RC.match(match["rest"]) if match else None
-        if rc and session not in self._ended:
-            self._ended.add(session)  # type: ignore[arg-type]
+        if rc and not self._session_ended:
+            self._session_ended = True  # a reworded rc line of the same session is not a second end
             folder = os.path.basename(rc["folder"] or "")
             code = int(rc["rc"])
             self._emit(Event("session.end", {"session": str(session), "rc": str(code), **({"folder": folder} if folder else {})},
