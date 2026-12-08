@@ -461,3 +461,497 @@ def test_the_light_five_bar_closes_the_loop_like_the_heavy_path():
         assert (got is None) == (row["q"] is None), row
         for name, value in (got or {}).items():
             assert abs(math.degrees(math.remainder(value - row["q"][name], 2 * math.pi))) < 0.01, (row, name)
+
+
+# ── 2026-12-08: the tree pin is re-read, per-move tracking error, the look frame, tree rows as coded events ─────────────
+#
+# Fixtures added (tests/fixtures/mind):
+# - pick_loop_full_arm_repick_real_20261208T174137Z: a real bt session of 2026-12-08 (10 cycles, 0 picks). tree_events.jsonl
+#   unchanged; attempts.jsonl cut down by reduce_attempts.py (every line kept, no number changed, big sub-objects dropped).
+# - pick_loop_full_arm_repick_real_20261208T022133Z/tree_events.jsonl: unchanged; a pick play aborted on a trip, the hold
+#   after it refused, and a `wrist_trip_retaken` loop event (an event row with no leaf).
+
+TODAY_FOLDER = FIXTURES / "pick_loop_full_arm_repick_real_20261208T174137Z"
+TRIP_FOLDER = FIXTURES / "pick_loop_full_arm_repick_real_20261208T022133Z"
+RIG_TOML = Path(__file__).parents[1] / "rigs" / "bam_arm.toml"
+JPEG = b"\xff\xd8" + b"look frame bytes" + b"\xff\xd9"
+
+
+class Captured:
+    """An outlet and a stream in one: what the feed would send, kept in order."""
+
+    def __init__(self) -> None:
+        self.lanes: list[tuple[str, str]] = []
+        self.plain: list[tuple[str, str]] = []  # (level, text) of plain event lines
+        self.coded: list[tuple[str, int, str, dict, float]] = []  # (code, level, text, args, wall)
+        self.logged: list[tuple[str, float | None]] = []  # (entity, the wall time set before it)
+        self._wall: float | None = None
+
+    def lane(self, component: str, state: str, wall: float) -> None:
+        self.lanes.append((component, state))
+
+    def note(self, name: str, markdown: str, wall: float) -> None:
+        pass
+
+    def event(self, text: str, level: str, wall: float) -> None:
+        self.plain.append((level, text))
+
+    def coded_event(self, code: str, text: str, level: int, wall: float, args: dict) -> None:
+        self.coded.append((code, level, text, dict(args), wall))
+
+    def set_time(self, _timeline: str, *, timestamp: float) -> None:
+        self._wall = timestamp
+
+    def log(self, entity: str, *_: object, static: bool = False, **__: object) -> None:
+        self.logged.append((entity, None if static else self._wall))
+
+
+def tree_description(stack: Path, _root: str = "PickLoopSequential", **_: object) -> dict:
+    """A fake robot_bt describe(): the pin's own file (so two pins can describe two trees with no robot_bt here)."""
+    return json.loads((stack / "describe.json").read_text())
+
+
+def make_pin(runtime: Path, number: int, leaves: list[str]) -> Path:
+    stack = runtime / f"armhold-next{number}" / "tree_stack"
+    (stack / "robot_bt" / "src").mkdir(parents=True)
+    children = [{"tag": leaf, "kind": "action", "label": leaf, "name": leaf, "path": f"0/{i}", "children": []}
+                for i, leaf in enumerate(leaves)]
+    (stack / "describe.json").write_text(json.dumps(
+        {"tag": "Sequence", "kind": "control", "label": "PickLoopSequential", "name": "root", "path": "0", "children": children}))
+    return stack
+
+
+def quiet_feed(tmp_path: Path, monkeypatch, **config) -> tuple[mind_feed.MindFeed, Captured]:
+    """A real MindFeed with no box, no recorder and nothing on the recorder's UDP door: its tap goes to a port nobody
+    listens on and its outlet is swapped for a capture."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+    monkeypatch.setattr(mind_feed, "describe_tree", tree_description)
+    monkeypatch.setattr(mind_feed, "compose_file", lambda *_a, **_k: ("", "test"))
+    feed = mind_feed.MindFeed(mind_feed.FeedConfig(
+        udp_port=free_port, discovery=tmp_path / "no-discovery.json", urdf=None, control_cycle=tmp_path / "none.jsonl",
+        pull_status=tmp_path / "none.json", **config), argv=["true"], status_url="http://127.0.0.1:9/none", send_blueprint=False)
+    captured = Captured()
+    feed.outlet = feed.mind.outlet = captured
+    return feed, captured
+
+
+# (1) the tree description follows the newest pin
+
+
+def test_the_feed_reloads_the_tree_when_a_newer_pin_appears(tmp_path: Path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    make_pin(runtime, 1, ["PlanReady", "DetectGrasps"])
+    feed, captured = quiet_feed(tmp_path, monkeypatch, runtime=runtime)
+    assert "armhold-next1" in feed.tree_note
+    feed.handle_line("F pick_loop_full_arm_repick_real_20261208T174137Z")
+    feed.handle_line('T tree {"kind": "event", "fields": {"leaf": "PlanReady", "error": ""}}')
+    feed.publish_once()
+    assert ("bt.bt.00_PlanReady", "success") in captured.lanes
+    assert not any("ChooseGrasp" in component for component, _ in captured.lanes)
+
+    make_pin(runtime, 2, ["PlanReady", "DetectGrasps", "ChooseGrasp"])  # the next pin adds a node
+    feed.publish_once()
+    assert "armhold-next1" in feed.tree_note  # inside the recheck interval: nothing is re-read
+    monkeypatch.setattr(mind_feed, "TREE_RECHECK_S", 0.0)
+    feed.handle_line('T tree {"kind": "event", "fields": {"leaf": "ChooseGrasp", "error": ""}}')
+    feed.publish_once()
+    assert "armhold-next2" in feed.tree_note and "armhold-next1" not in feed.tree_note
+    assert ("bt.bt.02_ChooseGrasp", "success") in captured.lanes  # the new node's lane lights
+
+
+def test_a_newer_pin_that_cannot_be_described_keeps_the_tree_that_works(tmp_path: Path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    make_pin(runtime, 1, ["PlanReady"])
+    feed, _ = quiet_feed(tmp_path, monkeypatch, runtime=runtime)
+    monkeypatch.setattr(mind_feed, "TREE_RECHECK_S", 0.0)
+    broken = make_pin(runtime, 2, ["PlanReady"])
+    (broken / "describe.json").write_text("{half a file")  # a pin still being copied in
+    feed.publish_once()
+    assert "bt" in feed.trees and "armhold-next1" in feed.tree_note  # still drawing the tree it has
+    assert "armhold-next2" in feed.tree_note and "could not be read" in feed.tree_note  # and says the newer one failed
+    (broken / "describe.json").write_text((runtime / "armhold-next1/tree_stack/describe.json").read_text())
+    feed.publish_once()
+    assert "could not be read" not in feed.tree_note and "armhold-next2" in feed.tree_note  # tried again, and took it
+
+
+def test_a_tree_stack_given_by_hand_is_never_replaced(tmp_path: Path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    pinned = make_pin(runtime, 1, ["PlanReady"])
+    feed, _ = quiet_feed(tmp_path, monkeypatch, runtime=runtime, tree_stack=pinned)
+    monkeypatch.setattr(mind_feed, "TREE_RECHECK_S", 0.0)
+    make_pin(runtime, 2, ["PlanReady", "DetectGrasps"])
+    feed.publish_once()
+    assert "armhold-next1" in feed.tree_note and "armhold-next2" not in feed.tree_note
+
+
+# (2) tracking error per move
+
+
+def test_tracking_rows_read_each_move_of_a_finished_cycle():
+    observations = mind_feed.folder_observations(TODAY_FOLDER)
+    rows = [row for o in observations for row in mind_state.tracking_rows(o)]
+    first_cycle = {(row.move, row.quantity): row for row in rows if row.cycle == 1}
+    assert first_cycle[("park->hover", "max_mm")].value == pytest.approx(10.23232752561942)
+    assert first_cycle[("park->hover", "end_mm")].value == pytest.approx(0.2782015824551106)
+    assert first_cycle[("park->hover", "j1_deg")].value == pytest.approx(0.4216631464335874)
+    assert first_cycle[("lift->park", "max_mm")].value == pytest.approx(6.613966739592461)
+    assert ("hover settle.hold", "j1_deg") not in first_cycle  # a hold reports no J1 error: nothing is made up for it
+    # each move sits at the moment IT ended (the record's own leg clock), not all at the cycle's end
+    record = next(o.record for o in observations if o.record.get("cycle") == 1)
+    # (the plant clock is tied to unix time at the cycle's END: wall_end - plant_t_end_s is the same to 0.5 ms in all 10
+    # cycles of this session, 1796751777.238; wall_start - plant_t_start_s wanders by seconds)
+    assert {round(o.record["wall_end"] - o.record["plant_t_end_s"], 2) for o in observations if "legs" in o.record} == {1796751777.24}
+    hover_end = record["wall_end"] - (record["plant_t_end_s"] - record["legs"][0]["t1"])
+    assert first_cycle[("park->hover", "max_mm")].wall == pytest.approx(hover_end)
+    assert record["wall_start"] < hover_end < first_cycle[("lift->park", "max_mm")].wall <= record["wall_end"]
+    looks = [row for row in rows if row.move == "look" and row.quantity == "j1_deg"]
+    assert len(looks) == 13 and looks[0].value == pytest.approx(0.32307795029709113)  # the 13 j1_tracking lines
+
+
+def test_tracking_rows_skip_what_a_record_does_not_carry():
+    def rows(record: dict) -> list:
+        return mind_state.tracking_rows(Observation(100.0, "attempts", record))
+
+    assert rows({"event": "empty"}) == [] and rows({"cycle": 1, "outcome": "missed"}) == []
+    assert mind_state.tracking_rows(Observation(100.0, "tree", {"kind": "jtc"})) == []
+    # a move with no tracking (a refused leg), a non-number and a NaN: skipped, never drawn as 0
+    cycle = {"cycle": 3, "moves": {"lift_hold": {"kind": "no hold"}, "hover->park (refused)": {"tracking": None},
+                                   "descend": {"tracking": {"name": "hover->grasp (slow)", "max_mm": "?", "end_mm": float("nan")}},
+                                   "lift": {"tracking": {"name": "grasp->lift (slow)", "max_mm": 3.5}}}}
+    assert [(row.move, row.quantity, row.value, row.wall) for row in rows(cycle)] == [("grasp->lift (slow)", "max_mm", 3.5, 100.0)]
+    assert rows({"event": "j1_tracking", "stage": "look", "error_deg": None}) == []
+
+
+def test_tracking_rows_are_drawn_as_series_at_their_own_time():
+    observations = mind_feed.folder_observations(TODAY_FOLDER)
+    rows = [row for o in observations for row in mind_state.tracking_rows(o)]
+    stream = Captured()
+    mind_feed.draw_tracking(stream, rows)
+    timed = {entity: wall for entity, wall in stream.logged if wall is not None}
+    assert "/tracking_errors/max_mm/park-_hover/real" in timed and "/tracking_errors/end_mm/lift-_park/real" in timed
+    assert "/tracking_errors/j1_deg/look/real" in timed
+    assert all(entity.startswith("/tracking_errors/") for entity, _ in stream.logged)
+    last_hover = max(row.wall for row in rows if row.move == "park->hover" and row.quantity == "max_mm")
+    assert timed["/tracking_errors/max_mm/park-_hover/real"] == pytest.approx(last_hover)
+
+
+def test_describe_has_a_sentence_for_j1_tracking_and_for_an_event_with_no_leaf():
+    observations = mind_feed.folder_observations(TODAY_FOLDER)
+    tracking = next(o for o in observations if o.record.get("event") == "j1_tracking")
+    assert mind_state.describe(tracking) == ("INFO", "J1 at the look: 0.32° off where it is held")
+    refused = Observation(0.0, "attempts", {"event": "j1_tracking", "stage": "look", "error_deg": 3.4, "why": "J1 is 3.4 deg off"})
+    assert mind_state.describe(refused) == ("WARN", "J1 at the look: 3.40° off where it is held: J1 is 3.4 deg off")
+    retaken = next(o for o in mind_feed.folder_observations(TRIP_FOLDER) if o.record.get("state") == "wrist_trip_retaken")
+    level, text = mind_state.describe(retaken)
+    assert "None" not in text and "wrist trip retaken" in text and "wrist_tracking" in text  # was "tree: None done"
+    undescribed = [o.record.get("event") for o in observations if mind_state.describe(o) is None]
+    assert undescribed == []  # every line of this real session reads as a sentence
+
+
+# (3) the overhead camera's look frame
+
+
+def test_the_remote_loop_names_each_new_look_frame(tmp_path: Path):
+    runs = tmp_path / "runs"
+    folder = runs / "pick_loop_full_arm_repick_real_20261208T110000Z"
+    (folder / "looks").mkdir(parents=True)
+    (folder / "looks" / "look_0001.jpg").write_bytes(JPEG)
+    (folder / "looks" / "look_0001.json").write_text("{}")
+    script = mind_feed.remote_loop(str(runs), str(tmp_path / "no_joints.json"), str(tmp_path / "no_homed.json"), joints_hz=10.0)
+    process = subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE, text=True)
+    try:
+        time.sleep(0.8)
+        (folder / "looks" / "look_0002.jpg").write_bytes(JPEG)
+        time.sleep(1.6)
+    finally:
+        process.terminate()
+        output, _ = process.communicate(timeout=5)
+    assert [line for line in output.splitlines() if line.startswith("L ")] == ["L look_0001.jpg", "L look_0002.jpg"]
+
+
+def look_feed(tmp_path: Path, monkeypatch, fetch) -> mind_feed.MindFeed:
+    runtime = tmp_path / "runtime"
+    make_pin(runtime, 1, ["PlanReady"])
+    feed, _ = quiet_feed(tmp_path, monkeypatch, runtime=runtime, look_file=tmp_path / "cameras" / "overhead_d435.jpg")
+    feed.fetch_look = fetch
+    return feed
+
+
+def test_a_new_look_frame_lands_in_the_recorders_camera_file(tmp_path: Path, monkeypatch):
+    asked: list[tuple[str, str]] = []
+
+    def fetch(folder: str, name: str) -> tuple[bytes, float | None]:
+        asked.append((folder, name))
+        return JPEG, time.time() - 2.0  # written on the box two seconds ago
+
+    feed = look_feed(tmp_path, monkeypatch, fetch)
+    replaced: list[tuple[str, str]] = []
+    real_replace = mind_feed.os.replace
+    monkeypatch.setattr(mind_feed.os, "replace", lambda a, b: (replaced.append((str(a), str(b))), real_replace(a, b))[1])
+    feed.handle_line("F pick_loop_full_arm_repick_real_20261208T174137Z")
+    feed.handle_line(f"K {time.time()}")  # the box's clock: the same as ours here
+    feed.handle_line("L look_0003.jpg")
+    assert feed.deliver_look() is True
+    target = tmp_path / "cameras" / "overhead_d435.jpg"
+    assert target.read_bytes() == JPEG and asked == [("pick_loop_full_arm_repick_real_20261208T174137Z", "look_0003.jpg")]
+    # written beside the target and renamed over it: the recorder's tap never reads half a frame
+    assert len(replaced) == 1 and replaced[0][1] == str(target) and Path(replaced[0][0]).parent == target.parent
+    assert sorted(p.name for p in target.parent.iterdir()) == ["overhead_d435.jpg"]
+    assert time.time() - target.stat().st_mtime == pytest.approx(2.0, abs=1.0)  # stamped when the picture was taken
+    # the tap that data-recorder.service already runs reads it as a frame
+    from data_recorder.taps import JpegFileTap
+
+    class Images:
+        def __init__(self) -> None:
+            self.images: list[tuple[str, bytes]] = []
+
+        def at(self, **_):
+            import contextlib
+            return contextlib.nullcontext()
+
+        def image(self, camera: str, data: bytes) -> None:
+            self.images.append((camera, data))
+
+    images = Images()
+    assert JpegFileTap(target, "overhead_d435", images).poll_once() == 1 and images.images == [("overhead_d435", JPEG)]
+    # the same frame named again (the tail reconnected) is not sent twice
+    feed.handle_line("L look_0003.jpg")
+    assert feed.deliver_look() is False and len(asked) == 1
+
+
+def test_a_look_frame_that_is_old_torn_or_refused_is_never_shown_as_live(tmp_path: Path, monkeypatch):
+    import urllib.error
+
+    answers: list = []
+    feed = look_feed(tmp_path, monkeypatch, lambda folder, name: answers.pop(0)())
+    target = tmp_path / "cameras" / "overhead_d435.jpg"
+    feed.handle_line("F pick_loop_full_arm_repick_real_20261208T174137Z")
+    feed.handle_line(f"K {time.time()}")
+
+    answers.append(lambda: (JPEG, time.time() - 3 * 3600.0))  # the last look of a session that ended hours ago
+    feed.handle_line("L look_0001.jpg")
+    assert feed.deliver_look() is False and not target.exists()
+    assert "look_0001.jpg" in feed.state.look_note and "3.0 h old" in feed.state.look_note
+
+    answers.append(lambda: (JPEG[:-2], time.time()))  # read while the box was still writing it
+    feed.handle_line("L look_0002.jpg")
+    assert feed.deliver_look() is False and not target.exists() and "not a whole JPEG" in feed.state.look_note
+
+    def refused():
+        raise urllib.error.HTTPError("http://box:8077/files/runs/x/looks/look_0003.jpg", 404, "Not Found", None, None)
+
+    answers.append(refused)
+    feed.handle_line("L look_0003.jpg")
+    assert feed.deliver_look() is False and not target.exists()
+    assert "HTTP 404" in feed.state.look_note and "look_0003.jpg" in feed.state.look_note
+    # WHY no second ask straight away: each refused GET bumps the box server's `refused` counter
+    feed.handle_line("L look_0004.jpg")
+    assert feed.deliver_look() is False and answers == []  # the fetcher was not called again
+    assert feed.state.stats["looks_written"] == 0
+
+
+def test_no_look_file_configured_means_no_fetch(tmp_path: Path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    make_pin(runtime, 1, ["PlanReady"])
+    feed, _ = quiet_feed(tmp_path, monkeypatch, runtime=runtime)
+    feed.fetch_look = lambda *_: pytest.fail("fetched with nowhere to put it")
+    feed.handle_line("F pick_loop_full_arm_repick_real_20261208T174137Z")
+    feed.handle_line("L look_0001.jpg")
+    assert feed.deliver_look() is False
+
+
+def test_the_look_file_and_the_box_file_server_come_from_the_rig():
+    config = mind_feed.config_from_rig(RIG_TOML)
+    assert config.look_file == Path("/run/user/1000/data-recorder/cameras/overhead_d435.jpg")
+    assert mind_feed.look_url(config, "pick_loop_x_real_20261208T174137Z", "look_0003.jpg") == \
+        f"http://{config.host}:8077/files/runs/pick_loop_x_real_20261208T174137Z/looks/look_0003.jpg"
+    for folder, name in (("../etc", "look_0001.jpg"), ("pick_loop_x", "passwd"), ("pick_loop_x", "look_1.jpg; rm -rf x")):
+        with pytest.raises(ValueError):
+            mind_feed.look_url(config, folder, name)
+
+
+def test_the_ssh_way_to_a_look_frame_only_reads(tmp_path: Path):
+    """--looks-over-ssh (for a box whose file server does not serve looks/): one `cat` at the tail's priority, nothing else."""
+    config = mind_feed.FeedConfig(host="box", ssh_key=None)
+    argv = mind_feed.ssh_look_argv(config, "pick_loop_x_real_20261208T174137Z", "look_0003.jpg")
+    assert argv[0] == "ssh" and argv[-2] == "root@box"
+    from data_recorder.box_pull import BOX_RUNS  # the host path of the arm container's run folders
+
+    assert argv[-1] == f"exec nice -n 19 ionice -c3 cat {BOX_RUNS}/pick_loop_x_real_20261208T174137Z/looks/look_0003.jpg"
+    with pytest.raises(ValueError):
+        mind_feed.ssh_look_argv(config, "pick_loop_x", "look_1.jpg; reboot")
+    frame = tmp_path / "look_0003.jpg"
+    frame.write_bytes(JPEG)
+    assert mind_feed.ssh_look(["cat", str(frame)]) == (JPEG, None)  # no clock comes with it
+    with pytest.raises(OSError):
+        mind_feed.ssh_look(["cat", str(tmp_path / "missing.jpg")])
+
+
+# (4) the tree's rows as coded events
+
+
+def tree_fixture(bt_tree, folder: Path) -> list[tuple[Observation, list]]:
+    steps = mind_state.TreeSteps(bt_tree)
+    return [(o, steps.events(o)) for o in mind_feed.folder_observations(folder)]
+
+
+def test_tree_rows_become_step_events(bt_tree):
+    import logging
+
+    events = [event for _, coded in tree_fixture(bt_tree, TODAY_FOLDER) for event in coded]
+    codes = [code for code, *_ in events]
+    assert codes.count("pick.step.entered") == 21  # one per controller play that started: 10 ready, 10 pick, 1 place
+    left = [(args["step"], args["result"]) for code, _, _, args in events if code == "pick.step.left"]
+    assert left.count(("ExecuteGraspMotion", "ok")) == 10
+    # 9 ready plays on the pick path and the one after the loop said stop, which is WindDown's (derive_bt's rule)
+    assert left.count(("GoToReady", "ok")) == 9 and left.count(("WindDown", "ok")) == 1
+    # the place play: the tree description names no node for it, so the event keeps the play's name and invents no step
+    assert [args["play"].split("-")[0] for code, _, _, args in events if code == "pick.step.left" and args["step"] == ""] == ["place"]
+    assert left.count(("DetectGrasps", "ok")) == 13 and left.count(("ChooseGrasp", "ok")) == 13  # each leaf call that returned
+    decisions = [(level, args) for code, level, _, args in events if code == "pick.decision"]
+    assert len(decisions) == 21 and all(args["result"] in ("fail", "pending", "success") for _, args in decisions)
+    assert all(level == (logging.WARNING if args["result"] == "fail" else logging.INFO) for level, args in decisions)
+    # the loop says stop, winds down (the last decisions, a ready play), then says finished
+    assert codes.count("pick.loop.stop") == 1 and codes[-1] == "pick.loop.finished"
+    assert codes.index("pick.loop.stop") < len(codes) - 1
+    # where in the tree: every step names its node; only a failure carries the node's full path (it is ~250 characters)
+    assert all(args.get("node") for code, _, _, args in events if code.startswith("pick.step.") and args["step"])
+    assert all(("node_path" in args) == (args.get("result") == "fail") for _, _, _, args in events)
+    assert max(len(text) + sum(len(str(k)) + len(str(v)) + 2 for k, v in args.items()) for code, _, text, args in events
+               if code.startswith("pick.step.") and args.get("result") != "fail") < 160  # an ordinary step stays one short line
+
+
+def test_a_failed_play_is_one_warning_event_that_names_its_node(bt_tree):
+    import logging
+
+    rows = tree_fixture(bt_tree, TRIP_FOLDER)
+    aborted = next(coded for o, coded in rows if o.record.get("event") == "aborted")
+    assert len(aborted) == 1
+    code, level, text, args = aborted[0]
+    assert (code, level) == ("pick.step.left", logging.WARNING)
+    assert args["step"] == "ExecuteGraspMotion" and args["result"] == "fail" and args["play"] == "pick-33553"
+    assert args["node"] == "ExecuteGraspMotion" and args["kind"] == "subtree" and args["detail"] == "trip"
+    assert "pick-33553" in text and "aborted" in text and "trip" in text
+    refused = next(coded for o, coded in rows if o.record.get("event") == "refused")
+    code, level, text, args = refused[0]
+    # a play the tree description has no node for: said as the box said it, no node invented for it
+    assert (code, level, args["result"], args["play"]) == ("pick.step.left", logging.WARNING, "fail", "hold-47392")
+    assert args["step"] == "" and "node" not in args and "not_admitted" in args["detail"]
+    retaken = next(coded for o, coded in rows if o.record.get("state") == "wrist_trip_retaken")
+    assert [(code, level) for code, level, *_ in retaken] == [("pick.loop.event", logging.WARNING)]
+    assert retaken[0][3]["state"] == "wrist_trip_retaken" and retaken[0][3]["reason"] == "wrist_tracking"
+
+
+def test_no_tree_event_can_fire_a_dump_but_the_stock_failure_code_would(bt_tree):
+    """The trigger rules of the real rig, read from its TOML: nothing the feed sends for a tree row matches one, while the
+    stock `bt.node_failure` for the very same failed node does (so this check can fail)."""
+    import tomllib
+
+    from data_recorder import triggers
+
+    rules = triggers.rules_from_tables(tomllib.loads(RIG_TOML.read_text())["trigger"], str(RIG_TOML))
+    sent = [event for folder in (TODAY_FOLDER, TRIP_FOLDER) for _, coded in tree_fixture(bt_tree, folder) for event in coded]
+    assert len(sent) > 150
+    assert [(code, level) for code, level, _, _ in sent if triggers.first_match(rules, code, level) is not None] == []
+    failed = [args for code, _, _, args in sent if args.get("result") == "fail" and "node" in args]
+    assert len(failed) > 20
+    stock = triggers.bt_row_event({"type": "tick", "node": failed[0]["node"], "path": failed[0]["node_path"],
+                                   "kind": failed[0]["kind"], "status": "FAILURE"})
+    assert stock is not None and triggers.first_match(rules, stock[0], stock[1]).name == "bt node failure"
+
+
+def test_a_line_is_published_once_as_its_coded_event_or_else_as_a_plain_line(bt_tree):
+    out = Captured()
+    steps = mind_state.TreeSteps(bt_tree)
+    for observation in mind_feed.folder_observations(TODAY_FOLDER):
+        mind_feed.publish_line(out, out, observation, steps, run=TODAY_FOLDER.name)
+    assert len(out.coded) == 131  # every tree row of the session, once
+    assert all(args["run"] == TODAY_FOLDER.name for _, _, _, args, _ in out.coded)
+    assert len(out.plain) == 31 and all(text.startswith("mind: ") for _, text in out.plain)  # the attempts lines
+    assert not any("tree:" in text for _, text in out.plain)  # a tree row is never sent twice
+    assert sum(1 for entity, _ in out.logged if entity == "/mind/log") == 162  # the Mind tab's own log shows every line
+    assert any(entity.startswith("/tracking_errors/max_mm/") for entity, _ in out.logged)
+    # history (lines that were already on the box when the feed joined): shown, never re-sent as coded events
+    out = Captured()
+    steps = mind_state.TreeSteps(bt_tree)
+    for observation in mind_feed.folder_observations(TODAY_FOLDER)[:20]:
+        mind_feed.publish_line(out, out, observation, steps, run=TODAY_FOLDER.name, coded=False)
+    assert out.coded == [] and len(out.plain) == 20
+
+
+def test_coded_events_leave_through_the_recorders_own_tap(bt_tree):
+    """One datagram per event on wire data-recorder-tap/1, with its code, level, args and the row's own time."""
+    import socket
+
+    from data_recorder import triggers
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as door:
+        door.bind(("127.0.0.1", 0))
+        door.settimeout(2.0)
+        outlet = mind_feed.TapOutlet(door.getsockname()[1])
+        observation, coded = next((o, c) for o, c in tree_fixture(bt_tree, TRIP_FOLDER) if o.record.get("event") == "aborted")
+        mind_feed.publish_line(outlet, None, observation, _Fixed(coded), run=TRIP_FOLDER.name)
+        message = json.loads(door.recvfrom(65535)[0])
+        door.settimeout(0.2)
+        with pytest.raises(TimeoutError):
+            door.recvfrom(65535)  # one row, one datagram
+    assert message["stream"] == "event" and message["code"] == "pick.step.left" and message["level"] == "WARN"
+    assert message["source"] == "mind_feed" and message["wall"] == pytest.approx(observation.wall)
+    assert message["args"]["result"] == "fail" and message["args"]["run"] == TRIP_FOLDER.name
+    event = triggers.event_of_wire(message)
+    assert event is not None and "[pick.step.left]" in event.describe()
+
+
+class _Fixed:
+    def __init__(self, coded: list) -> None:
+        self.coded = coded
+
+    def events(self, _observation: Observation) -> list:
+        return self.coded
+
+
+def test_lines_already_on_the_box_when_the_feed_joins_are_history(tmp_path: Path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    make_pin(runtime, 1, ["PlanReady", "DetectGrasps"])
+    feed, captured = quiet_feed(tmp_path, monkeypatch, runtime=runtime)
+    row = 'T tree {"kind": "event", "fields": {"leaf": "%s", "error": ""}}'
+    feed.handle_line(f"V {mind_feed.PROTOCOL} 1 0.0")
+    feed.handle_line("F pick_loop_full_arm_repick_real_20261208T174137Z")
+    feed.handle_line(row % "PlanReady")  # written before the feed started: the box prints it in the same burst as F
+    feed.handle_line("K 1796751801.0")
+    feed.handle_line(row % "DetectGrasps")  # written while the feed watches
+    feed.publish_once()
+    assert [(code, args["step"]) for code, _, _, args, _ in captured.coded] == [("pick.step.left", "DetectGrasps")]
+    assert any("1 earlier line" in text for _, text in captured.plain)  # and it says what it did not re-send
+    # the tail reconnects and prints the folder again from its start: nothing is sent a second time
+    feed.handle_line(f"V {mind_feed.PROTOCOL} 2 0.0")
+    feed.handle_line("F pick_loop_full_arm_repick_real_20261208T174137Z")
+    feed.handle_line(row % "PlanReady")
+    feed.publish_once()  # mid-burst: fewer lines than were already sent
+    feed.handle_line(row % "DetectGrasps")
+    feed.handle_line("K 1796751802.0")
+    feed.handle_line(row % "PlanReady")  # a new row after the reconnect
+    feed.publish_once()
+    assert [args["step"] for _, _, _, args, _ in captured.coded] == ["DetectGrasps", "PlanReady"]
+
+
+def test_replay_writes_tracking_look_frames_and_step_events_to_a_file_only(tmp_path: Path, bt_tree, monkeypatch):
+    import shutil
+
+    monkeypatch.setattr(mind_feed, "load_trees", lambda *_a, **_k: ({"v1": mind_state.V1_TREE, "bt": bt_tree}, "fixture"))
+    monkeypatch.setattr(mind_feed, "TapOutlet", lambda *_a, **_k: pytest.fail("a replay must never open the live tap"))
+    folder = tmp_path / TODAY_FOLDER.name
+    shutil.copytree(TODAY_FOLDER, folder)
+    (folder / "looks").mkdir()
+    (folder / "looks" / "look_0001.jpg").write_bytes(JPEG)
+    out = mind_feed.replay(folder, tmp_path / "today.rrd")
+    from data_recorder.viewer import rerun_binary
+
+    printed = subprocess.run([rerun_binary(), "rrd", "print", str(out)], capture_output=True, text=True).stdout
+    for entity in ("/tracking_errors/max_mm/park-_hover/real", "/tracking_errors/end_mm/lift-_park/real",
+                   "/tracking_errors/j1_deg/look/real", "/devices/overhead_d435/image/real", "/events/real", "/mind/log"):
+        assert entity in printed, entity

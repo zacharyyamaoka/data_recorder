@@ -5,8 +5,13 @@
 
 What it reads, all read-only and with nothing deployed to the box:
 - ONE SSH session to the box's host OS (`remote_loop`, `nice -n 19 ionice -c3`, as box_tap.py): the newest run folder's
-  attempts.jsonl / tree_events.jsonl lines as they are written, and joints.json at <= 5 Hz for the Body tab's composed
-  layout and 3D arm. It forks nothing in steady state, writes nothing, and dies with the session.
+  attempts.jsonl / tree_events.jsonl lines as they are written, the name of each new look frame (looks/look_NNNN.jpg), and
+  joints.json at <= 5 Hz for the Body tab's composed layout and 3D arm. It forks nothing in steady state, writes nothing,
+  and dies with the session.
+- `GET http://<box>:8077/files/runs/<folder>/looks/<look>.jpg` once per look (about every 10 s in a session): the overhead
+  camera's picture the grasp was ranked on, from the box recorder's read-only file server.
+- The newest pinned tree stack (`/home/bam/bam_rig_runtime/armhold-next<N>/tree_stack`), re-checked every minute: when a
+  newer pin appears the behaviour-tree description is read again, so a renamed or added node gets its lane without a restart.
 - `GET http://<box>/api/status` at 0.5 Hz: the supervisor's services, the arm heartbeat (program, mode, phase), the box recorder.
 - The recorder's own discovery doc (each device's newest sample, the box link), /proc (listening ports, which helpers run),
   the rig TOML and the box release's compose file from git (`git show HEAD:release/docker-compose.yml`).
@@ -14,10 +19,15 @@ What it reads, all read-only and with nothing deployed to the box:
 What it writes:
 - Status through the recorder's own tap (`data_recorder.tap.Publisher`, UDP 127.0.0.1:47800), so BOTH backends (Rerun and
   Foxglove) get it, under names that read in an MCAP too: lanes `bt.program`, `bt.now`, `bt.<program>.<NN_node>`,
-  `hw.<device>`, `system.<service>`; notes `bt.now`, `hw.table`, `system.launched`; plain event lines.
+  `hw.<device>`, `system.<service>`; notes `bt.now`, `hw.table`, `system.launched`; plain event lines; and each tree row as
+  a coded event (`pick.step.entered` / `pick.step.left` / `pick.decision` / `pick.loop.*`: mind_state.TreeSteps), which the
+  recorder keeps in events.jsonl, so `robot-view --find` lists the steps. None of these codes fires a ring dump.
+- The look frame into the file the recorder's own jpeg-file tap already watches (the rig's `overhead_d435` camera file),
+  written beside it and renamed over it, stamped with the time the picture was taken.
 - Rerun-only drawing straight into the live recording (same application id and recording id as the recorder, from its
   discovery doc, like live.RerunLive): the tree graph `/mind/tree`, the system graph `/system/graph`, the Body tab's
-  `/robot/<part>/<signal>/real` and the 3D arm `/world/real/robot`, and the four-tab blueprint (rerun_layouts.live_tabs).
+  `/robot/<part>/<signal>/real` and the 3D arm `/world/real/robot`, the tracking error of each move of a finished cycle
+  `/tracking_errors/<max_mm|end_mm|j1_deg>/<move>/real`, and the four-tab blueprint (rerun_layouts.live_tabs).
 
 WHY a sidecar (2026-12-07): data-recorder.service and its tap code have a peer's edits in flight; this adds the view without
 touching them. docs/patches/service-live-tabs.patch is the change that makes the recorder send the same blueprint itself.
@@ -39,9 +49,11 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -60,6 +72,11 @@ STATUS_PERIOD_S = 2.0  # /api/status at 0.5 Hz (the brief's ceiling)
 PUBLISH_PERIOD_S = 1.0
 JOINTS_HZ = 5.0
 FEED_STALE_S = 30.0
+TREE_RECHECK_S = 60.0  # how often the newest tree pin is looked for (a glob and one `git rev-parse`)
+LOOK_FRESH_S = 60.0  # a look frame older than this on the box's own clock is history: never written as a live picture
+LOOK_REFUSED_BACKOFF_S = 600.0  # after the box's file server refuses a look frame: each refused GET bumps its `refused` counter
+LOOK_TRIES = 3  # a frame read while the box is still writing it is asked for again, this many times
+LOOK_SERVER_PORT = 8077  # the box recorder's read-only file server (remote_pull.DEFAULT_PORT)
 REASSERT_AFTER_S = (4.0, 15.0, 30.0)  # after a viewer or a new series: robot-view sends its layout once history has loaded
 LIGHT_URDF = Path.home() / ".cache/cad2robot-build/light/09374d7/bam_fb_v2/urdf/bam_fb_v2.urdf"
 RUNTIME = Path("/home/bam/bam_rig_runtime")
@@ -73,20 +90,21 @@ J2, C1 = "revolute_6", "revolute_7"
 def remote_loop(runs: str = BOX_RUNS, joints: str = REMOTE_JOINTS, homed: str = REMOTE_HOMED, joints_hz: float = JOINTS_HZ) -> str:
     """The bash loop the box runs (read-only by construction; tests/test_mind_feed.py runs it locally on a fake box):
     `F <folder>` when a newer `pick_loop_*_real_*` run folder appears, `T attempts|tree <line>` for each new line of its
-    attempts.jsonl / tree_events.jsonl (whole lines only: a half-written line waits for its end), `J <joints.json>` when it
-    changed (<= joints_hz), `H <homed map>` every 10 s when it changed, `K <box clock>` once a second."""
+    attempts.jsonl / tree_events.jsonl (whole lines only: a half-written line waits for its end), `L <look_NNNN.jpg>` when a
+    newer look frame appears in its looks/ (checked once a second, a glob: no fork), `J <joints.json>` when it changed
+    (<= joints_hz), `H <homed map>` every 10 s when it changed, `K <box clock>` once a second."""
     period = 1.0 / joints_hz
     every = max(1, round(joints_hz))
     return f"""R={shlex.quote(runs)}; J={shlex.quote(joints)}; H={shlex.quote(homed)}
 P={period:.3f}; EVERY={every}; FOLDER_EVERY={every * 2}; HOMED_EVERY={every * 10}
 exec 3<> <(:)
 printf 'V {PROTOCOL} %s %s\\n' "$$" "$EPOCHREALTIME"
-f=; lj=; lh=; i=0; pa=; pt=; oa=; ot=
+f=; lj=; lh=; ll=; i=0; pa=; pt=; oa=; ot=
 while :; do
   if (( i % FOLDER_EVERY == 0 )); then
     fs=("$R"/pick_loop_*_real_*/); n=${{fs[-1]%/}}
     if [ -d "$n" ] && [ "$n" != "$f" ]; then
-      f=$n; exec 4<&- 5<&-; oa=; ot=; pa=; pt=
+      f=$n; exec 4<&- 5<&-; oa=; ot=; pa=; pt=; ll=
       printf 'F %s\\n' "${{f##*/}}"
     fi
   fi
@@ -101,6 +119,10 @@ while :; do
     while [ -n "$ot" ] && (( k < 400 )); do
       l=; if IFS= read -r l <&5; then printf 'T tree %s\\n' "$pt$l"; pt=; k=$((k + 1)); else pt+=$l; break; fi
     done
+    if (( i % EVERY == 0 )); then
+      ls=("$f"/looks/look_*.jpg); n=${{ls[-1]}}
+      if [ -f "$n" ] && [ "$n" != "$ll" ]; then ll=$n; printf 'L %s\\n' "${{n##*/}}"; fi
+    fi
   fi
   j=; IFS= read -r -d '' j < "$J" 2>/dev/null
   if [ -n "$j" ] && [ "$j" != "$lj" ]; then lj=$j; printf 'J %s\\n' "${{j//$'\\n'/}}"; fi
@@ -160,8 +182,21 @@ class FeedState:
     status_error: str = ""
     link_state: str = "connecting"
     link_error: str = ""
+    # WHY history: the tail prints the newest folder from its first line, so a feed that starts part-way through a session
+    # (or beside one that ended hours ago) gets lines that happened before it looked. They are shown; they are not re-sent as
+    # coded events (events.jsonl would get them again on every restart, stamped now). `joining` is True until the box's first
+    # keepalive after the first folder: everything before it arrived in that one burst.
+    joining: bool = True
+    history_lines: int = 0  # how many of `lines`, from the start, are history
+    box_clock_offset: float | None = None  # the box's clock minus ours (its `K` keepalive), for a look frame's age
+    look_pending: str = ""  # the newest look frame the box named and the feed has not fetched yet
+    look_pending_history: bool = False  # it was named in the joining burst (it may be hours old)
+    look_note: str = ""  # one plain sentence about the look frames (the newest one written, or why not)
     stats: dict[str, int] = field(default_factory=lambda: {"connects": 0, "lines": 0, "folders": 0, "malformed": 0, "joint_docs": 0,
-                                                           "status_polls": 0, "status_errors": 0, "published": 0})
+                                                           "status_polls": 0, "status_errors": 0, "published": 0,
+                                                           "coded_events": 0, "tree_reloads": 0, "looks_named": 0,
+                                                           "looks_written": 0, "looks_stale": 0, "looks_torn": 0,
+                                                           "looks_refused": 0, "looks_errors": 0})
 
 
 # ── the outlets: the tap (live) or a Recorder writing into a stream (replay) ─────────────────────────────────────────────
@@ -183,6 +218,10 @@ class TapOutlet:
 
     def event(self, text: str, level: str, wall: float) -> None:
         self.publisher.event(text, level, wall=wall)
+
+    def coded_event(self, code: str, text: str, level: int, wall: float, args: Mapping[str, Any]) -> None:
+        """A coded event (the recorder keeps it in events.jsonl and checks its trigger rules against it)."""
+        self.publisher.event(text, level, wall, code=code, source=EVENT_SOURCE, args=dict(args))
 
 
 class StreamOutlet:
@@ -210,6 +249,22 @@ class StreamOutlet:
     def event(self, text: str, level: str, wall: float) -> None:
         self._at(wall)
         self.recorder.event(text, level)
+
+    def coded_event(self, code: str, text: str, level: int, wall: float, args: Mapping[str, Any]) -> None:
+        """The line the recorder's UdpTap logs for the same datagram: `[code] mind_feed: text (args)` at its level."""
+        from data_recorder.tap import level_name
+        from data_recorder.triggers import Event
+
+        self._at(wall)
+        self.recorder.event(Event(code, {str(k): str(v) for k, v in args.items()}, level, text, EVENT_SOURCE).describe(),
+                            level_name(level))
+
+    def image(self, camera: str, data: bytes, wall: float) -> None:
+        self._at(wall)
+        self.recorder.image(camera, data)
+
+
+EVENT_SOURCE = "mind_feed"  # who sent a coded event (events.jsonl's `source`)
 
 
 # ── drawing (Rerun only) ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -239,6 +294,38 @@ def draw_log(stream: Any, level: str, text: str, wall: float) -> None:
     stream.set_time(rerun_layouts.TIMELINE, timestamp=wall)
     colour = {"WARN": (230, 160, 40), "ERROR": (215, 60, 60)}.get(level)
     stream.log(rerun_layouts.MIND_LOG, rr.TextLog(text, level=level, color=colour))
+
+
+def draw_tracking(stream: Any, rows: Sequence[mind_state.TrackingRow]) -> None:
+    """Each move's tracking error as a time series at the moment the move ended: `/tracking_errors/<quantity>/<move>/real`
+    (mind_state.tracking_rows; mm and degrees, as the box reported them). Rerun only: the tap's wire has no scalar stream.
+    WHY no static legend name for "park->hover" (its path part is "park-_hover"): a static row adds a row to every series,
+    which Rerun's reader counts (recorder._scalar's WHY)."""
+    if not rows:
+        return
+    import rerun as rr
+
+    for row in rows:
+        stream.set_time(rerun_layouts.TIMELINE, timestamp=row.wall)
+        stream.log(rerun_layouts.tracking_path(row.quantity, row.move), rr.Scalars(row.value))
+
+
+def publish_line(outlet: Any, stream: Any, observation: Observation, steps: Any, *, run: str = "", coded: bool = True) -> None:
+    """One line the box wrote, published once (the live feed and a replay both come through here): as its coded events when it
+    has any (a tree row: `steps.events`), else as one plain line in plain words; into the Mind tab's own log; and its tracking
+    errors as series. `coded=False` (history: the line happened before the feed looked) sends the plain line only.
+    WHY not both for a tree row: the recorder logs a coded event as a line too, so /events would say everything twice."""
+    said = mind_state.describe(observation)
+    events = steps.events(observation) if steps is not None else []  # always asked: the steps are read in order
+    if coded and events:
+        for code, level, text, args in events:
+            outlet.coded_event(code, text, level, observation.wall, {**args, "run": run})
+    elif said is not None:
+        outlet.event(f"mind: {said[1]}", said[0], observation.wall)
+    if stream is not None:
+        if said is not None:
+            draw_log(stream, said[0], said[1], observation.wall)
+        draw_tracking(stream, mind_state.tracking_rows(observation))
 
 
 def draw_system(stream: Any, graph: cell_state.SystemGraph, wall: float) -> None:
@@ -482,11 +569,88 @@ def load_trees(tree_stack: Path | None, root: str = "PickLoopSequential") -> tup
         return trees, f"bt tree unavailable: {type(error).__name__}: {error}"
 
 
+def tree_key(tree_stack: Path | None) -> tuple[str, str]:
+    """What tells one pin's tree from another's: where the stack is and its robot_skills commit."""
+    if tree_stack is None:
+        return "", ""
+    return str(tree_stack), _git(tree_stack / "robot_skills", "rev-parse", "--short", "HEAD")
+
+
 def _git(repo: Path, *args: str) -> str:
     try:
         return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
+
+
+# ── the look frame (the overhead camera's picture a grasp was ranked on) ─────────────────────────────────────────────────
+
+_RUN_FOLDER = re.compile(r"^pick_loop_[A-Za-z0-9_]+$")
+_LOOK_NAME = re.compile(r"^look_\d+\.jpg$")
+
+
+def _checked_look(folder: str, name: str) -> None:
+    """WHY checked: both come from the box's output and go into a URL or a remote command."""
+    if not _RUN_FOLDER.match(folder) or not _LOOK_NAME.match(name):
+        raise ValueError(f"not a run folder's look frame: {folder!r} / {name!r}")
+
+
+def look_url(config: FeedConfig, folder: str, name: str) -> str:
+    """Where the box recorder's read-only file server has a look frame (remote_pull's /files/<tree>/<path>)."""
+    _checked_look(folder, name)
+    return f"http://{config.host}:{config.look_port}/files/runs/{folder}/looks/{name}"
+
+
+def http_look(url: str, timeout_s: float = 3.0) -> tuple[bytes, float | None]:
+    """(the frame's bytes, when the box wrote it on the box's clock: the server's X-Mtime header). One read-only GET."""
+    with urllib.request.urlopen(url, timeout=timeout_s) as response:
+        data = response.read()
+        try:
+            written = float(response.headers.get("X-Mtime") or "")
+        except ValueError:
+            written = None
+    return data, written
+
+
+def ssh_look_argv(config: FeedConfig, folder: str, name: str) -> list[str]:
+    """`cat` of the frame over its own SSH session, at the tail's priority (--looks-over-ssh: one fork on the box per look)."""
+    _checked_look(folder, name)
+    argv = ["ssh", *SSH_OPTIONS, "-p", str(config.ssh_port)]
+    if config.ssh_key:
+        argv += ["-i", str(config.ssh_key)]
+    return [*argv, f"root@{config.host}", f"exec nice -n 19 ionice -c3 cat {shlex.quote(f'{BOX_RUNS}/{folder}/looks/{name}')}"]
+
+
+def ssh_look(argv: Sequence[str], timeout_s: float = 8.0) -> tuple[bytes, float | None]:
+    done = subprocess.run(list(argv), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_s)
+    if done.returncode != 0:
+        raise OSError(f"ssh cat: {(done.stderr.decode(errors='replace').strip().splitlines() or [done.returncode])[-1]}")
+    return done.stdout, None  # no clock: the frame's age is unknown, so only a frame named while the feed watches is shown
+
+
+def whole_jpeg(data: bytes) -> bool:
+    """taps.JpegFileTap's own check: start and end markers, so a frame read mid-write is never passed on."""
+    return data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
+
+
+def write_frame(path: Path, data: bytes, taken_wall: float) -> None:
+    """The frame into the camera file the recorder's jpeg-file tap polls: written beside it, stamped with the time the
+    picture was taken (the tap logs a frame at its file time), then renamed over it, so the tap never reads half a frame."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+        os.utime(temporary, (taken_wall, taken_wall))
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def _age_words(seconds: float) -> str:
+    return f"{seconds:.0f} s" if seconds < 120 else f"{seconds / 60:.0f} min" if seconds < 7200 else f"{seconds / 3600:.1f} h"
 
 
 # ── /proc ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -538,6 +702,10 @@ class FeedConfig:
     control_cycle: Path = Path("/archive/datasets/bam_rig/minipc/control_cycle.jsonl")
     pull_status: Path = Path("/archive/datasets/bam_rig/minipc/pull_status.json")
     joints_hz: float = JOINTS_HZ
+    runtime: Path = RUNTIME  # where the pinned tree stacks are (armhold-next<N>/tree_stack)
+    look_file: Path | None = None  # the camera file the recorder's jpeg-file tap watches for the look frame; None: not fetched
+    look_port: int = LOOK_SERVER_PORT
+    looks_over_ssh: bool = False  # fetch a look frame with `ssh cat` instead of the box's file server
 
 
 def config_from_rig(path: Path, **overrides: Any) -> FeedConfig:
@@ -554,6 +722,10 @@ def config_from_rig(path: Path, **overrides: Any) -> FeedConfig:
     discovery = (rig.get("output") or {}).get("discovery")
     if discovery:
         values["discovery"] = Path(str(discovery)).expanduser()
+    # the look frame goes where the rig's own jpeg-file tap for that camera already looks: no new tap, no rig change
+    look = next((t for t in rig.get("tap") or () if t.get("kind") == "jpeg-file" and t.get("camera") == rerun_layouts.LOOK_CAMERA), {})
+    if look.get("path"):
+        values["look_file"] = Path(str(look["path"])).expanduser()
     values.update({k: v for k, v in overrides.items() if v is not None})
     return FeedConfig(**values)
 
@@ -566,7 +738,10 @@ class MindFeed:
         self.state = FeedState()
         self.lock = threading.Lock()
         self.rig: dict[str, Any] = tomllib.loads(config.rig_path.read_text()) if config.rig_path else {}
-        self.trees, self.tree_note = load_trees(config.tree_stack or newest_tree_stack())
+        stack = config.tree_stack or newest_tree_stack(config.runtime)
+        self.trees, self.tree_note = load_trees(stack)
+        self._tree_key, self._tree_loaded_note, self._tree_checked = tree_key(stack), self.tree_note, time.monotonic()
+        self._tree_version = 0
         self.body = rerun_layouts.body_parts(config.urdf)
         self.outlet = TapOutlet(config.udp_port)
         self.mind = MindPublisher(self.outlet, self.trees)
@@ -595,11 +770,22 @@ class MindFeed:
         self._live_devices: frozenset[str] = frozenset()
         self._logged = 0
         self._folder_logged = ""
+        self._history_said = ""
+        self.steps: mind_state.TreeSteps | None = None  # the current folder's tree rows -> coded events
+        # the look frame: fetch_look(folder, name) -> (bytes, when the box wrote it or None); tests put a stub here
+        if config.looks_over_ssh:
+            self.fetch_look: Any = lambda folder, name: ssh_look(ssh_look_argv(config, folder, name))
+        else:
+            self.fetch_look = lambda folder, name: http_look(look_url(config, folder, name))
+        self._look_wake = threading.Event()
+        self._look_done: tuple[str, str] = ("", "")
+        self._look_tries = 0
+        self._look_refused_until = 0.0
         self.command = " ".join(shlex.quote(a) for a in [sys.executable, "-m", "data_recorder.mind_feed", "--config", str(config.rig_path)])
 
     # lifecycle
     def start(self) -> None:
-        for name, target in (("tail", self._tail_loop), ("status", self._status_loop)):
+        for name, target in (("tail", self._tail_loop), ("status", self._status_loop), ("looks", self._look_loop)):
             thread = threading.Thread(target=target, name=f"mind-feed-{name}", daemon=True)
             thread.start()
             self._threads.append(thread)
@@ -702,9 +888,22 @@ class MindFeed:
         try:
             if tag == "F":
                 with self.lock:
+                    if payload.strip() != self.state.folder:
+                        self.state.history_lines = 0  # the same folder again (the tail reconnected) keeps its count
                     self.state.folder = payload.strip()
                     self.state.lines = []
                     self.state.stats["folders"] += 1
+            elif tag == "K":
+                with self.lock:
+                    self.state.box_clock_offset = float(payload) - now
+                    if self.state.folder:
+                        self.state.joining = False  # the burst that came with the first folder is over
+            elif tag == "L":
+                with self.lock:
+                    self.state.look_pending, self.state.look_pending_history = payload.strip(), self.state.joining
+                    self.state.stats["looks_named"] += 1
+                self._look_tries = 0
+                self._look_wake.set()
             elif tag == "T":
                 source, _, text = payload.partition(" ")
                 record = json.loads(text)
@@ -719,6 +918,8 @@ class MindFeed:
                             (source == "attempts" and record.get("utc") is None and record.get("wall_end") is None):
                         wall = now
                     self.state.lines.append(Observation(min(wall, now), "tree" if source == "tree" else "attempts", record))
+                    if self.state.joining:
+                        self.state.history_lines = len(self.state.lines)
             elif tag == "J":
                 document = json.loads(payload)
                 with self.lock:
@@ -736,6 +937,100 @@ class MindFeed:
         except (ValueError, TypeError, AttributeError, KeyError):
             with self.lock:
                 self.state.stats["malformed"] += 1
+
+    # the look frame
+    def _look_loop(self) -> None:
+        while not self._stop.is_set():
+            self._look_wake.wait(timeout=0.5)
+            self._look_wake.clear()
+            try:
+                self.deliver_look()
+            except Exception as error:  # noqa: BLE001 - a frame that cannot be written is said on the card, never fatal
+                with self.lock:
+                    self.state.look_note = f"look frames: {type(error).__name__}: {error}"
+                    self.state.stats["looks_errors"] += 1
+
+    def deliver_look(self) -> bool:
+        """Fetch the newest look frame the box named and write it to the recorder's camera file. True when a frame was written.
+        A frame is NOT written, and the note says why in plain words, when it is old on the box's own clock (the last look of
+        a session that ended), torn (read mid-write: asked for again), refused by the box's file server, or already shown."""
+        target = self.config.look_file
+        with self.lock:
+            folder, name, history = self.state.folder, self.state.look_pending, self.state.look_pending_history
+            offset = self.state.box_clock_offset
+        if target is None or not folder or not name or (folder, name) == self._look_done:
+            return False
+        if time.monotonic() < self._look_refused_until:
+            return False
+
+        def settle(note: str, counter: str, *, done: bool = True) -> bool:
+            with self.lock:
+                self.state.look_note = note
+                self.state.stats[counter] += 1
+                if done and self.state.look_pending == name:
+                    self.state.look_pending = ""
+            if done:
+                self._look_done = (folder, name)
+            return False
+
+        try:
+            data, written_box = self.fetch_look(folder, name)
+        except urllib.error.HTTPError as error:
+            self._look_refused_until = time.monotonic() + LOOK_REFUSED_BACKOFF_S
+            return settle(f"look frames: the box's file server answered HTTP {error.code} for {folder}/looks/{name} "
+                          f"(a file it does not serve); not asking again for {_age_words(LOOK_REFUSED_BACKOFF_S)}", "looks_refused")
+        except (OSError, ValueError) as error:  # the box did not answer: the next look is asked for as usual
+            return settle(f"look frames: {name} not fetched ({type(error).__name__}: {error})", "looks_errors")
+        now = time.time()
+        if not whole_jpeg(data):
+            self._look_tries += 1
+            return settle(f"look frames: {name} is not a whole JPEG yet ({len(data)} bytes, try {self._look_tries} of {LOOK_TRIES})",
+                          "looks_torn", done=self._look_tries >= LOOK_TRIES)
+        if written_box is not None and offset is None:
+            return False  # the box's clock is not known yet (its first keepalive is a moment away): asked again
+        if written_box is None:
+            if history:  # no clock to judge it by, and it was already there when the feed joined
+                return settle(f"look frames: {name} was on the box before the feed joined: not shown as live", "looks_stale")
+            age = 0.0
+        else:
+            age = max(0.0, (now + (offset or 0.0)) - written_box)
+            if age > LOOK_FRESH_S:
+                return settle(f"look frames: {name} is {_age_words(age)} old on the box: not shown as live", "looks_stale")
+        write_frame(target, data, now - age)
+        with self.lock:
+            self.state.look_note = f"look frames: {name} of {folder} ({len(data) / 1024:.0f} KB) written to {target}"
+            self.state.stats["looks_written"] += 1
+            if self.state.look_pending == name:
+                self.state.look_pending = ""
+        self._look_done = (folder, name)
+        return True
+
+    # the tree description
+    def refresh_trees(self) -> bool:
+        """Look for a newer tree pin (at most every TREE_RECHECK_S) and read its tree. True when the tree changed.
+        WHY: the description was read once at start, so after a pin that renames or adds a node the Mind tab's lanes for it
+        never lit until someone restarted the feed. A stack given by hand (--tree-stack) is never replaced.
+        WHY a pin that cannot be described keeps the tree in use: a pin is copied in over seconds; a half-copied one must
+        cost nothing, be said, and be tried again."""
+        if self.config.tree_stack is not None or time.monotonic() - self._tree_checked < TREE_RECHECK_S:
+            return False
+        self._tree_checked = time.monotonic()
+        stack = newest_tree_stack(self.config.runtime)
+        key = tree_key(stack)
+        if key == self._tree_key:
+            return False
+        trees, note = load_trees(stack)
+        if "bt" not in trees and "bt" in self.trees:
+            self.tree_note = f"{self._tree_loaded_note}; a newer pin ({stack}) could not be read ({note}): still drawing this one"
+            return False
+        self.trees, self.tree_note, self._tree_loaded_note, self._tree_key = trees, note, note, key
+        self._tree_version += 1
+        self.mind = MindPublisher(self.outlet, self.trees)  # every lane and the tree drawing go out again
+        self.steps = None
+        with self.lock:
+            self.state.stats["tree_reloads"] += 1
+        print(f"mind_feed: tree description re-read: {note}", file=sys.stderr)
+        return True
 
     # /api/status
     def _status_loop(self) -> None:
@@ -810,6 +1105,7 @@ class MindFeed:
 
     def publish_once(self) -> None:
         now = time.time()
+        self.refresh_trees()
         discovery = self._discovery()
         stream = self._ensure_stream(discovery)
         with self.lock:
@@ -817,23 +1113,29 @@ class MindFeed:
             lines, phases = list(state.lines), list(state.phases)
             folder, status, last_line = state.folder, state.status, state.last_line_wall
             status_fresh = status is not None and state.status_wall is not None and now - state.status_wall < 10.0
+            history_lines, joining, look_note = state.history_lines, state.joining, state.look_note
         arm = (status or {}).get("arm") or {}
         program = str(arm.get("program") or ("bt" if any(o.source == "tree" for o in lines) else "v1"))
         # WHY the run folder names the session, not the heartbeat's phase text: one place (the program's records) decides
         snapshot = derive(program, self.trees, lines, phases, session=folder)
         feed_age = None if last_line is None else now - last_line
         self.mind.publish(snapshot, now_wall=now, feed_age_s=feed_age, stream=stream, run=folder)
-        # the event log: each new box line once, in plain words (phases come from box_tap's own arm.phase events)
+        # the event log: each new box line once (phases come from box_tap's own arm.phase events)
         if folder != self._folder_logged:
-            self._folder_logged, self._logged = folder, 0
-        for observation in lines[self._logged:]:
-            said = mind_state.describe(observation)
-            if said is not None:
-                self.outlet.event(f"mind: {said[1]}", said[0], observation.wall)
-                if stream is not None:
-                    with self._stream_lock:
-                        draw_log(stream, said[0], said[1], observation.wall)
-        self._logged = len(lines)
+            self._folder_logged, self._logged, self.steps = folder, 0, None
+        if self.steps is None and "bt" in self.trees:
+            self.steps = mind_state.TreeSteps(self.trees["bt"])
+        with self._stream_lock:
+            # WHY min/max: after a reconnect the tail prints the folder again from its start, and for a moment there are
+            # fewer lines than were already published; they must not go out a second time
+            for index in range(min(self._logged, len(lines)), len(lines)):
+                publish_line(self.outlet, stream, lines[index], self.steps, run=folder,
+                             coded=index >= history_lines)
+        self._logged = max(self._logged, len(lines))
+        if history_lines and not joining and self._history_said != folder:
+            self._history_said = folder
+            self.outlet.event(f"mind: joined run {folder} part-way: {history_lines} earlier line{'s' if history_lines != 1 else ''} "
+                              f"shown here, not re-sent as coded events", "INFO", now)
         # hardware
         control = self._control()
         rows = cell_state.hardware_health(discovery, now, box_status=status if status_fresh else None, control=control,
@@ -866,7 +1168,8 @@ class MindFeed:
         launched = cell_state.launched_markdown(status if status_fresh else None, self.rig, cell_state.compose_services(compose_text),
                                                 compose_source, discovery, mind_command=self.command) \
             + "\n\n" + cell_state.connections_markdown(graph) + f"\n\n_{self.tree_note}_" + \
-            (f"\n\n_{self.body.reason}_" if self.body.reason else "") + (f"\n\n_{self.arm.note}_" if self.arm.note else "")
+            (f"\n\n_{self.body.reason}_" if self.body.reason else "") + (f"\n\n_{self.arm.note}_" if self.arm.note else "") + \
+            (f"\n\n_{look_note}_" if look_note else "")
         if launched != self._launched[0] or now - self._launched[1] > 60.0:
             self._launched = (launched, now)
             self.outlet.note(rerun_layouts.LAUNCHED_NOTE, launched, now)
@@ -881,7 +1184,7 @@ class MindFeed:
         if viewers - self._viewers or live_devices - self._live_devices:
             self._reassert_at = [now + delay for delay in REASSERT_AFTER_S]
         self._viewers, self._live_devices = viewers, live_devices
-        key = (self._recording_id, program, tuple(services), tuple(row.name for row in rows))
+        key = (self._recording_id, program, tuple(services), tuple(row.name for row in rows), self._tree_version)
         due = [t for t in self._reassert_at if t <= now]
         if stream is not None and self.send_blueprint and (key != self._blueprint_key or due):
             self._reassert_at = [t for t in self._reassert_at if t > now]
@@ -970,16 +1273,19 @@ def replay(folder: Path, out: Path, *, tree_stack: Path | None = None) -> Path:
     stream = rr.RecordingStream(APPLICATION_ID, recording_id=f"mind-replay-{folder.name}")
     out.parent.mkdir(parents=True, exist_ok=True)
     stream.save(str(out))
-    outlet = StreamOutlet(stream)
+    outlet = StreamOutlet(stream)  # WHY never TapOutlet here: a replay writes a file; it must not reach the live recorder
     publisher = MindPublisher(outlet, trees)
+    steps = mind_state.TreeSteps(trees["bt"]) if program == "bt" else None
     for index, observation in enumerate(observations):
         lines = [o for o in observations[: index + 1]]
         snapshot = derive(program, trees, lines, [], session=folder.name)
         publisher.publish(snapshot, now_wall=observation.wall, feed_age_s=0.0, stream=stream, run=folder.name)
-        said = mind_state.describe(observation)
-        if said is not None:
-            outlet.event(f"mind: {said[1]}", said[0], observation.wall)
-            draw_log(stream, said[0], said[1], observation.wall)
+        publish_line(outlet, stream, observation, steps, run=folder.name)
+    # the look frames the pull kept (rsync keeps the box's file time: when each picture was taken), where the live tap logs them
+    for look in sorted((folder / "looks").glob("look_*.jpg")):
+        data = look.read_bytes()
+        if whole_jpeg(data):
+            outlet.image(rerun_layouts.LOOK_CAMERA, data, look.stat().st_mtime)
     publisher.colours.apply(stream, now=True)
     blueprint = rerun_layouts.live_tabs(trees={program: trees[program]}, body=rerun_layouts.BodyParts(reason="replay: no joints"),
                                         active_tab=1)
@@ -997,7 +1303,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m data_recorder.mind_feed", description=__doc__.split("\n\n")[0])
     parser.add_argument("--config", type=Path, help="the rig TOML (box host, key, UDP port, discovery doc)")
     parser.add_argument("--urdf", type=Path, default=None, help=f"the arm's URDF for Body (default {LIGHT_URDF})")
-    parser.add_argument("--tree-stack", type=Path, default=None, help="robot_bt + robot_skills pin (default: newest armhold-next*)")
+    parser.add_argument("--tree-stack", type=Path, default=None,
+                        help="robot_bt + robot_skills pin (default: the newest armhold-next*, re-checked every minute)")
+    parser.add_argument("--looks-over-ssh", action="store_true",
+                        help="fetch each look frame with `ssh cat` (one fork on the box per look) instead of the box's :8077 file server")
     parser.add_argument("--seconds", type=float, default=None, help="stop after this long (default: run until stopped)")
     parser.add_argument("--replay", type=Path, help="a run folder: write its Mind tab to --out instead of running live")
     parser.add_argument("--out", type=Path, help="the .rrd --replay writes")
@@ -1010,7 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.config is None:
         parser.error("--config is required for the live feed")
-    config = config_from_rig(args.config, urdf=args.urdf, tree_stack=args.tree_stack)
+    config = config_from_rig(args.config, urdf=args.urdf, tree_stack=args.tree_stack, looks_over_ssh=args.looks_over_ssh or None)
     feed = MindFeed(config, send_blueprint=not args.no_blueprint)
     # WHY: systemd stops a unit with SIGTERM; as SystemExit it runs run()'s finally, which stops the ssh session and the FK
     # worker by their recorded process, never leaving them behind

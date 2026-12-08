@@ -12,7 +12,8 @@ recording has no layout switcher, so "switchable layouts" are tabs of one bluepr
   own joint plots (`/positions_deg/<joint>`), and says so in the tab's name.
 - **Mind**: the running-now card (`/notes/bt.now/real`), the program's tree as a graph coloured by node status
   (`/mind/tree`), one status lane per reporting node (`/lanes/bt.<program>.<NN_name>/real`) with the arm phase and box link
-  lanes, and the event log (`/events`).
+  lanes, the event log (`/events`), and the tracking error per move (`/tracking_errors/<quantity>/<move>/real`: how far the
+  arm was from where it was told to be on each move of a finished cycle, in mm and degrees).
 - **Hardware**: one lane per device (`/lanes/hw.<device>/real`: live / stale / no data / down), the table with each one's
   age (`/notes/hw.table/real`), and the boards' temperature and voltage.
 - **System**: the components and who talks to whom (`/system/graph`), each box service's lane (`/lanes/system.<service>/real`)
@@ -33,7 +34,7 @@ from typing import Any
 import rerun.blueprint as rrb
 
 from data_recorder.blueprint import camera_views
-from data_recorder.mind_state import V1_TREE, TreeNode, lane_nodes
+from data_recorder.mind_state import TRACKING_QUANTITIES, V1_TREE, TreeNode, lane_nodes
 from data_recorder.robots import JOINT_LABELS
 from data_recorder.schema import JOINT_FIELDS, device_root, lane_path, note_path, path_part
 
@@ -42,6 +43,8 @@ TIMELINE = "wall"
 TAB_NAMES = ("Body", "Mind", "Hardware", "System")
 NOW_NOTE, HARDWARE_NOTE, LAUNCHED_NOTE = "bt.now", "hw.table", "system.launched"
 TREE_ENTITY, SYSTEM_ENTITY, MIND_LOG = "/mind/tree", "/system/graph", "/mind/log"
+TRACKING_ROOT = "/tracking_errors"  # per move, from the finished cycle's record (NOT /tracking_errors_deg: per tick, per joint)
+LOOK_CAMERA = "overhead_d435"  # the camera whose look frame each grasp is ranked on
 WORLD_ROOT = "/world/real"  # the 3D arm: /world/real/robot (robot_viewer's /world/<source>/robot)
 PROGRAM_LANE, NOW_LANE = "bt.program", "bt.now"
 TAP_LANES = ("arm_phase", "box_link")  # box_tap.py's own lanes, invisible in the recorder's default layout
@@ -70,6 +73,11 @@ def hardware_lane(name: str) -> str:
 
 def system_lane(service: str) -> str:
     return f"system.{service}"
+
+
+def tracking_path(quantity: str, move: str) -> str:
+    """One move's series: `/tracking_errors/max_mm/park-_hover/real` (the move's name as the box wrote it, made path-safe)."""
+    return f"{TRACKING_ROOT}/{path_part(quantity)}/{path_part(move)}/{DOMAIN}"
 
 
 def lane_entity(component: str) -> str:
@@ -256,6 +264,19 @@ def mind_lanes(trees: Mapping[str, TreeNode]) -> list[str]:
     return out
 
 
+TRACKING_TITLES = {"max_mm": "largest during the move", "end_mm": "when the move ended", "j1_deg": "pan joint J1"}
+
+
+def tracking_views() -> rrb.Container:
+    """Intent vs actual, move by move: one plot per quantity the box reports, one series per move (its own name in the legend).
+    WHY three plots, not one: mm and degrees share no axis, and the largest error (~10 mm mid-move) would flatten the end error
+    (~0.3 mm) it is plotted with. WHY the lane window: a point arrives per move of a finished cycle (~10 s apart)."""
+    return rrb.Tabs(*(rrb.TimeSeriesView(origin=f"{TRACKING_ROOT}/{quantity}",
+                                         name=f"tracking error per move · {TRACKING_TITLES[quantity]} [{unit}] [{quantity}]",
+                                         time_ranges=_window(LANE_WINDOW_S))
+                      for quantity, unit in TRACKING_QUANTITIES.items()), name="tracking error per move")
+
+
 def mind_tab(trees: Mapping[str, TreeNode]) -> rrb.Container:
     title = " | ".join({"v1": "v1 cycle", "bt": "PickLoopSequential"}.get(p, p) for p in trees)
     lanes = [lane_entity(component) for component in mind_lanes(trees)] + [lane_entity(lane) for lane in TAP_LANES]
@@ -270,7 +291,8 @@ def mind_tab(trees: Mapping[str, TreeNode]) -> rrb.Container:
                                   time_ranges=_window(LANE_WINDOW_S)),
             rrb.Tabs(rrb.TextLogView(origin=MIND_LOG, name="program steps (mind log)"),
                      rrb.TextLogView(origin="/events", name="every recorder event")),
-            column_shares=[3, 2]),
+            tracking_views(),
+            column_shares=[3, 2, 2]),
         row_shares=[3, 2], name="Mind")
 
 
@@ -383,4 +405,4 @@ def view_entities(view: Any) -> list[str]:
 
 
 __all__ = ["BodyParts", "TAB_NAMES", "body_parts", "body_tab", "hardware_tab", "live_tabs", "live_tabs_layout", "mind_lanes", "mind_tab",
-           "robot_signal_path", "system_tab", "tab_names", "view_entities", "walk_views"]
+           "robot_signal_path", "system_tab", "tab_names", "tracking_path", "tracking_views", "view_entities", "walk_views"]

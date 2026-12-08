@@ -39,6 +39,9 @@ class CaptureOutlet:
     def event(self, text: str, level: str, wall: float) -> None:
         self.entities.add(events_path("real"))
 
+    def coded_event(self, code: str, text: str, level: int, wall: float, args: dict) -> None:
+        self.entities.add(events_path("real"))
+
 
 class CaptureStream:
     """A RecordingStream that only remembers where things were logged."""
@@ -75,6 +78,8 @@ def feed_entities(body: rerun_layouts.BodyParts, trees: dict) -> set[str]:
         bt_lines = mind_feed.folder_observations(FIXTURES / "pick_loop_full_arm_repick_real_20261205T052530Z")
         publisher.publish(mind_feed.derive("bt", trees, bt_lines, []), now_wall=now, feed_age_s=0.5, stream=stream)
     mind_feed.draw_log(stream, "INFO", "x", now)
+    today = mind_feed.folder_observations(FIXTURES / "pick_loop_full_arm_repick_real_20261208T174137Z")
+    mind_feed.draw_tracking(stream, [row for line in today for row in mind_state.tracking_rows(line)])
     rows = cell_state.hardware_health(discovery(now), now, control=("green", "ok"), mind_feed=(now, "ssh"))
     for row in rows:
         outlet.lane(rerun_layouts.hardware_lane(row.name), row.lane, now)
@@ -228,3 +233,20 @@ def test_body_names_its_parts_in_plain_words_and_shows_every_joint():
                      "five-bar crank C1 [c1]"]
     overview = [str(view.name) for view in rerun_layouts.walk_views(tabs.contents[0])]
     assert sorted(name.split(" ")[0] for name in overview) == sorted(JOINT_LABELS.values())
+
+
+# ── tracking error per move (2026-12-08) ────────────────────────────────────────────────────────────────────────────────
+
+
+def test_the_mind_tab_has_the_tracking_error_per_move_views_and_the_feed_logs_them(trees):
+    blueprint = blueprint_for(rerun_layouts.BodyParts(reason="test"), trees, "bt")
+    mind = blueprint.root_container.contents[1]
+    views = [view for view in rerun_layouts.walk_views(mind) if "tracking error per move" in str(view.name)]
+    assert [str(view.origin) for view in views] == ["/tracking_errors/max_mm", "/tracking_errors/end_mm", "/tracking_errors/j1_deg"]
+    assert "[mm]" in str(views[0].name) and "[mm]" in str(views[1].name) and "[°]" in str(views[2].name)  # the unit is in the title
+    logged = feed_entities(rerun_layouts.BodyParts(reason="test"), trees)
+    for view in views:
+        assert covered(str(view.origin), logged), view.origin
+    # the ruler: without the feed's tracking series these three views would be dead
+    without = {entity for entity in logged if not entity.startswith("/tracking_errors/")}
+    assert not any(covered(str(view.origin), without) for view in views)
