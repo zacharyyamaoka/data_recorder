@@ -207,6 +207,18 @@ def test_a_relayed_phase_is_dropped_when_the_box_recorder_logged_it(tmp_path: Pa
     assert [(m.t, m.source, m.level) for m in phases] == [(T0 + 0.6, "box_recorder", "WARN"), (T0 + 100, RELAY, "INFO")]
 
 
+def test_a_ledger_line_written_twice_is_one_event(tmp_path: Path):
+    """Real: the workstation ledger holds 2 byte-identical consecutive lines (12-07 14:52:51 and 14:59:26, same stamp to
+    100 ns). The second copy found no box twin left and showed beside the box's row."""
+    row = {"wall": T0, "code": "arm.phase", "source": RELAY, "text": "session 4: planning", "args": {"session": "4"}}
+    spec = two_recorders(tmp_path, [row, row, {**row, "wall": T0 + 0.001}],
+                         box=[{"wall": T0 + 0.3, "code": "arm.phase", "source": "box_recorder", "text": "arm: session 4: planning",
+                               "args": {"phase": "session 4: planning"}}])
+    assert len(catalog.coded_events("arm", spec.recorders[0])) == 2  # a line that differs at all (1 ms later) is another event
+    phases = coded(catalog.events("arm", T0 - 10, T0 + 10, items=[], specs=(spec,)), "arm.phase")
+    assert [(m.t, m.source) for m in phases] == [(T0 + 0.001, RELAY), (T0 + 0.3, "box_recorder")]
+
+
 def test_each_box_row_stands_in_for_one_relay_only(tmp_path: Path):
     """Two real changes to the same phase text 2 s apart, the box recorder saw one: one relay is still the only record."""
     spec = two_recorders(
