@@ -1,0 +1,135 @@
+{
+ "name": "cell-3lf70284",
+ "devices": {
+  "cameras": [
+   "/dev/video0",
+   "/dev/video1",
+   "/dev/video2",
+   "/dev/video3",
+   "/dev/video4",
+   "/dev/video5",
+   "/dev/video6",
+   "/dev/video7"
+  ],
+  "can": [
+   "/dev/ttyACM0"
+  ]
+ },
+ "devices_source": "robot heartbeat",
+ "update_lock": {
+  "held": false,
+  "phase": "ready",
+  "heartbeat_age_seconds": 1
+ },
+ "arm": {
+  "time": 1796753077.4882007,
+  "mode": "run",
+  "phase": "PAUSE: holding at the session boundary",
+  "program": "bt",
+  "learned": "off",
+  "belt": "step",
+  "devices": {
+   "arm_adapter": "/dev/ttyACM0 (0607623A)",
+   "arm_adapter_by_id": "/dev/serial/by-id/usb-mjbots_fdcanusb_0607623A-if01",
+   "fdcanusb": [
+    "/dev/ttyACM0 (0607623A)"
+   ],
+   "d435": "042222070792",
+   "realsense_usb_serials": [
+    "037323022737"
+   ]
+  },
+  "sched_rt_runtime_us": "990000",
+  "why": "A_TO_B WINDOW: filmed no-pick exercise for Zach (session Robot pick rate optimization)",
+  "available": true,
+  "age_seconds": 4,
+  "stale": false
+ },
+ "recorder": {
+  "time": 1796753081.0607114,
+  "up_s": 2490,
+  "running": true,
+  "paused_for_disk": false,
+  "boards_live": 7,
+  "boards": 7,
+  "last_sample_age_s": 1.1,
+  "discovery_age_s": 1.1,
+  "last_dumps": [
+   {
+    "path": "/recorder/dumps/2026-12-08/dump_175844_arm-stopped-arm-phase-box-recorder.rrd",
+    "reason": "arm stopped: arm.phase box_recorder",
+    "wall": 1796752724.4642491,
+    "seconds": 298.99152088165283,
+    "fault": true
+   }
+  ],
+  "held_bytes": 2069896099,
+  "disk_free_bytes": 54751842304,
+  "disk_total_bytes": 247910334464,
+  "pruned_recent": [
+   "dumps/2026-12-08/dump_024402_arm-stopped-arm-phase-box-recorder.rrd"
+  ],
+  "feeder": {
+   "phases": 43,
+   "attempt_lines": 149,
+   "coded": 105,
+   "sessions": 9,
+   "empty_sessions": 3
+  },
+  "empty_streak": 0,
+  "workstation_tap": {
+   "address": "192.168.1.65:47801",
+   "enabled": true,
+   "forwarded": 6
+  },
+  "live": {
+   "time": 1796753081.0622673,
+   "phase": "PAUSE: holding at the session boundary",
+   "phase_since": 1796752719.4624405,
+   "mode": "run",
+   "why": "push next87 with the belt back on (session Robot pick rate optimization)",
+   "session": {
+    "run": "pick_loop_full_arm_repick_real_20261208T174625Z",
+    "n": 9,
+    "started": 1796752048.513807,
+    "attempt_lines": 25,
+    "ended": 1796752145.6567583,
+    "rc": 0,
+    "attempts": 5,
+    "successes": 1
+   },
+   "last_event": {
+    "code": "arm.phase",
+    "text": "arm: PAUSE: holding at the session boundary \u2014 push next87 with the belt back on (session Robot pick rate optimization)",
+    "level": "WARN",
+    "wall": 1796752719.4625103
+   },
+   "empty_streak": 0
+  },
+  "last_error": "",
+  "url": "http://<box>:8077/status.json",
+  "available": true,
+  "age_seconds": 0,
+  "stale": false
+ },
+ "time": "2026-12-08 18:04:41",
+ "supervisor": {
+  "available": true,
+  "services": [
+   {
+    "app": "bam-cell",
+    "service": "robot",
+    "status": "Downloaded",
+    "download_progress": null,
+    "release_id": 4558637
+   },
+   {
+    "app": "bam-cell",
+    "service": "motor-check",
+    "status": "Downloaded",
+    "download_progress": null,
+    "release_id": 4558637
+   }
+  ]
+ }
+}

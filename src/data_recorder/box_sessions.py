@@ -4,14 +4,19 @@ as coded moments, plus the arm container's phase log. Stdlib only (catalog and `
     sessions(Path("/archive/datasets/bam_rig/minipc"))     every pulled session, oldest first (cached by its files' mtimes)
     read_arm_log(dest / "arm_log")                          the container's "session N: <phase>" lines as Phase rows
     session_moments(session)                                start, the dominant refusal, attempts, the end (rc), as Moments' fields
+    session_starts(read_arm_log(dest / "arm_log"))          every `session N: planning` line with how that session ended
+    planning_ends(dest)                                     the sessions that ended at planning ("nothing admissible to plan")
 
 What a session's outcome is made of (each from the file that owns it; a missing file is a missing fact, never a guess):
   - start: the folder's UTC stamp (the loop names it when the session's planning starts; the container log agrees to the second);
-  - end and rc: the container log's `session N: rc <rc> (<folder>)` line; without it, the newest of its files' mtimes and rc unknown;
+  - end and rc: the container log's `session N: rc <rc>[, <the box's words>] (<folder>)` line; without it, the newest of its
+    files' mtimes and rc unknown. The words are kept whole (`end_note`): "never flew (REFUSED: --session-stop-file: ...PAUSE ...)";
   - attempts, successes, result: summary.json (`bam-rack-twin/pick-loop-v1-summary`);
   - why nothing was picked: each look's `[repick look] NOTHING ADMISSIBLE ...` line in <session>.log, reduced to the reason its
-    first candidate gave (TOO_WIDE, TOP_OUT_OF_REACH, OWN_TOP, ...); without the log, the same text in attempts.jsonl's `empty`
-    rows.
+    first listed candidate gave (TOO_WIDE, TOP_OUT_OF_REACH, CLUTTER_NOT_AN_ITEM, ...); without the log, the same text in
+    attempts.jsonl's `empty` rows. A wording nobody coded stays OTHER: it is never folded into a neighbouring reason.
+  - a session that ends at planning makes no folder: it is the log's `session N: nothing admissible to plan (...)` line, and its
+    reason is what the box wrote (the line's own "look refused (belt)", or its plan log's `REFUSED <CODE>`), else "not stated".
 
 WHY (2026-12-07): ~410 of 443 sessions that day ended with 0 attempts, every look NOTHING ADMISSIBLE on one item, rc 1, a
 restart every ~2 min - visible only to someone who SSHed in and grepped. These are the facts that make it visible at a glance.
@@ -32,16 +37,38 @@ from typing import Any
 SESSION_DIR = re.compile(r"^pick_loop_[a-z0-9_]*_real_(\d{8}T\d{6}Z)$")
 ARM_LINE = re.compile(r"^(?P<stamp>\S+Z) arm\[(?P<mode>[^\]]+)\] session (?P<number>\d+): (?P<text>.*)$")
 DEVICES = re.compile(r"\s+devices=\{.*?\}(?=\s*(\{|$))")
-RC = re.compile(r"^rc (?P<rc>-?\d+) \((?P<path>[^)]*)\)")
+# three shapes (2026-12-08): "rc 1 (<folder>)", "rc 1, 0 attempts - nothing admissible: ... (<folder>)" and
+# "rc 1, never flew (REFUSED: --session-stop-file: /data/runs/PAUSE exists ...)" which names no folder
+RC = re.compile(r"^rc (?P<rc>-?\d+)\b(?P<rest>.*)$")
+RC_FOLDER = re.compile(r"\s*\((?P<path>/[^()\s]+)\)\s*$")
+STOP_FILE = re.compile(r"REFUSED: --session-stop-file: (?P<path>\S+) exists at the cycle boundary after (?P<cycles>\d+) cycles")
+NOTHING_TO_PLAN = re.compile(r"^nothing admissible to plan \((?P<inside>.*)\)(?: - (?P<after>.*))?$")
+PLAN_LOG_NAME = re.compile(r"(pick_loop_[a-z0-9_]*_plan_\d{8}T\d{6}Z\.log)$")
+LOOK_REFUSED = re.compile(r"look refused \((?P<check>[^)]*)\)")
+PLAN_REFUSED = re.compile(r" - REFUSED (?P<code>[A-Z][A-Z0-9_]{2,}):")  # a plan-only run's "first grasp, the sighting: ... - REFUSED BELT_RESIDUAL: ..."
 OUT = re.compile(r'\{"out":\s*"(?P<path>[^"]+)"\}')
 LOOK = re.compile(r"^\[repick look\] (?P<text>.*)$")
 NOTHING = "NOTHING ADMISSIBLE"
-# the first candidate's reason: "#1 at (-0.061, -0.120): the sighting: TOO_WIDE: ..." or "#1 at (...): OWN_TOP: ..."
-FIRST_REASON = re.compile(r"#1 at \([^)]*\):\s*(?:the sighting:\s*)?(?P<reason>[^:;]+)")
+# the first LISTED candidate's reason, up to the next candidate: "#1 at (-0.061, -0.120): the sighting: TOO_WIDE: ..." or
+# "#204 at (-0.490, -0.239): CLUTTER_NOT_AN_ITEM: ...". WHY any number: the clutter chooser (next8x) numbers candidates over
+# the whole view, so the first one listed is rarely #1 - pinning "#1" turned 52 of 53 looks into OTHER on 2026-12-08.
+FIRST_REASON = re.compile(r"#\d+ at \([^)]*\):\s*(?:the sighting:\s*)?(?P<reason>.*?)(?=; #\d+ at \(|; cluster \d+ \(|$)")
 CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
-# reasons the planner words without a code: a code of our own (plain words stay in `REASON_WORDS`)
-UNCODED = (("pads on the object", "PADS_ON_OBJECT"), ("no yaw / family solves", "NO_SOLUTION"), ("over every yaw", "J1_RANGE"),
-           ("does not reach", "OUT_OF_REACH"))
+JOINT_OUTSIDE = re.compile(r"\bJ(?P<joint>\d) [-+]?[\d.]+ deg outside \[")
+PATH_LEG = re.compile(r"\b(?P<from>[a-z]+)->(?P<to>[a-z]+)\b")
+# reasons the planner words without a code: a code of our own (plain words stay in `REASON_WORDS`). First match wins, so
+# the specific wording comes before the general one. The box cuts each candidate's text at ~75 characters: a code here
+# is only ever read from words that survive the cut.
+UNCODED = (("pads on the object", "PADS_ON_OBJECT"),
+           ("closes on air in a row", "EXCLUDED_AFTER_AIR_CLOSES"), ("full-close misses", "EXCLUDED_AFTER_MISSES"),
+           ("refusals / stops / overruns", "EXCLUDED_AFTER_REFUSALS"), ("excluded after the cycle bound", "EXCLUDED_AFTER_CYCLE_BOUND"),
+           ("excluded after", "EXCLUDED"),
+           ("the cycle bound in the walk", "CYCLE_BOUND"),
+           ("over every yaw", "J1_RANGE"), ("does not reach", "OUT_OF_REACH"), ("self-collision", "SELF_COLLISION"),
+           ("fold margin", "FOLD_MARGIN"), ("transfer over the heightmap", "TRANSFER_CLEARANCE"),
+           ("no yaw / family solves", "NO_SOLUTION"))
+# what "no yaw / family solves: <yaw> deg fam <f>: ..." goes on to say, when the cut left it readable
+SOLVE_WHY = (("deg past", "WRIST_PAST_STOP"), ("(j", "JOINT_PAIR_REGION"))
 REASON_WORDS = {
     "TOO_WIDE": "item wider than the open jaws",
     "TOP_OUT_OF_REACH": "item's top out of reach",
@@ -50,10 +77,31 @@ REASON_WORDS = {
     "CLAW_CLOSED_ON_AIR": "the claw closed on air",
     "NO_SOLUTION": "no arm pose reaches the grasp",
     "J1_RANGE": "outside J1's pan range",
-    "OUT_OF_REACH": "out of reach",
+    "OUT_OF_REACH": "the five-bar does not reach the grasp",
     "NOTHING_SEEN": "no item seen",
+    "CLUTTER_NOT_AN_ITEM": "the blob is not an item (too few cells)",
+    "CLUTTER_OVER_TOP": "neighbours stand over where the pads would close",
+    "EXCLUDED_AFTER_AIR_CLOSES": "spot skipped after closing on air there in a row",
+    "EXCLUDED_AFTER_MISSES": "spot skipped after full-close misses there",
+    "EXCLUDED_AFTER_REFUSALS": "spot skipped after refusals, stops or overruns there",
+    "EXCLUDED_AFTER_CYCLE_BOUND": "spot skipped after the cycle time bound refused it",
+    "EXCLUDED": "spot skipped after earlier failures there",
+    "CYCLE_BOUND": "out of cycle time while choosing a grasp",
+    "SELF_COLLISION": "the arm could hit itself",
+    "WRIST_PAST_STOP": "a wrist joint would pass its stop",
+    "JOINT_PAIR_REGION": "a joint pair sits in a refused region (the box's line is cut off there)",
+    "PATH_PARK_TO_HOVER": "the move from park to the hover is refused",
+    "PATH_HOVER_TO_GRASP": "the move from the hover down to the grasp is refused",
+    "FOLD_MARGIN": "the five-bar would come too close to folding",
+    "TRANSFER_CLEARANCE": "the transfer would pass too low over the items",
+    "BELT_RESIDUAL": "the belt under the item reads higher than the measured belt plane",
+    "LOOK_REFUSED": "the look itself was refused",
+    "LOOK_REFUSED_BELT": "the look itself was refused (belt check)",
+    "PLAN_LOG_NOT_PULLED": "reason not read: its plan log is not pulled yet",
+    "NO_REASON_STATED": "the box stated no reason (its plan log has none)",
 }
-CACHE_SCHEMA = 3
+# 4 (2026-12-08): any candidate number, the excluded-after / J1 / clutter codes, every look counted, rc lines with words
+CACHE_SCHEMA = 4
 FAILURE = re.compile(r" - (?P<words>[^(]+?)\s*(\(|$)")  # "grasp: full close: the claw stopped at 7.0 mm - claw/closed on air (jaw ..."
 
 
@@ -63,10 +111,12 @@ class Phase:
 
     t: float
     number: int
-    kind: str  # planning | seed | memory | hold | rc | other
+    kind: str  # planning | seed | memory | hold | rc | nothing_to_plan | other
     text: str
     folder: str | None = None  # the session folder's name, on `hold` (its out) and `rc` lines
     rc: int | None = None
+    note: str | None = None  # an rc line's own words between the code and the folder ("never flew (REFUSED: ...)")
+    plan_log: str | None = None  # a `nothing_to_plan` line's plan log name, when it names one
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,6 +135,7 @@ class Session:
     nothing_admissible: int  # looks that found nothing admissible
     has_timelines: bool
     failures: Mapping[str, int] = dataclasses.field(default_factory=dict)  # attempt failure code -> attempts (summary.json)
+    end_note: str | None = None  # the rc line's own words, whole ("never flew (REFUSED: --session-stop-file: ...)")
 
     @property
     def reason(self) -> str | None:
@@ -94,7 +145,7 @@ class Session:
     @property
     def outcome(self) -> str:
         """One coded exit reason per session (what `--today` counts): picked / attempted / nothing admissible (<reason>) /
-        nothing seen / rc <n> / running."""
+        held by PAUSE before the first cycle / never flew / nothing seen / rc <n> / running."""
         if self.attempts:
             if self.successes:
                 return "picked"
@@ -102,6 +153,11 @@ class Session:
             return f"attempted, nothing held ({worst})" if worst else "attempted, nothing held"
         if self.nothing_admissible:
             return f"nothing admissible ({self.reason or 'unknown'})"
+        # WHY before "nothing seen" / "complete": a session an operator's stop file ended made no look and its summary says
+        # "complete"; the box's rc line is the only place that says a hold ended it
+        stopped = stop_words(self.end_note)
+        if stopped:
+            return stopped
         if self.looks and self.attempts == 0:
             return "nothing seen"
         if self.rc is not None:
@@ -133,10 +189,18 @@ def parse_arm_line(line: str) -> Phase | None:
     text = DEVICES.sub("", raw).strip()
     out = OUT.search(text)
     text = OUT.sub("", text).strip()
-    number, folder, rc = int(match.group("number")), None, None
+    number, folder, rc, note, plan_log = int(match.group("number")), None, None, None, None
     rc_match = RC.match(text)
     if rc_match:
-        kind, rc, folder = "rc", int(rc_match.group("rc")), Path(rc_match.group("path")).name or None
+        kind, rc, rest = "rc", int(rc_match.group("rc")), rc_match.group("rest")
+        named = RC_FOLDER.search(rest)
+        if named:
+            folder, rest = Path(named.group("path")).name or None, rest[:named.start()]
+        note = rest.lstrip(", ").strip() or None
+    elif text.startswith("nothing admissible to plan"):
+        kind = "nothing_to_plan"
+        named = PLAN_LOG_NAME.search((NOTHING_TO_PLAN.match(text) or match).groupdict().get("inside") or "")
+        plan_log = named.group(1) if named else None
     elif text.startswith("planning"):
         kind = "planning"
     elif text.startswith("seed"):
@@ -149,7 +213,20 @@ def parse_arm_line(line: str) -> Phase | None:
         kind = "other"
     if out and folder is None:
         folder = Path(out.group("path")).name
-    return Phase(t, number, kind, text, folder, rc)
+    return Phase(t, number, kind, text, folder, rc, note, plan_log)
+
+
+def stop_words(note: str | None) -> str | None:
+    """An rc line's words -> how the session was stopped, or None when they say nothing of a stop:
+    "never flew (REFUSED: --session-stop-file: /data/runs/PAUSE exists at the cycle boundary after 0 cycles ...)" ->
+    "held by PAUSE before the first cycle". Any other "never flew (...)" stays "never flew": its words are in `end_note`."""
+    if not note:
+        return None
+    stopped = STOP_FILE.search(note)
+    if stopped:
+        name, cycles = Path(stopped.group("path")).name, int(stopped.group("cycles"))
+        return f"held by {name} before the first cycle" if cycles == 0 else f"stopped by {name} after {cycles} cycles"
+    return "never flew" if note.startswith("never flew") else None
 
 
 def read_arm_log(folder: Path | str) -> list[Phase]:
@@ -178,18 +255,87 @@ def last_phase(folder: Path | str) -> Phase | None:
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class ArmLine:
+    """Any line of the arm container's log, `session N:` or not ("PAUSE: holding at the session boundary", "release ...")."""
+
+    t: float
+    mode: str
+    text: str  # without the devices={...} block and without the trailing JSON object
+    data: Mapping[str, Any] = dataclasses.field(default_factory=dict)  # that JSON object: {"why": ...} on PAUSE, {"release": ...}
+
+
+JSON_TAIL = re.compile(r"\s*(?P<json>\{.*\})\s*$")
+ARM_ANY = re.compile(r"^(?P<stamp>\S+Z) arm\[(?P<mode>[^\]]+)\] (?P<text>.*)$")
+
+
+def arm_lines(folder: Path | str, files: int = 2) -> list[ArmLine]:
+    """Every line of the newest `files` day files of arm_log/, time order (`robot-view --now` reads the phase the arm
+    last logged and the release it started with; two files cover a container that started before UTC midnight)."""
+    out = []
+    for path in sorted(Path(folder).glob("arm_*.log"))[-files:]:
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            match = ARM_ANY.match(line.strip())
+            if not match:
+                continue
+            text, data = DEVICES.sub("", match.group("text")).strip(), {}
+            tail = JSON_TAIL.search(text)
+            if tail:
+                try:
+                    parsed = json.loads(tail.group("json"))
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):  # anything else in braces is the line's own words and stays in the text
+                    text, data = text[:tail.start()].strip(), parsed
+            try:
+                out.append(ArmLine(stamp_time(match.group("stamp")), match.group("mode"), text, data))
+            except ValueError:
+                continue
+    return sorted(out, key=lambda line: line.t)
+
+
+def last_release(lines: Iterable[ArmLine]) -> tuple[float, str] | None:
+    """(when, release sha) of the newest `arm[run] release {"release": "<sha>", ...}` line, or None."""
+    found = None
+    for line in lines:
+        if line.text == "release" and isinstance(line.data.get("release"), str):
+            found = (line.t, line.data["release"])
+    return found
+
+
 # ── one session folder ───────────────────────────────────────────────────────────────────────────────────────────
 
 
 def look_reason(text: str) -> str:
-    """The reason code of one NOTHING ADMISSIBLE look: its first cluster's first candidate's (TOO_WIDE ...), else a code
-    for the planner's uncoded wording, else OTHER."""
+    """The reason code of one NOTHING ADMISSIBLE look: its first cluster's first listed candidate's (TOO_WIDE ...), else a
+    code for the planner's uncoded wording, else OTHER."""
     match = FIRST_REASON.search(text)
-    if not match:
-        return "OTHER"
-    words = match.group("reason").strip()
-    if CODE.match(words):
-        return words
+    return candidate_reason(match.group("reason")) if match else "OTHER"
+
+
+def candidate_reason(words: str) -> str:
+    """One candidate's refusal text -> its code. The planner's own code when it leads the text ("CLUTTER_OVER_TOP: ...");
+    for "no yaw / family solves: <yaw> deg fam <f>: <why>" the <why> when it is readable (J1_RANGE, OUT_OF_REACH,
+    SELF_COLLISION, a path leg ...), else NO_SOLUTION; else a code for a known wording; else OTHER."""
+    words = words.strip()
+    head = words.split(":", 1)[0].strip()
+    if CODE.match(head):
+        return head
+    if "no yaw / family solves" in words:
+        why = words.split("no yaw / family solves", 1)[1]
+        joint = JOINT_OUTSIDE.search(why)
+        if joint:
+            return f"J{joint.group('joint')}_RANGE"
+        leg = PATH_LEG.search(why)
+        if leg:
+            return f"PATH_{leg.group('from')}_TO_{leg.group('to')}".upper()
+        for phrase, code in SOLVE_WHY:
+            if phrase in why:
+                return code
     for phrase, code in UNCODED:
         if phrase in words:
             return code
@@ -231,6 +377,24 @@ def attempts_refusals(path: Path) -> tuple[int, collections.Counter[str]]:
     return looks, reasons
 
 
+def looks_taken(path: Path) -> int:
+    """Looks attempts.jsonl accounts for: one per cycle row (the look that chose its grasp) and one per `empty` row.
+    WHY: since next8x the session log writes a `[repick look]` line only for a NOTHING ADMISSIBLE look."""
+    taken = 0
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and (row.get("event") == "empty" or (row.get("event") is None and row.get("cycle") is not None)):
+            taken += 1
+    return taken
+
+
 def attempt_failures(summary: Mapping[str, Any]) -> dict[str, int]:
     """summary.json's failure details that are attempts (not the `no item` looks), as codes: `... - claw/closed on air (jaw
     ...)` -> CLAW_CLOSED_ON_AIR."""
@@ -264,6 +428,7 @@ def summarise(folder: Path, phases: Mapping[str, list[Phase]] | None = None) -> 
         looks, reasons = attempts_refusals(folder / "attempts.jsonl")
     if not looks:
         looks, reasons = attempts_refusals(folder / "attempts.jsonl")
+    looks = max(looks, looks_taken(folder / "attempts.jsonl"))
     mine = (phases or {}).get(folder.name, [])
     ended = [phase for phase in mine if phase.kind == "rc"]
     mtimes = [path.stat().st_mtime for path in (folder / "summary.json", log, folder / "attempts.jsonl") if path.exists()]
@@ -275,7 +440,8 @@ def summarise(folder: Path, phases: Mapping[str, list[Phase]] | None = None) -> 
                    int(attempts) if attempts is not None else None,
                    int(summary["successes"]) if summary.get("successes") is not None else None,
                    summary.get("result"), looks, dict(reasons), sum(reasons.values()),
-                   (folder / "j1.npz").exists() or (folder / "timeline.npz").exists(), attempt_failures(summary))
+                   (folder / "j1.npz").exists() or (folder / "timeline.npz").exists(), attempt_failures(summary),
+                   ended[-1].note if ended else None)
 
 
 def phases_by_folder(phases: Iterable[Phase]) -> dict[str, list[Phase]]:
@@ -296,6 +462,93 @@ def phases_by_folder(phases: Iterable[Phase]) -> dict[str, list[Phase]]:
         if number in folder_of:
             out[folder_of[number]] += rows
     return dict(out)
+
+
+@dataclasses.dataclass(frozen=True)
+class Start:
+    """One `session N: planning` line and how the log says that session went on."""
+
+    t: float
+    number: int
+    ended: str | None  # "folder" (it flew: a hold or rc line names its folder) | "nothing_to_plan" | None (no later line yet)
+    folder: str | None = None
+    end: float | None = None  # when the `nothing_to_plan` or `rc` line was written
+    last: Phase | None = None  # its newest line
+
+
+def session_starts(phases: Iterable[Phase]) -> list[Start]:
+    """Every session the arm container started, oldest first: one per `planning` line, closed by the same number's lines
+    up to the next `planning` (the counter restarts with the container, so the number alone does not name a session)."""
+    starts: list[Start] = []
+    open_index: dict[int, int] = {}
+    for phase in sorted(phases, key=lambda phase: phase.t):
+        if phase.kind == "planning":
+            open_index[phase.number] = len(starts)
+            starts.append(Start(phase.t, phase.number, None, last=phase))
+            continue
+        index = open_index.get(phase.number)
+        if index is None:
+            continue
+        start = starts[index]
+        if phase.kind == "nothing_to_plan":
+            start = dataclasses.replace(start, ended="nothing_to_plan", end=phase.t, last=phase)
+        elif phase.folder or phase.kind == "rc":
+            start = dataclasses.replace(start, ended="folder", folder=phase.folder or start.folder,
+                                        end=phase.t if phase.kind == "rc" else start.end, last=phase)
+        else:
+            start = dataclasses.replace(start, last=phase)
+        starts[index] = start
+    return starts
+
+
+@dataclasses.dataclass(frozen=True)
+class PlanningEnd:
+    """A session that ended at planning: it made no folder, only the arm log's line (and a small plan log on the box)."""
+
+    start: float
+    end: float
+    number: int
+    reason: str  # a code: the box's (BELT_RESIDUAL), ours for its wording (LOOK_REFUSED_BELT), or that none was read
+    words: str  # the arm log line, whole
+    plan_log: str | None = None
+
+
+def plan_log_reason(lines: Iterable[str]) -> str:
+    """The reason a plan-only run's log states: its `... - REFUSED <CODE>: ...` line, else NO_REASON_STATED (7 of the 12
+    plan logs read on 2026-12-08 end "plan only" without saying why: that is what the box wrote, so that is what we say)."""
+    for line in lines:
+        refused = PLAN_REFUSED.search(line)
+        if refused:
+            return refused.group("code")
+        look = LOOK.match(line)
+        if look and NOTHING in look.group("text"):
+            return look_reason(look.group("text"))
+    return "NO_REASON_STATED"
+
+
+def planning_ends(dest: Path | str, phases: Iterable[Phase] | None = None) -> list[PlanningEnd]:
+    """The sessions that ended "nothing admissible to plan", oldest first, each with the reason the box gave: the line's
+    own "look refused (<check>)", else its plan log's (`dest/runs/<plan log>`, pulled by box_pull), else that the log is
+    not pulled yet."""
+    dest = Path(dest)
+    out = []
+    for start in session_starts(read_arm_log(dest / "arm_log") if phases is None else phases):
+        if start.ended != "nothing_to_plan" or start.last is None:
+            continue
+        line = start.last
+        refused = LOOK_REFUSED.search(line.text)
+        if refused:
+            check = re.sub(r"[^A-Z0-9]+", "_", refused.group("check").upper()).strip("_")
+            reason = f"LOOK_REFUSED_{check}" if check and check != "NONE" else "LOOK_REFUSED"
+        elif line.plan_log:
+            try:
+                reason = plan_log_reason((dest / "runs" / line.plan_log).read_text(errors="replace").splitlines())
+            except OSError:
+                reason = "PLAN_LOG_NOT_PULLED"
+        else:
+            reason = "NO_REASON_STATED"
+        out.append(PlanningEnd(start.t, line.t, start.number, reason, line.text, line.plan_log))
+    return out
 
 
 def sessions(dest: Path | str, cache: Path | None = None) -> list[Session]:
@@ -357,7 +610,18 @@ def _mtime(path: Path) -> float | None:
 
 
 def reason_words(code: str) -> str:
-    return REASON_WORDS.get(code, code.replace("_", " ").lower())
+    if code in REASON_WORDS:
+        return REASON_WORDS[code]
+    joint = re.fullmatch(r"J(\d)_RANGE", code)
+    if joint:
+        return f"outside J{joint.group(1)}'s range"
+    leg = re.fullmatch(r"PATH_([A-Z]+)_TO_([A-Z]+)", code)
+    if leg:
+        return f"the move from {leg.group(1).lower()} to {leg.group(2).lower()} is refused"
+    check = re.fullmatch(r"LOOK_REFUSED_([A-Z0-9_]+)", code)
+    if check:
+        return f"the look itself was refused ({check.group(1).replace('_', ' ').lower()} check)"
+    return code.replace("_", " ").lower()
 
 
 def session_moments(session: Session) -> list[dict[str, Any]]:

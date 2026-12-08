@@ -9,6 +9,7 @@
     robot-view bam-arm --between T0 T1 --find  what happened between T0 and T1 (items + moments), no viewer
     robot-view bam-arm --run 20261207T170808Z  a box session (the mini PC's real repick session): its joints, claw and looks
     robot-view bam-arm --today                 plain text: what the arm is doing now and how today went (no viewer)
+    robot-view bam-arm --now                   one screen: STATE (phase, the box's why, last 10 min) apart from HEALTH (no viewer)
 
 How (Zach, 2026-12-07: "in the same timeline you can go live, or just go back to the previous history"):
   1. `catalog` picks the kept files for the window: low-rate segments, dumps, runs (Find).
@@ -1056,8 +1057,9 @@ def _last_attempt(item: Item) -> float | None:
 def today(robot: str, *, since: float | None = None, now: float | None = None, status: dict[str, Any] | None | bool = True,
           specs: Sequence[catalog.RobotSpec] = catalog.ROBOTS) -> str:
     """What the robot is doing right now and how the day has gone, in plain words with the codes in brackets: the box's live
-    phase, sessions since local midnight, attempts and picks, how the sessions ended, why the looks found nothing, the time of
-    the last attempt, the box's free disk and how fresh the pulled copy is. `status`: True fetches the box's status page."""
+    phase and its own stated reason, sessions since local midnight (those that flew AND those that ended at planning),
+    attempts and picks, how the sessions ended (rows sum to the headline), why the looks found nothing, the time of the last
+    attempt, the box's free disk and how fresh the pulled copy is. `status`: True fetches the box's status page."""
     from collections import Counter
 
     from data_recorder import box_sessions
@@ -1070,6 +1072,9 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
     items = [item for source in robot_spec.recorders for item in catalog.session_items(robot, source)
              if item.start >= since and item.start <= now]
     items.sort(key=lambda item: item.start)
+    # WHY the arm log too: a session that ends "nothing admissible to plan" makes no folder, so the folders alone showed 19
+    # of the 43 sessions the arm started on 2026-12-08
+    plan_ends, unended = _sessions_without_a_folder(robot_spec, since, now, {item.id for item in items})
     lines = [f"{robot_spec.label} [{robot}] - {time.strftime('%a %d %b, %H:%M %Z', time.localtime(now))}", ""]
 
     # right now: the box's own status page, else the newest phase the pulled container log holds
@@ -1080,8 +1085,10 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
         age = arm.get("age_seconds")
         stale = " (STALE)" if arm.get("stale") else ""
         lock = ((status or {}).get("update_lock") or {}).get("phase")
-        lines.append(f"  Right now     {arm.get('phase') or arm.get('mode') or '?'}  (mode {arm.get('mode')}, "
-                     f"status {age:.0f} s old{stale}{'; ' + lock if lock else ''})")
+        # the box's own stated reason, verbatim: on a hold it IS the answer to "why is it not picking"
+        why = str(arm.get("why") or "").strip()
+        lines.append(f"  Right now     {arm.get('phase') or arm.get('mode') or '?'} - {'why: ' + why if why else 'why: not stated by the box'}  "
+                     f"(mode {arm.get('mode')}, status {_age_s(age)} old{stale}{'; update lock: ' + lock if lock else ''})")
     else:
         newest = None
         for source in robot_spec.recorders:
@@ -1091,31 +1098,44 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
         said = f"last seen: session {newest.number}: {newest.text[:60]} ({_ago(now - newest.t)}, pulled log)" if newest else "no phase pulled yet"
         lines.append(f"  Right now     the box's status page did not answer; {said}")
 
-    if not items:
+    total = len(items) + len(plan_ends)
+    if not total:
         lines.append(f"  Today         no sessions pulled since {_clock(since)}")
     else:
         attempts = sum(item.extra.get("attempts") or 0 for item in items)
         picked = sum(item.extra.get("successes") or 0 for item in items)
         with_attempts = [item for item in items if item.extra.get("attempts")]
-        gaps = sorted(b.start - a.start for a, b in zip(items, items[1:]))
+        started = sorted([item.start for item in items] + [end.start for end in plan_ends])
+        gaps = sorted(b - a for a, b in zip(started, started[1:]))
         every = f"; a new session every {gaps[len(gaps) // 2] / 60:.1f} min (median)" if gaps else ""
-        lines.append(f"  Today         {len(items)} sessions since {_clock(since)}: {attempts} pick attempts in {len(with_attempts)} of them, "
+        lines.append(f"  Today         {total} sessions since {_clock(since)}: {attempts} pick attempts in {len(with_attempts)} of them, "
                      f"{picked} picked{every}")
         if with_attempts:
             last = _last_attempt(with_attempts[-1])
             lines.append(f"  Last attempt  {_clock(last)} ({_ago(now - last)}), {with_attempts[-1].id}")
         else:
             lines.append("  Last attempt  none today")
-        zero = len(items) - len(with_attempts)
+        zero = total - len(with_attempts)
         if zero:
-            lines.append(f"                {zero} of {len(items)} sessions ({100 * zero / len(items):.0f} %) ended without trying a pick")
-        lines += control_lines(robot_spec, items)
+            lines.append(f"                {zero} of {total} sessions ({100 * zero / total:.0f} %) ended without trying a pick")
+        if items:
+            lines += control_lines(robot_spec, items)
         lines += ["", "  How the sessions ended"]
         outcomes = Counter(item.extra.get("outcome") or "?" for item in items)
-        for outcome, count in outcomes.most_common(6):
+        if plan_ends:
+            outcomes[PLANNING_END] = len(plan_ends)
+        # WHY every row or a counted remainder: the rows must sum to the headline (2026-12-08 they showed 18 of 19)
+        ranked = outcomes.most_common()
+        for outcome, count in ranked[:OUTCOME_ROWS]:
             lines.append(f"    {count:5d}  {_outcome_words(outcome)}")
+        if ranked[OUTCOME_ROWS:]:
+            lines.append(f"    {sum(count for _o, count in ranked[OUTCOME_ROWS:]):5d}  ended {len(ranked) - OUTCOME_ROWS} other ways, each rarer than the rows above")
         rcs = Counter("unknown" if item.extra.get("rc") is None else str(item.extra.get("rc")) for item in items)
-        lines.append("           exit codes: " + ", ".join(f"rc {rc} x{n}" for rc, n in rcs.most_common()))
+        if rcs:
+            lines.append("           exit codes: " + ", ".join(f"rc {rc} x{n}" for rc, n in rcs.most_common())
+                         + (f"; {len(plan_ends)} ended at planning (no exit code)" if plan_ends else ""))
+        else:
+            lines.append(f"           exit codes: none ({len(plan_ends)} ended at planning, which has no exit code)")
         reasons: Counter[str] = Counter()
         looks = 0
         for item in items:
@@ -1123,9 +1143,22 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
             looks += item.extra.get("looks") or 0
         if reasons:
             lines += ["", f"  Why looks found nothing to pick ({sum(reasons.values())} of {looks} looks)"]
-            for code, count in reasons.most_common(5):
+            ranked_reasons = reasons.most_common()
+            for code, count in ranked_reasons[:REASON_ROWS]:
                 lines.append(f"    {count:5d}  {box_sessions.reason_words(code)}  [{code}]")
-        lines += ["", f"  Newest        {items[-1].label} at {_clock(items[-1].start)} ({items[-1].id})"]
+            if ranked_reasons[REASON_ROWS:]:
+                lines.append(f"    {sum(count for _c, count in ranked_reasons[REASON_ROWS:]):5d}  {len(ranked_reasons) - REASON_ROWS} rarer reasons")
+        if plan_ends:
+            lines += ["", f"  Why sessions ended at planning ({len(plan_ends)})"]
+            for code, count in Counter(end.reason for end in plan_ends).most_common():
+                lines.append(f"    {count:5d}  {box_sessions.reason_words(code)}  [{code}]")
+        if items:
+            lines += ["", f"  Newest        {items[-1].label} at {_clock(items[-1].start)} ({items[-1].id})"]
+    if unended:
+        newest = unended[-1]
+        said = (newest.last.text if newest.last else "planning")[:60]
+        lines.append(f"  Not ended     {len(unended)} more started and {'has' if len(unended) == 1 else 'have'} no end line yet in the pulled arm "
+                     f"log (running, or the container was replaced); newest: session {newest.number}: {said} ({_ago(now - newest.t)})")
 
     for source in robot_spec.recorders:
         try:
@@ -1138,6 +1171,306 @@ def today(robot: str, *, since: float | None = None, now: float | None = None, s
         ok = pulled.get("last_ok")
         lines.append(f"  Pulled        {'last good pull ' + _ago(now - ok) if ok else 'no good pull yet'} into {source.dir}"
                      + ("" if pulled.get("ok") else f"; the last pull FAILED: {(pulled.get('unreachable') or '; '.join(pulled.get('errors') or []))[:80]}"))
+    return "\n".join(lines)
+
+
+PLANNING_END = "ended at planning"
+OUTCOME_ROWS = 10  # endings listed by name; the rest are one counted row, so the rows always sum to the headline
+REASON_ROWS = 6
+
+
+def _age_s(seconds: Any) -> str:
+    """`4 s`, `10 min`, `2.1 h`; `?` for an age the page did not give."""
+    if not isinstance(seconds, (int, float)):
+        return "?"
+    return _ago(float(seconds)).removesuffix(" ago")
+
+
+def _sessions_without_a_folder(robot_spec: catalog.RobotSpec, since: float, now: float, pulled: set[str]) -> tuple[list[Any], list[Any]]:
+    """From the pulled arm log, the sessions started in [since, now] that the session folders do not show: those that ended
+    at planning (box_sessions.PlanningEnd) and the starts with no end line (or whose folder is not pulled yet)."""
+    from data_recorder import box_sessions
+
+    plan_ends: list[Any] = []
+    unended: list[Any] = []
+    for source in robot_spec.recorders:
+        phases = box_sessions.read_arm_log(source.dir / "arm_log")
+        if not phases:
+            continue
+        plan_ends += [end for end in box_sessions.planning_ends(source.dir, phases) if since <= end.start <= now]
+        for start in box_sessions.session_starts(phases):
+            if not since <= start.t <= now or start.ended == "nothing_to_plan":
+                continue
+            if start.ended is None or (start.folder and start.folder not in pulled and start.end is None):
+                unended.append(start)
+    return sorted(plan_ends, key=lambda end: end.start), sorted(unended, key=lambda start: start.t)
+
+
+# ---------------------------------------------------------------- now, on one screen
+
+NOT_REPORTED = "not reported by the box"
+NO_STATUS = "unknown: the status page did not answer"
+# How old a fact may be before its line is marked STALE. WHY one limit per source: each has its own cadence - the arm's
+# heartbeat and the status page are a few seconds old when healthy, a CAN sample about one, the pulled copy up to the
+# 2 min timer plus the pull itself, and a control-loop grade is as old as the last session that ended.
+STATUS_FRESH_S = 30.0
+BOARDS_FRESH_S = 5.0
+DEVICE_FRESH_S = 3.0
+RECORDER_FRESH_S = 10.0
+PULL_FRESH_S = 300.0
+CONTROL_FRESH_S = 1800.0
+NOW_WINDOW_S = 600.0
+NOW_REASONS = 3
+
+
+def _fact(label: str, text: str, age_s: float | None, fresh_s: float | None, source: str = "", stale: bool = False) -> str:
+    """One line of the now screen: what, then (where it comes from, how old). STALE leads the text when the fact is older
+    than `fresh_s` (or its source flagged itself stale); a fact with no sample at all says so instead of an age."""
+    old = stale or (age_s is not None and fresh_s is not None and age_s > fresh_s)
+    when = _ago(age_s) if age_s is not None else "no sample yet"
+    return f"  {label:<13} {'STALE  ' if old else ''}{text}  ({source + ', ' if source else ''}{when})"
+
+
+def _number(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _window_attempts(item: Item, start: float, end: float) -> tuple[int, int]:
+    """(attempts, held) among a session's cycles that started in [start, end], from attempts.jsonl's cycle rows; a session
+    whose rows carry no wall time counts whole when it ended inside the window."""
+    attempts = held = 0
+    timed = False
+    try:
+        with (Path(item.path) / "attempts.jsonl").open() as handle:
+            for line in handle:
+                if '"wall_start"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                    wall = float(row["wall_start"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                timed = True
+                if start <= wall <= end:
+                    attempts += 1
+                    held += str(row.get("outcome")) == "success"
+    except (OSError, TypeError):
+        pass
+    if not timed and start <= item.end <= end:
+        return int(item.extra.get("attempts") or 0), int(item.extra.get("successes") or 0)
+    return attempts, held
+
+
+def _last_ten_minutes(robot_spec: catalog.RobotSpec, items: Sequence[Item], now: float, window_s: float) -> tuple[str, list[str]]:
+    """("N sessions, N attempts, N held", the top reasons nothing was picked) over the pulled sessions active in the window:
+    refused looks, failed attempts and planning ends, each row with its plain words, its code id and what it counts."""
+    from collections import Counter
+
+    from data_recorder import box_sessions
+
+    start = now - window_s
+    active = [item for item in items if item.end >= start and item.start <= now]
+    plan_ends, _unended = _sessions_without_a_folder(robot_spec, 0.0, now, {item.id for item in items})
+    plan_ends = [end for end in plan_ends if end.end >= start]
+    attempts = held = 0
+    reasons: Counter[tuple[str, str]] = Counter()
+    for item in active:
+        tried, kept = _window_attempts(item, start, now)
+        attempts, held = attempts + tried, held + kept
+        for code, count in (item.extra.get("refusals") or {}).items():
+            reasons[(code, "looks")] += count
+        for code, count in (item.extra.get("failures") or {}).items():
+            reasons[(code, "attempts")] += count
+    for end in plan_ends:
+        reasons[(end.reason, "sessions ended at planning")] += 1
+    ranked = sorted(reasons.items(), key=lambda row: (-row[1], row[0]))[:NOW_REASONS]
+    rows = [f"{count} x {box_sessions.reason_words(code)}  [{code}] ({unit})" for (code, unit), count in ranked]
+    return f"{len(active) + len(plan_ends)} sessions, {attempts} attempts, {held} held", rows
+
+
+def _last_control(robot_spec: catalog.RobotSpec, items: Sequence[Item]) -> tuple[Item, str] | None:
+    """The newest session with a control-cycle record and its graded sentence, or None."""
+    from data_recorder import control_cycle
+
+    trend: dict[str, dict[str, Any]] = {}
+    for source in robot_spec.recorders:
+        trend.update(control_cycle.read_trend(source.dir))
+    gates = _gates(robot_spec)
+    for item in reversed(items):
+        if item.id in trend:
+            cycle = control_cycle.cycle_of(trend[item.id])
+            return item, control_cycle.sentence(cycle, control_cycle.grade(cycle, gates)).removeprefix("control loop: ")
+    return None
+
+
+def now_screen(robot: str, *, now: float | None = None, status: dict[str, Any] | None | bool = True,
+               discovery: Mapping[str, Any] | None | bool = True, specs: Sequence[catalog.RobotSpec] = catalog.ROBOTS,
+               window_s: float = NOW_WINDOW_S) -> str:
+    """"Why is the robot not doing anything useful right now?" on one screen, from what the workstation already has.
+
+    STATE: the phase and for how long, the box's own stated why, program / belt setting / learned, the release, the current
+    or last session (rc, attempts, held) and the last `window_s`: sessions, attempts, held, the top reasons nothing was picked.
+    HEALTH, apart from state: is the box reachable, boards answering, each camera, the box link, the flight recorders, the
+    control loop's last grade, the pulled copy.
+
+    Every line ends with where the fact comes from and its age; older than its limit it leads with STALE. A fact the box
+    does not report is printed as "not reported by the box" (motor power, the pin's name, whether the belt moves, whether a
+    box camera streams), never guessed. `status`: True fetches the box's status page, None means it did not answer;
+    `discovery`: True reads the workstation recorder's discovery doc."""
+    from data_recorder import box_sessions, cell_state
+
+    now = time.time() if now is None else now
+    robot_spec = catalog.spec(robot, specs)
+    if status is True:
+        status = box_status()
+    status = status if isinstance(status, dict) else None
+    if discovery is True:
+        discovery = None
+        for source in robot_spec.recorders:
+            if source.discovery is None:
+                continue
+            try:
+                discovery = json.loads(Path(source.discovery).read_text())
+                break
+            except (OSError, ValueError):
+                continue
+    discovery = discovery if isinstance(discovery, Mapping) else None
+    arm = (status or {}).get("arm") or {}
+    recorder = (status or {}).get("recorder") or {}
+    live = recorder.get("live") or {}
+    arm_age = _number(arm.get("age_seconds"))
+    recorder_age = _number(recorder.get("age_seconds"))
+    arm_log = [line for source in robot_spec.recorders for line in box_sessions.arm_lines(source.dir / "arm_log")]
+    arm_log.sort(key=lambda line: line.t)
+    items = sorted((item for source in robot_spec.recorders for item in catalog.session_items(robot, source) if item.start <= now),
+                   key=lambda item: item.start)
+    pulled_ok, pull_failed = None, ""
+    for source in robot_spec.recorders:
+        try:
+            pulled = json.loads((source.dir / "box_status.json").read_text())
+        except (OSError, ValueError):
+            continue
+        pulled_ok = _number(pulled.get("last_ok"))
+        if not pulled.get("ok"):
+            pull_failed = str(pulled.get("unreachable") or "; ".join(pulled.get("errors") or []))[:80]
+    pull_age = None if pulled_ok is None else max(0.0, now - pulled_ok)
+
+    lines = [f"{robot_spec.label} [{robot}] - now, {time.strftime('%a %d %b %H:%M:%S %Z', time.localtime(now))}", "",
+             "STATE  what the arm is doing"]
+    if status is not None and arm:
+        phase = str(arm.get("phase") or arm.get("mode") or "?")
+        since = _number(live.get("phase_since")) if live.get("phase") == phase else None
+        if since is None:  # the pulled arm log has the line that opened this phase
+            since = next((line.t for line in reversed(arm_log) if line.text == phase), None)
+        held_for = f"for {_age_s(max(0.0, now - since))}" if since is not None else f"for how long: {NOT_REPORTED}"
+        lines.append(_fact("Phase", f"{phase}, {held_for}", arm_age, STATUS_FRESH_S, "box heartbeat", bool(arm.get("stale"))))
+        why = str(arm.get("why") or "").strip()
+        lines.append(_fact("Why", why or "not stated by the box", arm_age, STATUS_FRESH_S, "the box's own words", bool(arm.get("stale"))))
+        setup = "; ".join(f"{name} {arm[key]}" if arm.get(key) not in (None, "") else f"{name}: {NOT_REPORTED}"
+                          for name, key in (("program", "program"), ("belt", "belt"), ("learned", "learned"), ("mode", "mode")))
+        lines.append(_fact("Setup", f"{setup} (belt is the setting; moving or blocked: {NOT_REPORTED})", arm_age, STATUS_FRESH_S,
+                           "box heartbeat", bool(arm.get("stale"))))
+    else:
+        newest = arm_log[-1] if arm_log else None
+        if newest:
+            lines.append(_fact("Phase", f"{newest.text[:90]} (mode {newest.mode}); live phase {NO_STATUS}", now - newest.t, STATUS_FRESH_S,
+                               "pulled arm log"))
+        else:
+            lines.append(_fact("Phase", f"{NO_STATUS}; no arm log pulled either", pull_age, PULL_FRESH_S, "pulled copy"))
+        logged_why = str(newest.data.get("why") or "").strip() if newest else ""
+        if logged_why:  # the arm writes its reason on the line itself: the box's words, as old as that line
+            lines.append(_fact("Why", f"{logged_why}; live: {NO_STATUS}", now - newest.t, STATUS_FRESH_S, "the box's own words, pulled arm log"))
+        else:
+            lines.append(_fact("Why", NO_STATUS, 0.0, None, "asked"))
+        lines.append(_fact("Setup", NO_STATUS, 0.0, None, "asked"))
+    release = box_sessions.last_release(arm_log)
+    if release:
+        lines.append(_fact("Release", f"{release[1][:8]} (pin name: {NOT_REPORTED})", now - release[0], None, "pulled arm log, started"))
+    else:
+        lines.append(_fact("Release", f"no release line in the pulled arm log (pin name: {NOT_REPORTED})", pull_age, PULL_FRESH_S, "pulled copy"))
+    session = live.get("session") if isinstance(live.get("session"), Mapping) else None
+    if session:
+        ended = _number(session.get("ended"))
+        how = (f"ended {_ago(now - ended)} with rc {session.get('rc') if session.get('rc') is not None else 'unknown'}" if ended is not None
+               else "running")
+        started = _number(session.get("started"))
+        lines.append(_fact("Session", f"session {session.get('n', '?')} {how}: {session.get('attempts', 0)} attempts, {session.get('successes', 0)} held"
+                           f"{'; started ' + _clock(started) if started is not None else ''}; {str(session.get('run') or '').rsplit('_', 1)[-1]}",
+                           recorder_age, STATUS_FRESH_S, "box recorder", bool(recorder.get("stale"))))
+    elif items:
+        last = items[-1]
+        rc = last.extra.get("rc")
+        lines.append(_fact("Session", f"{last.label}, rc {'unknown' if rc is None else rc}: {last.extra.get('attempts') or 0} attempts, "
+                           f"{last.extra.get('successes') or 0} held; {last.id.rsplit('_', 1)[-1]}", now - last.end, None, "pulled copy, ended"))
+    else:
+        lines.append(_fact("Session", "no session pulled", pull_age, PULL_FRESH_S, "pulled copy"))
+    counts, reasons = _last_ten_minutes(robot_spec, items, now, window_s)
+    lines.append(_fact(f"Last {window_s / 60:.0f} min", counts + ("; why nothing was picked:" if reasons else ""), pull_age, PULL_FRESH_S, "pulled copy"))
+    lines += [f"{'':16}{row}" for row in reasons]
+
+    lines += ["", "HEALTH  is the equipment answering (apart from what the arm is doing)"]
+    if status is not None:
+        lines.append(_fact("Box", "reachable: its status page answered", arm_age, STATUS_FRESH_S, "box heartbeat", bool(arm.get("stale"))))
+        live_boards, boards = recorder.get("boards_live"), recorder.get("boards")
+        sample_age = _number(recorder.get("last_sample_age_s"))
+        boards_age = None if sample_age is None else sample_age + (recorder_age or 0.0)
+        said = (f"{live_boards} of {boards} answering on CAN" if live_boards is not None and boards is not None
+                else f"boards answering: {NOT_REPORTED}")
+        # WHY two limits, not their sum: the sample's age is the recorder's own number (limit BOARDS_FRESH_S) and the page
+        # carrying it is refreshed every few seconds (limit STATUS_FRESH_S); the age shown is both added up
+        boards_stale = bool(recorder.get("stale")) or (sample_age is not None and sample_age > BOARDS_FRESH_S) \
+            or (recorder_age is not None and recorder_age > STATUS_FRESH_S)
+        lines.append(_fact("Boards", f"{said} (motor power: {NOT_REPORTED})", boards_age, None, "box recorder, newest sample", boards_stale))
+    else:
+        lines.append(_fact("Box", f"NOT reachable: its status page did not answer ({BOX_STATUS_URL})", 0.0, None, "asked"))
+        lines.append(_fact("Boards", NO_STATUS, 0.0, None, "asked"))
+    rows = cell_state.hardware_health(discovery, now, live_within_s=DEVICE_FRESH_S, discovery_stale_s=RECORDER_FRESH_S, box_status=status)
+    by_name = {str(device.get("entity_root", "")).rsplit("/", 1)[-1]: device for device in (discovery or {}).get("devices") or ()}
+    boards_here = [row for row in rows if row.name.startswith("can_")]
+    if boards_here:
+        ages = [row.age_s for row in boards_here if row.age_s is not None]
+        streaming = sum(row.state == cell_state.LIVE for row in boards_here)
+        lines.append(_fact("Joints here", f"{streaming} of {len(boards_here)} CAN boards streaming to this workstation", max(ages) if ages else None,
+                           DEVICE_FRESH_S, "workstation recorder, oldest sample"))
+    box_devices = " ".join(str(value) for value in (arm.get("devices") or {}).values())
+    for row in rows:
+        if row.name.startswith("can_") or row.name in ("recorder", "box_link", "control_loop", "mind_feed"):
+            continue
+        serial = cell_state._serial(str(by_name.get(row.name, {}).get("key") or ""))
+        if row.state == cell_state.LIVE:
+            lines.append(_fact("Camera", f"{row.label}: streaming here", row.age_s, DEVICE_FRESH_S, "workstation recorder, newest frame"))
+        elif row.state == cell_state.STALE:
+            lines.append(_fact("Camera", f"{row.label}: frames stopped", row.age_s, DEVICE_FRESH_S, "workstation recorder, newest frame"))
+        elif serial and serial in box_devices:
+            lines.append(_fact("Camera", f"{row.label}: plugged into the box (serial {serial} in its heartbeat), not streamed here; "
+                               f"streaming on the box: {NOT_REPORTED}", arm_age, STATUS_FRESH_S, "box heartbeat", bool(arm.get("stale"))))
+        else:
+            lines.append(_fact("Camera", f"{row.label}: no frame at this workstation; whether the box has it: {NOT_REPORTED}", None, None,
+                               "workstation recorder"))
+    for row in rows:
+        if row.name == "box_link":
+            lines.append(_fact("Box link", f"{row.state}: {row.label.removeprefix('box link: ')}, {row.note}", row.age_s, DEVICE_FRESH_S,
+                               "ssh tap, newest joints", row.state != cell_state.LIVE))
+    here = next((row for row in rows if row.name == "recorder"), None)
+    if here is not None:
+        words = "workstation recorder running" if here.state == cell_state.LIVE else f"workstation recorder NOT running: {here.note}"
+        lines.append(_fact("Flight rec", words, here.age_s, RECORDER_FRESH_S, "its discovery doc", here.state != cell_state.LIVE and here.age_s is not None))
+    if status is not None:
+        if recorder:
+            up = _number(recorder.get("up_s"))
+            words = ("box recorder running" if recorder.get("running") else "box recorder NOT running") + \
+                    (f", up {_age_s(up)}" if up is not None else "") + ("; paused for disk" if recorder.get("paused_for_disk") else "")
+            lines.append(_fact("Flight rec", words, recorder_age, STATUS_FRESH_S, "box recorder", bool(recorder.get("stale"))))
+        else:
+            lines.append(_fact("Flight rec", f"box recorder: {NOT_REPORTED}", arm_age, STATUS_FRESH_S, "status page"))
+    control = _last_control(robot_spec, items)
+    if control:
+        item, sentence = control
+        lines.append(_fact("Control loop", sentence, now - item.end, CONTROL_FRESH_S, f"session {_clock(item.start)}, pulled copy, ended"))
+    else:
+        lines.append(_fact("Control loop", "no control-cycle record pulled yet", None, None, "pulled copy"))
+    lines.append(_fact("Pulled", ("last good pull" if pulled_ok is not None else "no good pull yet")
+                       + (f"; the last pull FAILED: {pull_failed}" if pull_failed else ""), pull_age, PULL_FRESH_S, "pulled copy"))
     return "\n".join(lines)
 
 
@@ -1190,7 +1523,8 @@ def _outcome_words(outcome: str) -> str:
     if match:
         return f"tried to pick, held nothing: mostly {box_sessions.reason_words(match.group(1))}  [pick.attempts: {match.group(1)}]"
     words = {"picked": "picked at least one item  [pick.attempts]", "attempted, nothing held": "tried to pick, held nothing  [pick.attempts]",
-             "nothing seen": "saw no item  [pick.nothing_seen]", "running": "still running  [session.start]"}
+             "nothing seen": "saw no item  [pick.nothing_seen]", "running": "still running  [session.start]",
+             PLANNING_END: "ended at planning: nothing admissible to plan  [look.nothing_admissible]"}
     return words.get(outcome, f"{outcome}  [session.end]")
 
 
@@ -1265,6 +1599,13 @@ def _parser() -> argparse.ArgumentParser:
     when.add_argument("--last-fault", action="store_true", help="the newest fault dump")
     when.add_argument("--between", nargs=2, metavar=("T0", "T1"))
     when.add_argument("--today", action="store_true", help="plain text: what the arm is doing now and how today went (box sessions)")
+    when.add_argument("--now", action="store_true",
+                      help="plain text, one screen: why the arm is or is not picking right now. STATE (phase and for how long, the box's "
+                           "own stated why, program / belt setting / release, the current or last session, the last 10 min: sessions, "
+                           "attempts, held, top 3 reasons nothing was picked) and, apart from it, HEALTH (box reachable, boards n of 7, "
+                           "each camera, box link, flight recorders, control loop grade, pulled copy). Every line ends with its source "
+                           "and age; STALE marks a line older than its limit; 'not reported by the box' marks a fact the box does not "
+                           "expose (never a guess). Opens no viewer.")
     parser.add_argument("--since", metavar="TIME", help="with --today: count from this moment instead of local midnight")
     parser.add_argument("--span", help=f"history length (--live: default {DEFAULT_SPAN}; --at: whole window, default {AROUND_SPAN})")
     parser.add_argument("--no-live", action="store_true", help="history only, even when the recorder is running")
@@ -1293,7 +1634,7 @@ def argparse_view(argv: Sequence[str]) -> ViewPlan:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
 
-    if not args.robot and not args.run and not args.today:
+    if not args.robot and not args.run and not args.today and not args.now:
         summaries = catalog.robots(include_sims=args.sims)
         if args.json:
             print(json.dumps([{"id": s.id, "label": s.label, "live": s.live.url if s.live else None, "first": s.first, "last": s.last,
@@ -1306,6 +1647,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.today:
         print(today(args.robot or "bam-arm", since=parse_time(args.since) if args.since else None))
+        return 0
+    if args.now:
+        print(now_screen(args.robot or "bam-arm"))
         return 0
     if args.foxglove:
         if args.open:

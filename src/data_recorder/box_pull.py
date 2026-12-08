@@ -10,6 +10,9 @@ for the same files, so the catalog reads one tree whichever pull filled it:
                              the *_timeline.npz, looks/*.jpg|json, unclump.json); a session WITH attempts also gets its big files
                              (hover/*.npz, a long attempts.jsonl, profile.trace.json) - never looks/*.npz depth or profile/ raw spans
     runs/<session>.log       the session's own log
+    runs/<plan run>.log      the small log (~4 KB) of a plan-only run: a session that ended "nothing admissible to plan" made no
+                             folder, and this log is the only file that may say why (`... - REFUSED BELT_RESIDUAL: ...`). Its
+                             folder (an 11 MB profile trace) is never pulled.
     arm_log/arm_<UTC day>.log   `balena-engine logs --timestamps` of the arm container: one line per session phase
                                 ("session N: planning / seed / hand-over hold -> pick / rc 1 (<folder>)")
     box_status.json          the box's clock, its data partition's free and total bytes, this pull's counts, errors, last_ok
@@ -63,6 +66,10 @@ BOX_DATA = "/mnt/data"                                   # the box's data partit
 ARM_CONTAINER = "arm_1_"                                 # balena names it <service>_<serviceId>_<releaseId>_<commit>
 DEST = Path("/archive/datasets/bam_rig/minipc")
 SESSION = re.compile(r"^(?P<name>pick_loop_[a-z0-9_]*_real_(?P<stamp>\d{8}T\d{6}Z))(?P<log>\.log)?$")
+# WHY the .log only (2026-12-08): 24 of 43 sessions that day ended at planning; each leaves this log and a folder whose one
+# file is an ~11 MB profile trace nobody reads for "why".
+PLAN_LOG = re.compile(r"^pick_loop_[a-z0-9_]*_plan_(?P<stamp>\d{8}T\d{6}Z)\.log$")
+PLAN_LOG_SETTLED_S = 600.0  # a plan-only run lasts about a minute: past this its log is whole and is not asked for again
 SMALL_BYTES = 1_500_000  # WHY 1.5 MB: keeps session.json (0.2-1.6 MB) and every timeline; drops each look's 2.6 MB depth npz
 NEVER = ("profile/", "looks/*.npz", ".rsync-partial/")  # raw span dumps (profile.trace.json holds them merged), look depth
 FINAL_AFTER_S = 2 * 3600.0
@@ -120,6 +127,7 @@ class Survey:
     size_bytes: int | None
     names: list[str]
     log_lines: list[str]
+    plan_logs: list[str] = field(default_factory=list)  # plan-only runs' logs (PLAN_LOG), by name
 
 
 def survey(box: Box, log_since: float) -> Survey:
@@ -142,8 +150,9 @@ def survey(box: Box, log_since: float) -> Survey:
     fields = parts[1].split()
     if len(fields) >= 4 and fields[1].isdigit() and fields[3].isdigit():  # Filesystem 1B-blocks Used Available Use% Mounted
         size, free = int(fields[1]), int(fields[3])
-    names = [line.strip() for line in parts[2].splitlines() if SESSION.match(line.strip())]
-    return Survey(box_time, free, size, names, parts[3].splitlines())
+    listed = [line.strip() for line in parts[2].splitlines()]
+    names = [name for name in listed if SESSION.match(name)]
+    return Survey(box_time, free, size, names, parts[3].splitlines(), [name for name in listed if PLAN_LOG.match(name)])
 
 
 # ── the arm container's log: appended per UTC day, deduplicated on its timestamp ───────────────────────────────────────
@@ -219,6 +228,7 @@ class PullResult:
     listed: int = 0
     synced_sessions: int = 0
     big_sessions: int = 0
+    plan_logs: int = 0  # plan-only runs' logs asked for in this pull
     files: int = 0
     log_lines: int = 0
     control_cycle_rows: int = 0
@@ -275,8 +285,17 @@ def pull(dest: Path | str = DEST, *, box: Box | None = None, since: float | None
                 continue
             wanted.append(entry + ("" if match.group("log") else "/"))
         result.listed = len({w.rstrip("/").removesuffix(".log") for w in wanted})
+        # the plan-only runs' logs ride in the same small-file rsync; kept apart from `wanted` so they are never counted
+        # or finalised as sessions
+        settled: dict[str, bool] = state.setdefault("plan_logs", {})
+        plan_wanted = [name for name in found.plan_logs
+                       if stamp_time(PLAN_LOG.match(name).group("stamp")) >= floor and not settled.get(name)]
+        result.plan_logs = len(plan_wanted)
         try:
-            copied = box.rsync(wanted, runs, max_size=small_bytes, bwlimit_kbps=bwlimit_kbps)
+            copied = box.rsync(wanted + plan_wanted, runs, max_size=small_bytes, bwlimit_kbps=bwlimit_kbps)
+            for name in plan_wanted:
+                if found.box_time - stamp_time(PLAN_LOG.match(name).group("stamp")) > PLAN_LOG_SETTLED_S and (runs / name).exists():
+                    settled[name] = True
             result.files += len(copied)
         except (OSError, subprocess.TimeoutExpired) as error:
             result.errors.append(f"small files: {error}")

@@ -6,6 +6,7 @@ container's log around them. Stdlib + pytest only: no rerun, no network, no box.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import subprocess
@@ -300,3 +301,191 @@ def test_empty_looks_of_a_session_without_cycles(box_dir: Path):
     assert [number for _, number, _ in looks] == [1, 2, 3, 4, 5, 6]
     assert all(text.startswith(f"look {n}: NOTHING ADMISSIBLE") for _, n, text in looks)
     assert [t for t, _, _ in looks] == sorted(t for t, _, _ in looks)
+
+
+# ── 2026-12-08: the clutter chooser numbers its candidates (#204 ...), PAUSE-stopped sessions, sessions that end at planning ──
+
+# one verbatim `[repick look]` line per first-candidate wording seen on the box 2026-12-05..08, with the code it must get
+REAL_LOOKS = [tuple(row.split("\t", 1)) for row in (FIXTURES / "refused_looks_real.tsv").read_text().splitlines() if row]
+ARM = "2026-12-08T{}Z arm[run] session {}: {}"
+PAUSE_RC = ("2026-12-08T16:23:56.508485000Z arm[run] session 13: rc 1, never flew (REFUSED: --session-stop-file: /data/runs/PAUSE exists at "
+            "the cycle boundary after 0 cycles (0 held at the lift top): the session ends here)")
+WORDY_RC = ("2026-12-08T01:29:17.659022000Z arm[run] session 5: rc 1, 0 attempts - nothing admissible: the view holds only items it cannot "
+            "grasp (6 looks, 6 NOTHING ADMISSIBLE, 0 cycles refused before a close; last: J1: NOTHING ADMISSIBLE in 3 item cluster(s) of 3: "
+            "cluster 1 (1160 cells, 19.7 mm) at (+0.006, -0.080): NOTHING ADMISSIBLE: 8 planned, 16 refused before planning; #2) "
+            "(/home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261208T012712Z)")
+PLAN_END = ("2026-12-08T17:46:20.455909000Z arm[run] session 8: nothing admissible to plan "
+            "(/home/bam/bam_rig_runs/pick_loop_full_arm_repick_plan_20261208T174519Z.log) - ARM_BELT=off")
+LOOK_REFUSED = ("2026-12-08T16:15:21.650184000Z arm[run] session 1: nothing admissible to plan (look: look refused (belt): "
+                "/home/bam/bam_rig_runs/pick_loop_full_arm_background_20261208T161503Z/background.npz: 561.6 mm under C1 at (420, 10) mm, "
+                "tilted 1.13 deg; 1.40 deg from the hand) - no belt step on a refused look")
+PLAN_LOG = "pick_loop_full_arm_repick_plan_20261208T174519Z.log"
+# verbatim from a plan-only run's log (2026-12-08T17:05Z), cut at 300 characters
+PLAN_LOG_REFUSED = ("first grasp, the sighting: sighting belt_items_unknown: 26.0 x 144.7 mm, top 34.02 mm over the measured belt (20.7 over "
+                    "its own; belt residual +13.32 mm), lying [top from its depth, confidence 0.716: no see-through signature: its top 1 % "
+                    "22.4 mm stands 1.7 mm over its depth top (under 6)] - REFUSED BELT_RESIDUAL: the belt at its footprint stands +13.32 mm")
+
+
+@pytest.mark.parametrize("code, line", REAL_LOOKS, ids=[f"{n}-{code}" for n, (code, _line) in enumerate(REAL_LOOKS)])
+def test_a_real_refused_look_gets_its_first_listed_candidates_code(code: str, line: str):
+    assert box_sessions.look_reason(line) == code
+
+
+def test_the_fixture_of_real_looks_covers_the_shapes_seen_on_the_box():
+    assert len(REAL_LOOKS) >= 18 and {"CLUTTER_NOT_AN_ITEM", "EXCLUDED_AFTER_AIR_CLOSES", "J1_RANGE", "SELF_COLLISION"} <= {c for c, _ in REAL_LOOKS}
+
+
+@pytest.mark.parametrize("text, code", [
+    ("NOTHING ADMISSIBLE: 4 planned, 9 refused before planning; #186 at (+0.074, -0.187): no yaw / family solves: -90.0 deg fam +1: "
+     "the five-bar does not reach the grasp ; #96 at (+0.086, -0.191): no yaw / ", "OUT_OF_REACH"),
+    ("NOTHING ADMISSIBLE: 4 planned, 9 refused before planning; #103 at (-0.1, -0.2): no yaw / family solves: -0.0 deg fam +1: J1 24.03 deg "
+     "outside [-40, 20] (grasp c; #7 at (0.0, 0.0): OWN_TOP: its own", "J1_RANGE"),
+    # a wording nobody coded yet stays OTHER: never folded into a neighbouring reason
+    ("NOTHING ADMISSIBLE: 1 planned, 2 refused before planning; #7 at (-0.1, -0.2): a brand new sentence from the planner; #8 at (0.0, 0.0): OWN_TOP: x", "OTHER"),
+    ("NOTHING ADMISSIBLE: 1 planned; #7 at (-0.1, -0.2): no yaw / family solves: 5.0 deg fam +1: a brand new sub-reason", "NO_SOLUTION"),
+])
+def test_look_reason_for_wordings_without_a_first_candidate_fixture(text: str, code: str):
+    assert box_sessions.look_reason(text) == code
+
+
+def test_every_code_a_real_look_gets_has_plain_words_of_its_own():
+    for code in sorted({code for code, _line in REAL_LOOKS} | {"OUT_OF_REACH", "BELT_RESIDUAL", "LOOK_REFUSED_BELT", "PLAN_LOG_NOT_PULLED",
+                                                              "NO_REASON_STATED"}):
+        assert box_sessions.reason_words(code) != code.replace("_", " ").lower(), code
+
+
+def test_the_session_cache_was_invalidated_with_the_new_codes():
+    assert box_sessions.CACHE_SCHEMA >= 4  # schema 3 rows hold OTHER for every #204-style look
+
+
+def _session_folder(dest: Path, name: str, *, log: str = "", attempts: list[dict] | None = None, summary: dict | None = None) -> Path:
+    folder = dest / "runs" / name
+    folder.mkdir(parents=True)
+    (folder / "summary.json").write_text(json.dumps({"schema": "bam-rack-twin/pick-loop-v1-summary", "result": "complete", "attempts": 0,
+                                                     "successes": 0, **(summary or {})}))
+    if attempts is not None:
+        (folder / "attempts.jsonl").write_text("".join(json.dumps(row) + "\n" for row in attempts))
+    (dest / "runs" / f"{name}.log").write_text(log)
+    return folder
+
+
+def test_looks_count_every_look_not_only_the_refused_ones(tmp_path: Path):
+    # WHY: since next8x the session log writes a `[repick look]` line only for a NOTHING ADMISSIBLE look, so "53 of 53 looks"
+    # was always 100 %; a look that led to a cycle is a row in attempts.jsonl
+    name = "pick_loop_full_arm_repick_real_20261208T174137Z"
+    folder = _session_folder(tmp_path, name, log=REAL_LOOKS[0][1] + "\n", summary={"attempts": 2, "successes": 1},
+                             attempts=[{"cycle": 1, "look_number": 1, "outcome": "missed"}, {"event": "j1_tracking"},
+                                       {"event": "empty", "refused": "NOTHING ADMISSIBLE: 18 planned, 5 refused before planning; #"},
+                                       {"cycle": 2, "look_number": 3, "outcome": "success"}])
+    session = box_sessions.summarise(folder)
+    assert (session.looks, session.nothing_admissible) == (3, 1) and session.refusals == {REAL_LOOKS[0][0]: 1}
+
+
+def test_an_rc_line_with_the_boxs_words_is_still_an_rc_line():
+    paused = box_sessions.parse_arm_line(PAUSE_RC)
+    assert (paused.kind, paused.rc, paused.folder) == ("rc", 1, None)
+    assert paused.note.startswith("never flew (REFUSED: --session-stop-file: /data/runs/PAUSE exists")
+    wordy = box_sessions.parse_arm_line(WORDY_RC)
+    assert (wordy.kind, wordy.rc, wordy.folder) == ("rc", 1, "pick_loop_full_arm_repick_real_20261208T012712Z")
+    assert wordy.note.startswith("0 attempts - nothing admissible: the view holds only items it cannot grasp")
+    plain = box_sessions.parse_arm_line(ARM.format("17:48:00.0", 9, "rc 0 (/home/bam/bam_rig_runs/pick_loop_full_arm_repick_real_20261208T174625Z)"))
+    assert (plain.kind, plain.rc, plain.folder, plain.note) == ("rc", 0, "pick_loop_full_arm_repick_real_20261208T174625Z", None)
+
+
+def test_a_session_stopped_by_the_pause_file_says_so(tmp_path: Path):
+    name = "pick_loop_full_arm_repick_real_20261208T162204Z"
+    folder = _session_folder(tmp_path, name, attempts=[])
+    lines = [ARM.format("16:22:04.0", 13, "planning"),
+             ARM.format("16:22:40.0", 13, 'hand-over hold -> pick (rated25) {"out": "/home/bam/bam_rig_runs/%s"}' % name), PAUSE_RC]
+    phases = box_sessions.phases_by_folder(box_sessions.parse_arm_line(line) for line in lines)
+    session = box_sessions.summarise(folder, phases)
+    assert session.rc == 1 and session.outcome == "held by PAUSE before the first cycle"
+    assert "REFUSED: --session-stop-file: /data/runs/PAUSE exists" in session.end_note  # the box's own words, kept whole
+    end = box_sessions.session_moments(session)[-1]
+    assert "held by PAUSE before the first cycle (rc 1)" in end["text"]
+    # a session PAUSE stopped after it picked is still a session that picked
+    picked = dataclasses.replace(session, attempts=3, successes=1)
+    assert picked.outcome == "picked"
+
+
+def test_a_session_that_ends_at_planning_is_parsed_with_its_plan_log():
+    ended = box_sessions.parse_arm_line(PLAN_END)
+    assert (ended.kind, ended.number, ended.plan_log, ended.folder) == ("nothing_to_plan", 8, PLAN_LOG, None)
+    refused = box_sessions.parse_arm_line(LOOK_REFUSED)
+    assert (refused.kind, refused.number, refused.plan_log) == ("nothing_to_plan", 1, None)
+
+
+def _planning_dest(tmp_path: Path) -> Path:
+    """An arm log with five starts: session 1's look is refused, 7 flies (folder + rc), 8 ends at planning, 9 ends at planning
+    with no reason in its plan log, 10 only starts."""
+    dest = tmp_path / "minipc"
+    flew = "pick_loop_full_arm_repick_real_20261208T174137Z"
+    _session_folder(dest, flew, summary={"attempts": 2, "successes": 1})
+    lines = [ARM.format("16:15:03.0", 1, "planning"), LOOK_REFUSED,
+             ARM.format("17:41:37.0", 7, "planning"),
+             ARM.format("17:42:10.0", 7, 'hand-over hold -> pick (rated25) {"out": "/home/bam/bam_rig_runs/%s"}' % flew),
+             ARM.format("17:45:10.0", 7, f"rc 0 (/home/bam/bam_rig_runs/{flew})"),
+             ARM.format("17:45:19.0", 8, "planning"), PLAN_END,
+             ARM.format("17:47:00.0", 9, "planning"),
+             ARM.format("17:47:50.0", 9, "nothing admissible to plan (/home/bam/bam_rig_runs/pick_loop_full_arm_repick_plan_20261208T174700Z.log) - ARM_BELT=off"),
+             ARM.format("17:48:30.0", 10, "planning")]
+    (dest / "arm_log").mkdir()
+    (dest / "arm_log" / "arm_20261208.log").write_text("\n".join(lines) + "\n")
+    return dest
+
+
+def test_every_start_in_the_arm_log_is_a_session_with_how_it_ended(tmp_path: Path):
+    dest = _planning_dest(tmp_path)
+    starts = box_sessions.session_starts(box_sessions.read_arm_log(dest / "arm_log"))
+    assert [(start.number, start.ended) for start in starts] == [(1, "nothing_to_plan"), (7, "folder"), (8, "nothing_to_plan"),
+                                                               (9, "nothing_to_plan"), (10, None)]
+    assert starts[1].folder == "pick_loop_full_arm_repick_real_20261208T174137Z"
+    assert starts[2].t == box_sessions.stamp_time("2026-12-08T17:45:19.0Z") and starts[2].end == box_sessions.stamp_time("2026-12-08T17:46:20.455909000Z")
+
+
+def test_a_planning_end_reads_its_reason_from_the_box_and_never_guesses_one(tmp_path: Path):
+    dest = _planning_dest(tmp_path)
+    ends = box_sessions.planning_ends(dest)
+    assert [(end.number, end.reason) for end in ends] == [(1, "LOOK_REFUSED_BELT"), (8, "PLAN_LOG_NOT_PULLED"), (9, "PLAN_LOG_NOT_PULLED")]
+    assert "look refused (belt)" in ends[0].words and ends[1].words.endswith("ARM_BELT=off")
+    # once the pull brings the plan logs: the reason the log states, or that it states none
+    (dest / "runs" / PLAN_LOG).write_text("[look] robot mask before the session\n" + PLAN_LOG_REFUSED + "\n")
+    (dest / "runs" / "pick_loop_full_arm_repick_plan_20261208T174700Z.log").write_text('first grasp, the sighting: x - COMPUTED: y\n{\n "result": "plan only"\n}\n')
+    assert [end.reason for end in box_sessions.planning_ends(dest)] == ["LOOK_REFUSED_BELT", "BELT_RESIDUAL", "NO_REASON_STATED"]
+
+
+# ── the pull also brings the small plan logs ─────────────────────────────────────────────────────────────────────
+
+
+def test_the_plan_log_pattern_takes_the_log_and_never_the_plan_folder():
+    assert box_pull.PLAN_LOG.match(PLAN_LOG)
+    for name in (PLAN_LOG.removesuffix(".log"),  # the plan run's folder holds an 11 MB profile trace: never pulled
+                 "box_plan_20261207T073600Z", "arm_hold.log", f"{EMPTY}.log", "look_20261208T161503Z.log"):
+        assert not box_pull.PLAN_LOG.match(name), name
+
+
+def test_pull_brings_plan_logs_as_small_files_and_stops_asking_once_they_settled(tmp_path: Path):
+    source = tmp_path / "box"
+    shutil.copytree(FIXTURES, source)
+    recent, old = "pick_loop_full_arm_repick_plan_20261207T083000Z.log", "pick_loop_full_arm_repick_plan_20261206T010000Z.log"
+    for name in (recent, old):
+        (source / "runs" / name).write_text(PLAN_LOG_REFUSED + "\n")
+    (source / "runs" / recent.removesuffix(".log")).mkdir()  # its folder is listed too and must be left on the box
+    fake = FakeBox(source, [])
+    inputs = []
+
+    def spy(argv, input=None, **kwargs):
+        if argv[0] == "rsync":
+            inputs.append(("--max-size=1500000" in argv, input.decode().split()))
+        return fake(argv, input=input, **kwargs)
+
+    dest = tmp_path / "minipc"
+    result = box_pull.pull(dest, box=box_pull.Box("box", runner=spy), since=box_sessions.stamp_time("20261207T070000Z"))
+    assert result.ok and result.synced_sessions == 2 and result.plan_logs == 1  # sessions are counted as before
+    small = inputs[0]
+    assert small[0] and recent in small[1] and old not in small[1] and recent.removesuffix(".log") + "/" not in small[1]
+    assert (dest / "runs" / recent).read_text().startswith("first grasp") and not (dest / "runs" / recent.removesuffix(".log")).exists()
+    # FakeBox's clock (1796634000 = 09:00Z) is 30 min after the log's stamp: it has settled, so the next pull does not ask for it again
+    inputs.clear()
+    box_pull.pull(dest, box=box_pull.Box("box", runner=spy))
+    assert not any(recent in names for _small, names in inputs)
