@@ -117,7 +117,7 @@ def test_upload_events_resumes_from_the_ledger_after_giving_up(connection, mock,
     calls = {"n": 0}
 
     def flaky(hub_, method, path, body=None, params=None):
-        if path == "/v1/events":
+        if method == "POST" and path == "/v1/events":  # the create; GET /v1/events (a look-up) goes through
             calls["n"] += 1
             if body["metadata"]["text"] == "e2" and calls["n"] < 3 + hub.RETRY_ATTEMPTS:
                 raise hub.HubHTTPError(503, "POST /v1/events: HTTP 503")
@@ -132,6 +132,73 @@ def test_upload_events_resumes_from_the_ledger_after_giving_up(connection, mock,
     finally:
         hub.request = original
     assert len(posted) == 2 and [event["metadata"]["text"] for event in mock.events] == ["e0", "e1", "e2", "e3"]
+
+
+# ---------------------------------------------------------------- events: never twice on Foxglove
+
+
+def test_an_event_created_by_a_post_that_answered_503_is_not_posted_again(connection, mock, tmp_path):
+    """A gateway error AFTER Foxglove stored the event: a blind re-POST would put it on the timeline twice."""
+    device = hub.ensure_device(connection, "bam-arm")
+    event = _event(1796673478.0, 1796673480.0, code="pick.attempt", text="pick 1")
+    mock.create_event_then = [503]
+    posted = hub.upload_events(connection, [event], device, tmp_path, sleep=lambda _s: None)
+    assert [row["metadata"]["key"] for row in mock.events] == [event.key]  # exactly one
+    assert len(posted) == 1 and posted[0]["id"] == mock.events[0]["id"]
+    rows = [row for row in hub.ledger("bam-arm", tmp_path) if row["kind"] == "event"]
+    assert [(row["key"], row["id"]) for row in rows] == [(f"event:{event.key}", mock.events[0]["id"])]
+    assert hub.upload_events(connection, [event], device, tmp_path) == [] and len(mock.events) == 1
+
+
+def test_an_event_created_by_a_post_whose_answer_never_arrived_is_not_posted_again(connection, mock, tmp_path):
+    """The sibling of the 5xx: the connection drops (a timeout, a reset) after Foxglove stored the event."""
+    device = hub.ensure_device(connection, "bam-arm")
+    event = _event(1796673478.0, text="fault can_12", level="ERROR")
+    mock.create_event_then = ["drop"]
+    posted = hub.upload_events(connection, [event], device, tmp_path, sleep=lambda _s: None)
+    assert len(mock.events) == 1 and len(posted) == 1
+    assert [row["id"] for row in hub.ledger("bam-arm", tmp_path) if row["kind"] == "event"] == [mock.events[0]["id"]]
+
+
+def test_a_503_that_created_nothing_is_posted_again_and_a_neighbour_is_never_adopted(connection, mock, tmp_path):
+    """The look-up trusts only OUR key: a server that answers looser than the query (every event in the window) must not make
+    another event stand in for this one."""
+    device = hub.ensure_device(connection, "bam-arm")
+    first, second = _event(100.0, text="one"), _event(100.0, code="pick.attempt", text="two")
+    assert first.key != second.key
+    hub.upload_events(connection, [first], device, tmp_path)
+    mock.ignores_event_query = True
+    mock.fail_events = [(503, None)]  # not created
+    posted = hub.upload_events(connection, [second], device, tmp_path, sleep=lambda _s: None)
+    assert [row["metadata"]["key"] for row in mock.events] == [first.key, second.key]
+    assert len(posted) == 1 and posted[0]["metadata"]["key"] == second.key
+
+
+def test_events_already_on_foxglove_are_not_posted_again_when_the_ledger_is_gone(connection, mock, tmp_path):
+    """The ledger is one machine's memory; Foxglove is the truth. A lost ledger (a new machine, a wiped state dir, a kill
+    between the POST and its ledger line) must not double every event."""
+    device = hub.ensure_device(connection, "bam-arm")
+    events = [_event(float(t), text=f"e{t}") for t in range(3)]
+    hub.upload_events(connection, events[:2], device, tmp_path / "first")
+    posted = hub.upload_events(connection, events, device, tmp_path / "second")  # another ledger: knows nothing
+    assert [row["metadata"]["text"] for row in mock.events] == ["e0", "e1", "e2"]
+    assert [row["metadata"]["text"] for row in posted] == ["e2"]  # only what was really created now
+    noted = {row["key"]: row["id"] for row in hub.ledger("bam-arm", tmp_path / "second") if row["kind"] == "event"}
+    assert noted == {f"event:{event.key}": row["id"] for event, row in zip(events, mock.events)}
+
+
+def test_events_still_post_from_the_ledger_alone_when_foxglove_cannot_list_them(connection, mock, tmp_path, monkeypatch):
+    """The list call was read from the docs, never run against the real service: if it is refused, posting goes on."""
+    device = hub.ensure_device(connection, "bam-arm")
+    original = hub.request
+
+    def no_listing(hub_, method, path, body=None, params=None):
+        if method == "GET" and path == "/v1/events":
+            raise hub.HubHTTPError(400, "GET /v1/events: HTTP 400 unknown parameter")
+        return original(hub_, method, path, body, params)
+
+    monkeypatch.setattr(hub, "request", no_listing)
+    assert len(hub.upload_events(connection, [_event(5.0, text="one")], device, tmp_path)) == 1 and len(mock.events) == 1
 
 
 # ---------------------------------------------------------------- the budget from the ledger

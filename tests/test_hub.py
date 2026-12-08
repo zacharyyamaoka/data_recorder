@@ -1,6 +1,7 @@
 """hub.py against a local mock of Foxglove's documented REST endpoints (foxglove-client api.py, 2026-12-07):
 GET/POST /v1/devices, GET /v1/devices/{name}, POST /v1/data/upload -> {link} + PUT link, POST /v1/events,
-GET /v1/data/coverage. No key and no network needed."""
+GET /v1/data/coverage, GET /v1/events (deviceId|deviceName, start, end, query "key:value", limit, offset).
+No key and no network needed."""
 
 from __future__ import annotations
 
@@ -31,6 +32,9 @@ class FoxgloveMock:
         self.calls: list[tuple[str, str, dict, dict]] = []  # method, path, headers, body
         self.fail_events: list[tuple[int, str | None]] = []  # the next POST /v1/events answers (code, Retry-After) first
         self.custom_properties: list[dict] | None = None  # GET /v1/custom-properties; None = 404 (an API without it)
+        # the next POST /v1/events CREATES the event and then answers this code ("drop" = hangs up without an answer)
+        self.create_event_then: list[int | str] = []
+        self.ignores_event_query = False  # a server that matches looser than `query` asks: returns every event in the window
         mock = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -70,6 +74,18 @@ class FoxgloveMock:
                 if url.path == "/v1/custom-properties" and mock.custom_properties is not None:
                     wanted = parse_qs(url.query).get("resourceType", [None])[0]
                     return self._reply(200, [row for row in mock.custom_properties if wanted in (None, row["resourceType"])])
+                if url.path == "/v1/events":
+                    asked = {name: values[0] for name, values in parse_qs(url.query).items()}
+                    device = next((d for d in mock.devices.values() if asked.get("deviceId") == d["id"]
+                                   or asked.get("deviceName") == d["name"]), None)
+                    rows = [event for event in mock.events
+                            if device is not None and (event.get("deviceId") == device["id"] or event.get("deviceName") == device["name"])
+                            and event["end"] >= asked.get("start", "") and event["start"] <= asked.get("end", "9")]
+                    if asked.get("query") and not mock.ignores_event_query:
+                        name, _, value = asked["query"].partition(":")
+                        rows = [event for event in rows if event.get("metadata", {}).get(name) == value.strip('"')]
+                    offset = int(asked.get("offset", 0))
+                    return self._reply(200, rows[offset:offset + int(asked.get("limit", 2000))])
                 if url.path == "/v1/data/coverage":
                     return self._reply(200, [{"deviceId": "dev_1", "start": "2026-12-07T00:00:00Z", "end": "2026-12-07T01:00:00Z"}])
                 self._reply(404, {"error": "no route"})
@@ -102,6 +118,12 @@ class FoxgloveMock:
                         return self._reply(400, {"error": "metadata values must be strings"})
                     event = {"id": f"evt_{len(mock.events) + 1}", **body, "createdAt": body["start"], "updatedAt": body["start"]}
                     mock.events.append(event)
+                    if mock.create_event_then:
+                        after = mock.create_event_then.pop(0)
+                        if after == "drop":  # the event exists, the answer never arrives
+                            self.close_connection = True
+                            return None
+                        return self._reply(after, {"error": "created, then the gateway failed"})
                     return self._reply(200, event)
                 self._reply(404, {"error": "no route"})
 
