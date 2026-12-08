@@ -92,7 +92,6 @@ Foxglove protocol was connected and commanding during the same run.</figcaption>
     ["00:26:38.9", "−20.0°", "Viser go to −20°, then Stop"],
     ["00:26:43.6", "0.0°", "other client's jog <b>refused</b> (not enabled after the Stop); it then enables and goes to 0°"],
 ])}</table>
-<img src="{picture('side-by-side-1-jogged.png')}"><figcaption>Mid-jog: the arm in Viser and the same angle rising in Rerun.</figcaption>
 
 <h2>Dragging the claw (end effector), simulated arm</h2>
 <video src="{video('ee/ee-hero.mp4')}" autoplay muted loop controls playsinline></video>
