@@ -296,7 +296,7 @@ def derive_v1(observations: Iterable[Observation], *, session: str = "") -> Mind
             mark("choose", FAILURE, wall)
         elif event == "trip_recovery":
             reason = f"trip at {record.get('stage') or 'a stage'}, recovered {record.get('recovered')}: " + \
-                     str(record.get("trip") or "")[:160]
+                     _cut(str(record.get("trip") or ""), 160)
         elif event is None and ("outcome" in record or "stage_failed" in record):
             index.mark(statuses, "look", SUCCESS)
             index.mark(statuses, "choose", SUCCESS)
@@ -368,7 +368,7 @@ def derive_bt(tree: TreeNode, observations: Iterable[Observation], *, session: s
                 continue
             error = str(fields.get("error") or "")
             if error:
-                reason = f"{fields.get('leaf')} failed: {error[:200]}"
+                reason = f"{fields.get('leaf')} failed: {_cut(error, 200)}"
             mark(node, FAILURE if error else SUCCESS, wall)
         elif kind == "jtc":
             node = find(BT_PLAY_SUBTREES.get(_parse_play(str(record.get("name") or "")), ""))
@@ -404,7 +404,7 @@ def derive_bt(tree: TreeNode, observations: Iterable[Observation], *, session: s
                 reason = f"loop finished: {(record.get('fields') or {}).get('reason') or ''}, {picks or 0} picks"
                 now_id, running, since = tree.node_id, False, wall
         elif kind == "error":
-            reason = f"tree error: {str(record.get('error') or record.get('fields') or '')[:200]}"
+            reason = f"tree error: {_cut(str(record.get('error') or record.get('fields') or ''), 200)}"
     next_node = index.next_after(now_id, lanes) if now_id is not None and not running and now_id != tree.node_id else None
     return MindSnapshot("bt", tree, dict(statuses), now_id, running, next_node.node_id if next_node else None, since, session,
                         cycle + (1 if last_position >= 0 else 0), reason)
@@ -549,14 +549,14 @@ class TreeSteps:
             fields = record.get("fields") or {}
             leaf = str(fields.get("leaf") or "")
             if not leaf:
-                args = {"state": str(record.get("state") or "")} | {str(k): str(v)[:300] for k, v in fields.items()}
+                args = {"state": str(record.get("state") or "")} | {str(k): _cut(str(v), 300) for k, v in fields.items()}
                 return [(LOOP_EVENT, logging.WARNING, text, args)]
             error = str(fields.get("error") or "")
             args = {"step": leaf, "result": "fail" if error else "ok"} | self._where(self._node(leaf), bool(error))
             if _finite(fields.get("took_s")) is not None:
                 args["took_s"] = round(float(fields["took_s"]), 3)
             if error:
-                args["error"] = error[:300]
+                args["error"] = _cut(error, 300)
             return [(STEP_LEFT, logging.WARNING if error else logging.INFO, text, args)]
         if kind == "jtc":
             play, event = str(record.get("name") or ""), str(record.get("event") or "")
@@ -568,7 +568,7 @@ class TreeSteps:
                 return [(STEP_ENTERED, logging.INFO, text, args)]
             args["result"] = "fail" if failed else "ok" if event in ("finished", "done") else event
             if record.get("detail"):
-                args["detail"] = str(record["detail"])[:300]
+                args["detail"] = _cut(str(record["detail"]), 300)
             return [(STEP_LEFT, logging.WARNING if failed else logging.INFO, text, args)]
         if kind == "decision":
             failed = record.get("result") == "fail"
@@ -580,10 +580,10 @@ class TreeSteps:
             state, fields = str(record.get("state") or ""), record.get("fields") or {}
             if state == "stop":
                 self._stopping = True
-            args = {"state": state} | {str(k): str(v)[:300] for k, v in fields.items()}
+            args = {"state": state} | {str(k): _cut(str(v), 300) for k, v in fields.items()}
             return [({"stop": LOOP_STOP, "finished": LOOP_FINISHED}.get(state, LOOP_EVENT), logging.INFO, text, args)]
         if kind == "error":
-            return [(TREE_ERROR, logging.WARNING, text, {"error": str(record.get("error") or record.get("fields") or "")[:300]})]
+            return [(TREE_ERROR, logging.WARNING, text, {"error": _cut(str(record.get("error") or record.get("fields") or ""), 300)})]
         return []
 
 
@@ -602,6 +602,14 @@ _WIDE = re.compile(r"TOO_WIDE: the sighting is (?P<wide>[\d.]+) mm wide across t
 _TALL = re.compile(r"TOP_OUT_OF_REACH: it lies (?P<tall>[\d.]+) mm tall")
 
 
+REFUSAL_SHOWN = 140  # characters of the box's own refusal text on the card's line; the whole text is in attempts.jsonl
+
+
+def _cut(text: str, limit: int) -> str:
+    """`text`, or its first `limit` characters and an ellipsis: a cut is always shown, never silent."""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def refusal_in_words(text: str) -> str:
     """A v1 look's `refused` text -> one plain sentence with its code in brackets, e.g.
     "nothing admissible: the item is wider than the claw opens (67.7 mm across, the claw opens 58.4 mm) [TOO_WIDE]"."""
@@ -616,7 +624,7 @@ def refusal_in_words(text: str) -> str:
             return f"{head}: no arm pose reaches the item [IK]"
         if "pads on the object" in text:
             return f"{head}: the claw's pads would land on the item [PADS]"
-        return f"{head}: {text[:140]}" if text != "no item" else "nothing in view (no item)"
+        return f"{head}: {_cut(text, REFUSAL_SHOWN)}" if text != "no item" else "nothing in view (no item)"
     words = REFUSAL_WORDS[first]
     detail = ""
     if first == "TOO_WIDE" and (match := _WIDE.search(text)):
@@ -642,20 +650,20 @@ def describe(observation: Observation) -> tuple[str, str] | None:
         if event == "j1_tracking":
             error, why = _number(record.get("error_deg")), str(record.get("why") or "")
             off = "error not reported" if error is None else f"{error:.2f}° off where it is held"
-            return ("WARN" if why else "INFO"), f"J1 at the {record.get('stage') or 'look'}: {off}" + (f": {why[:200]}" if why else "")
+            return ("WARN" if why else "INFO"), f"J1 at the {record.get('stage') or 'look'}: {off}" + (f": {_cut(why, 200)}" if why else "")
         if event == "j1_gate":
-            return "WARN", f"J1 refused at the {record.get('stage') or 'look'}: {str(record.get('why') or '')[:200]}"
+            return "WARN", f"J1 refused at the {record.get('stage') or 'look'}: {_cut(str(record.get('why') or ''), 200)}"
         if event == "unclump":
             skipped = str(record.get("skipped") or "")
             return "INFO", f"unclump push {record.get('push')}: {'pushed' if record.get('pushed') else 'not pushed'}" \
-                + (f" ({skipped[:160]})" if skipped else "")
+                + (f" ({_cut(skipped, 160)})" if skipped else "")
         if event == "look_trip":
-            return "WARN", f"trip at the look (cycle {record.get('cycle')}): {str(record.get('why') or '')[:240]}"
+            return "WARN", f"trip at the look (cycle {record.get('cycle')}): {_cut(str(record.get('why') or ''), 240)}"
         if event is None and "outcome" in record:
             detail = str(record.get("bucket_detail") or "")
             return ("INFO" if record.get("outcome") == "success" else "WARN",
                     f"cycle {record.get('cycle')}: {record.get('outcome')} at {record.get('stage_failed') or 'the end'}"
-                    + (f": {detail[:160]}" if detail else ""))
+                    + (f": {_cut(detail, 160)}" if detail else ""))
         return None
     if observation.source == "tree":
         kind = record.get("kind")
@@ -663,7 +671,7 @@ def describe(observation: Observation) -> tuple[str, str] | None:
             fields = record.get("fields") or {}
             if not fields.get("leaf"):
                 # WHY its own sentence: a loop event (wrist_trip_retaken) names no leaf; it read "tree: None done"
-                said = ": ".join(str(fields[key])[:200] for key in ("reason", "detail") if fields.get(key))
+                said = ": ".join(_cut(str(fields[key]), 200) for key in ("reason", "detail") if fields.get(key))
                 return "WARN", f"tree: {plain_words(str(record.get('state') or 'event'))}" + (f" ({said})" if said else "")
             return ("WARN" if fields.get("error") else "INFO", f"tree: {fields.get('leaf')} "
                     + (f"failed: {fields.get('error')}" if fields.get("error") else "done"))
@@ -671,13 +679,13 @@ def describe(observation: Observation) -> tuple[str, str] | None:
             detail = str(record.get("detail") or "")
             failed = record.get("event") in PLAY_FAILED
             return ("WARN" if failed else "INFO"), f"tree: play {record.get('name')} {record.get('event')}" \
-                + (f": {detail[:200]}" if detail else "")
+                + (f": {_cut(detail, 200)}" if detail else "")
         if kind == "decision":
             return "INFO", f"tree: {record.get('plan')} at the {record.get('point')}: {record.get('grasp')} -> {record.get('result')}"
         if kind == "loop":
             return "INFO", f"tree: loop {record.get('state')} ({(record.get('fields') or {}).get('reason') or ''})"
         if kind == "error":
-            return "WARN", f"tree error: {str(record)[:200]}"
+            return "WARN", f"tree error: {_cut(str(record), 200)}"
     return None
 
 
