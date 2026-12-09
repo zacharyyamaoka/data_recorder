@@ -71,6 +71,8 @@ def _release_check(row, leg, trace, held):
         "open_command_ms_after_lift": None,
         "sample_ms_after_lift": None,
         "gap_before_open_mm": None,
+        "retention_corroborated": None,
+        "first_nonpositive_ms_from_top": None,
     }
     top, end, target = leg.get("t1"), row.get("plant_t_end_s"), opened.get("target_board_rev")
     if not all(_number(value) for value in (top, end, target)):
@@ -94,6 +96,28 @@ def _release_check(row, leg, trace, held):
         last = fresh[-1]
         check["sample_ms_after_lift"] = round(1000 * float(times[last] - top), 3)
         check["gap_before_open_mm"] = float(trace["gap_mm"][last])
+    # WHY: the motor may still squeeze at its closed stop, and a thin item can
+    # fall below the bin judge's threshold. Check observed separation throughout
+    # the lift without changing either verdict or promoting a recorded miss.
+    lift_start = leg.get("t0")
+    if held is not True or not _number(lift_start) or not fresh.size:
+        return check
+    span = np.flatnonzero((times >= lift_start) & (times < top))
+    span = np.concatenate((span, before))
+    if not np.isfinite(trace["cmd_position_board_rad"][span]).all() or np.any(np.diff(times[span]) <= 0):
+        return check
+    replies = span[trace["reply_late"][span] == 0]
+    gaps = trace["gap_mm"][replies]
+    if times[replies[0]] >= top or not np.isfinite(gaps).all():
+        return check
+    closed = np.flatnonzero(gaps <= 0)
+    if closed.size:
+        check["first_nonpositive_ms_from_top"] = round(1000 * float(times[replies[closed[0]]] - top), 3)
+        # A rebound after reaching zero leaves retention ambiguous.
+        if gaps[-1] <= 0:
+            check["retention_corroborated"] = False
+    else:
+        check["retention_corroborated"] = True
     return check
 
 

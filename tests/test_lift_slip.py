@@ -122,3 +122,53 @@ def test_release_alignment_leaves_missing_evidence_unknown(tmp_path, capsys, iss
         assert check["held_at_nonpositive_gap"] is None
     else:
         assert check["gap_before_open_mm"] is None
+
+
+@pytest.mark.parametrize(("gaps", "held", "corroborated", "crossing"), [
+    ([18.49, -3.78, -0.74], True, False, 20),  # 102725 c19 lost after lift end
+    ([-0.71, 1.55, -0.70], True, False, 0),  # 070113 c3 rebounded briefly
+    ([5.91, 5.91, 5.91], True, True, None),  # thin hold despite the bin judge
+    ([-0.71, 1.55, 1.55], True, None, 0),  # a rebound cannot prove retention
+    ([10.29, 10.29, 10.29], False, None, None),  # never promote a native loss
+    ([6.0, np.nan, 6.0], True, None, None),
+])
+def test_retention_uses_fresh_lift_samples_without_relabeling(
+    tmp_path, capsys, gaps, held, corroborated, crossing,
+):
+    write_release(tmp_path, held=held, top_gap=gaps[0])
+    tape = tmp_path / "claw_timeline.npz"
+    with np.load(tape) as data:
+        trace, columns = data["trace"], data["columns"]
+    trace[20:23, 1] = gaps
+    trace[20:23, 4] = 0
+    trace[19, 1] = -1  # stale reply must not invalidate a thin grip
+    trace[19, 4] = 1
+    trace[23, 1] = -1  # first open command is outside the measurement
+    np.savez(tape, trace=trace, columns=columns)
+    assert main(["lift-slip", str(tmp_path)]) == 0
+    lift, = json.loads(capsys.readouterr().out)["lifts"]
+    assert lift["held"] is held and lift["flagged"] is False
+    check = lift["release_check"]
+    assert check["retention_corroborated"] is corroborated
+    assert check["first_nonpositive_ms_from_top"] == crossing
+
+
+@pytest.mark.parametrize("issue", ["absent", "late_rise", "late_top", "wrong_target", "invalid_clock"])
+def test_retention_requires_fresh_replies_across_lift_end(tmp_path, capsys, issue):
+    write_release(tmp_path, target=0.2 if issue == "wrong_target" else 0.1)
+    tape = tmp_path / "claw_timeline.npz"
+    with np.load(tape) as data:
+        trace, columns = data["trace"], data["columns"]
+    if issue == "late_rise":
+        trace[:20, 4] = 1
+    elif issue == "late_top":
+        trace[20:23, 4] = 1
+    elif issue == "invalid_clock":
+        trace[8, 0] = trace[7, 0]
+    elif issue == "absent":
+        columns[4] = "unknown"
+    np.savez(tape, trace=trace, columns=columns)
+    assert main(["lift-slip", str(tmp_path)]) == 0
+    check = json.loads(capsys.readouterr().out)["lifts"][0]["release_check"]
+    assert check["retention_corroborated"] is None
+    assert check["first_nonpositive_ms_from_top"] is None

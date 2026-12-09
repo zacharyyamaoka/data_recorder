@@ -253,6 +253,11 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
   It prints early jaw closure and the independent lift-top verdict as JSON. Missing evidence yields
   `flagged: null` and a reason. Exit status 1 means no lift could be scored. See the
   [measured lift comparison](reports/lift-slip-2026-12-09.html).
+  For a recorded hold, `release_check.retention_corroborated` is true when every fresh jaw gap
+  from lift start through the last reply before opening is positive. A nonpositive final gap
+  yields false. Missing coverage, a rebound after reaching zero, and native misses remain null.
+  `first_nonpositive_ms_from_top` locates the first observed closure relative to lift end.
+  See the [release timing and thin-grip controls](reports/lift-retention-2026-12-09.html).
 - **`import repick`** reads a REAL five-bar repick / lift-drop session folder on the `real` domain: every joint measured,
   commanded and planned, the boards, one state lane per component (arm, claw, camera, planner, loop), each cycle's card and
   outcome, the look and hover frames with depth and cloud, the grasp, and the arm in 3D; `profile.json` beside it
