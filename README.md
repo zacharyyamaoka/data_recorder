@@ -258,6 +258,9 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
   yields false. Missing coverage, a rebound after reaching zero, and native misses remain null.
   `first_nonpositive_ms_from_top` locates the first observed closure relative to lift end.
   See the [release timing and thin-grip controls](reports/lift-retention-2026-12-09.html).
+  The [pre-lift comparison](reports/pre-lift-closure-2026-12-09.html) uses `pre_lift.closing_mm_s`,
+  the signed rate over the last three fresh, loaded jaw replies before lift. Positive means closing.
+  Insufficient evidence returns null with a reason. This diagnostic never changes the slip flag.
 - **`import repick`** reads a REAL five-bar repick / lift-drop session folder on the `real` domain: every joint measured,
   commanded and planned, the boards, one state lane per component (arm, claw, camera, planner, loop), each cycle's card and
   outcome, the look and hover frames with depth and cloud, the grasp, and the arm in 3D; `profile.json` beside it

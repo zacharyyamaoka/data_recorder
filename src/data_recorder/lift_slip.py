@@ -1,5 +1,7 @@
 """Read-only early slip analysis of an archived repick run, on the plant clock.
 
+The pre_lift field measures closing velocity before lift onset. It is
+descriptive only and never changes the early slip flag or either verdict.
 The signal and the measured lift-top verdict are independent. A positive signal
 means that the loaded jaws closed rapidly during the rise. It does not establish
 what was between the fingers or whether a recovery would have succeeded.
@@ -54,6 +56,38 @@ def _measure(trace, leg, cap_nm):
 
 def _number(value):
     return type(value) in (float, int) and math.isfinite(value)
+
+
+def _pre_lift(trace, start, cap_nm):
+    """Signed closing rate over the final three fresh, loaded replies strictly before lift."""
+    def unavailable(reason):
+        return {"closing_mm_s": None, "reason": reason}
+
+    columns = {"t_s", "gap_mm", "torque_nm", "mode", "fault", "reply_late", "cmd_position_board_rad"}
+    if not trace or not columns.issubset(trace):
+        return unavailable("missing pre-lift telemetry")
+    if not _number(start) or not _number(cap_nm) or cap_nm <= 0:
+        return unavailable("missing lift start or torque cap")
+    times = trace["t_s"]
+    # WHY: repeated late replies mimic settling. At the 20 ms sample period, allow two
+    # ticks of age and six ticks to collect three fresh readings. Never bridge lift onset.
+    fresh = np.flatnonzero((times >= start - .120) & (times < start) & (trace["reply_late"] == 0))[-3:]
+    if len(fresh) < 3:
+        return unavailable("fewer than three fresh replies")
+    if np.any(np.diff(times[fresh]) <= 0) or not all(np.isfinite(trace[key][fresh]).all() for key in columns):
+        return unavailable("invalid pre-lift samples")
+    age_ms = float(start - times[fresh[-1]]) * 1000
+    if age_ms > 40 + 1e-8:
+        return unavailable("last fresh reply too old")
+    # In position mode, moteus 102 means the drive reached the torque cap.
+    if np.any(trace["mode"][fresh] != 10) or not np.isin(trace["fault"][fresh], (0, 102)).all():
+        return unavailable("unexpected drive status")
+    command = trace["cmd_position_board_rad"][fresh]
+    if np.any(command != command[-1]) or np.any(trace["torque_nm"][fresh] > -CAP_FRACTION * cap_nm):
+        return unavailable("no sustained loaded close")
+    span = float(times[fresh[-1]] - times[fresh[0]])
+    closed = float(trace["gap_mm"][fresh[0]] - trace["gap_mm"][fresh[-1]])
+    return {"closing_mm_s": closed / span, "span_ms": round(1000 * span, 3), "last_age_ms": round(age_ms, 3)}
 
 
 def _release_check(row, leg, trace, held):
@@ -139,6 +173,7 @@ def analyze(folder: Path) -> dict:
             held = (row.get("session") or {}).get("measured_held_at_lift_top")
             lifts.append({
                 "cycle": row.get("cycle"), "held": held, "flagged": None,
+                "pre_lift": _pre_lift(trace, leg.get("t0"), cap),
                 "release_check": _release_check(row, leg, trace, held), **_measure(trace, leg, cap),
             })
     return {
