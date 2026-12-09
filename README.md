@@ -249,6 +249,10 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
   `sign`/`zero_board_rad` or the `bam-homed/1` file (`--homed`) maps the board. A run with no `t_wall` gets its wall times from the file's
   mtime (the module docstring says how), so copy such a file with its mtime. Optional `moves` (with `t_wall_start`) become the stage
   lane and `/metrics/J`; `joints/<joint>/sim_rows` land as domain `sim` beside the real series.
+- **`lift-slip RUN_FOLDER`** reads a repick run’s `attempts.jsonl` and `claw_timeline.npz` offline.
+  It prints early jaw closure and the independent lift-top verdict as JSON. Missing evidence yields
+  `flagged: null` and a reason. Exit status 1 means no lift could be scored. See the
+  [measured lift comparison](reports/lift-slip-2026-12-09.html).
 - **`import repick`** reads a REAL five-bar repick / lift-drop session folder on the `real` domain: every joint measured,
   commanded and planned, the boards, one state lane per component (arm, claw, camera, planner, loop), each cycle's card and
   outcome, the look and hover frames with depth and cloud, the grasp, and the arm in 3D; `profile.json` beside it

@@ -1,4 +1,4 @@
-"""`data-recorder run | runs | hub | dump | status | view | import | overlay | handeye-view`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
+"""`data-recorder run | runs | lift-slip | hub | dump | status | view | import | overlay | handeye-view`. `dump` and `status` import neither rerun nor the service, so they answer at once."""
 
 from __future__ import annotations
 
@@ -82,7 +82,18 @@ def main(argv: list[str] | None = None) -> int:
     add_pull_arguments(commands.add_parser("pull", help="copy a remote box's recorder files into an archive (remote_pull.py, CONTRACT.md)"))
     _add_hub_arguments(commands.add_parser("hub", help="the robot's history on Foxglove (hub.py, docs/FOXGLOVE_HUB.md): "
                                                        "devices, sync, status, foxlet"))
+    slip = commands.add_parser("lift-slip", help="score early jaw closure in a recorded repick run and print JSON")
+    slip.add_argument("path", type=Path, help="folder containing attempts.jsonl and claw_timeline.npz")
     args = parser.parse_args(argv)
+    if args.command == "lift-slip":
+        from data_recorder.lift_slip import analyze
+
+        try:
+            report = analyze(args.path)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(report, allow_nan=False))
+        return 0 if report["scored"] else 1
     return {"hub": _hub, "pull": _pull, "runs": _runs, "run": _run, "dump": _dump, "status": _status, "view": _view, "link": _link, "import": _import, "overlay": _overlay,
             "handeye-view": _handeye_view}[args.command](args)
 
