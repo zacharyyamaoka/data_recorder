@@ -58,3 +58,67 @@ def test_missing_telemetry_never_counts_as_a_clean_lift(tmp_path, capsys, missin
     assert report["scored"] == 0
     assert report["lifts"][0]["flagged"] is None
     assert report["lifts"][0]["reason"]
+
+
+def write_release(folder, *, held=True, at_open=False, top_gap=-0.02, tail_gap=-0.70, target=0.1):
+    write_run(folder, held=held)
+    attempt = json.loads((folder / "attempts.jsonl").read_text().splitlines()[-1])
+    attempt.update(
+        plant_t_end_s=10.49,
+        first_grasp={"held_after_hold": {"gap_mm": top_gap}},
+        open={"held_to_bin": at_open, "target_board_rev": target},
+    )
+    (folder / "attempts.jsonl").write_text(json.dumps(attempt))
+    elapsed = np.arange(0, 521, 20)
+    gaps = np.select([elapsed < 400, elapsed < 460, elapsed < 480], [50, tail_gap, 7], 30)
+    command = np.where(elapsed >= 460, np.pi * 0.2, -0.1)
+    trace = np.column_stack((10 + elapsed / 1000, gaps, -np.ones(len(gaps)), command, elapsed == 440))
+    np.savez(folder / "claw_timeline.npz", trace=trace,
+             columns=["t_s", "gap_mm", "torque_nm", "cmd_position_board_rad", "reply_late"])
+
+
+@pytest.mark.parametrize(("held", "at_open", "gap", "tail", "contradiction"), [
+    (True, False, -0.02, -0.70, True),
+    (True, False, 6.52, 6.51, False),
+    (False, True, 10.29, 10.29, False),
+    (True, True, 31.57, 31.56, False),
+])
+def test_alignment_keeps_both_verdicts_and_excludes_opening_and_late_replies(
+    tmp_path, capsys, held, at_open, gap, tail, contradiction,
+):
+    write_release(tmp_path, held=held, at_open=at_open, top_gap=gap, tail_gap=tail)
+    assert main(["lift-slip", str(tmp_path)]) == 0
+    lift, = json.loads(capsys.readouterr().out)["lifts"]
+    assert lift["held"] is held and lift["flagged"] is False
+    check = lift["release_check"]
+    assert check["held_to_bin"] is at_open
+    assert check["disagreement"] is (at_open != held)
+    assert check["held_at_nonpositive_gap"] is contradiction
+    assert check["hold_gap_mm"] == gap
+    assert check["gap_before_open_mm"] == tail
+    assert check["sample_ms_after_lift"] == 20
+    assert check["open_command_ms_after_lift"] == 60
+
+
+@pytest.mark.parametrize("issue", ["no_marker", "after_cycle", "no_fresh_sample", "missing_hold_gap"])
+def test_release_alignment_leaves_missing_evidence_unknown(tmp_path, capsys, issue):
+    write_release(tmp_path, target=0.2 if issue == "no_marker" else 0.1)
+    path = tmp_path / "attempts.jsonl"
+    attempt = json.loads(path.read_text())
+    if issue == "after_cycle":
+        attempt["plant_t_end_s"] = 10.45
+    if issue == "missing_hold_gap":
+        del attempt["first_grasp"]["held_after_hold"]["gap_mm"]
+    if issue == "no_fresh_sample":
+        tape = tmp_path / "claw_timeline.npz"
+        with np.load(tape) as data:
+            trace, columns = data["trace"], data["columns"]
+        trace[20:23, 4] = 1
+        np.savez(tape, trace=trace, columns=columns)
+    path.write_text(json.dumps(attempt))
+    assert main(["lift-slip", str(tmp_path)]) == 0
+    check = json.loads(capsys.readouterr().out)["lifts"][0]["release_check"]
+    if issue == "missing_hold_gap":
+        assert check["held_at_nonpositive_gap"] is None
+    else:
+        assert check["gap_before_open_mm"] is None

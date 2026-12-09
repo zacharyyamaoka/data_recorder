@@ -3,6 +3,8 @@
 The signal and the measured lift-top verdict are independent. A positive signal
 means that the loaded jaws closed rapidly during the rise. It does not establish
 what was between the fingers or whether a recovery would have succeeded.
+The release check reports gaps from separate reads and keeps both original
+verdicts. The motor command marks the end of the pre-open window.
 """
 from __future__ import annotations
 
@@ -50,6 +52,51 @@ def _measure(trace, leg, cap_nm):
     }
 
 
+def _number(value):
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _release_check(row, leg, trace, held):
+    """Keep the two native judges separate and align the last fresh reply before the recorded open command."""
+    opened = row.get("open") or {}
+    release = opened.get("held_to_bin")
+    gap = ((row.get("first_grasp") or {}).get("held_after_hold") or {}).get("gap_mm")
+    # WHY: a loaded motor can squeeze against the closed stop. Conversely, a small positive gap can be
+    # below the open routine's air threshold. Neither signal should silently replace the recorded verdict.
+    check = {
+        "held_to_bin": release,
+        "disagreement": held != release if isinstance(held, bool) and isinstance(release, bool) else None,
+        "hold_gap_mm": gap if _number(gap) else None,
+        "held_at_nonpositive_gap": held and gap <= 0 if isinstance(held, bool) and _number(gap) else None,
+        "open_command_ms_after_lift": None,
+        "sample_ms_after_lift": None,
+        "gap_before_open_mm": None,
+    }
+    top, end, target = leg.get("t1"), row.get("plant_t_end_s"), opened.get("target_board_rev")
+    if not all(_number(value) for value in (top, end, target)):
+        return check
+    if not trace or not {"t_s", "gap_mm", "cmd_position_board_rad", "reply_late"}.issubset(trace):
+        return check
+    times = trace["t_s"]
+    window = np.flatnonzero((times >= top) & (times <= end))
+    if not window.size or np.any(np.diff(times[window]) < 0):
+        return check
+    # The command and its measured reply can share a row. Exclude that row and all later opening motion.
+    command = trace["cmd_position_board_rad"][window]
+    matches = np.flatnonzero(np.isclose(command, target * math.tau, rtol=0, atol=1e-7))
+    if not matches.size:
+        return check
+    start = matches[0]
+    check["open_command_ms_after_lift"] = round(1000 * float(times[window[start]] - top), 3)
+    before = window[:start]
+    fresh = before[(trace["reply_late"][before] == 0) & np.isfinite(trace["gap_mm"][before])]
+    if fresh.size:
+        last = fresh[-1]
+        check["sample_ms_after_lift"] = round(1000 * float(times[last] - top), 3)
+        check["gap_before_open_mm"] = float(trace["gap_mm"][last])
+    return check
+
+
 def analyze(folder: Path) -> dict:
     try:
         trace = _trace(folder / "claw_timeline.npz")
@@ -66,7 +113,10 @@ def analyze(folder: Path) -> dict:
                 continue
             cap = (row.get("close") or {}).get("torque_cap_nm")
             held = (row.get("session") or {}).get("measured_held_at_lift_top")
-            lifts.append({"cycle": row.get("cycle"), "held": held, "flagged": None, **_measure(trace, leg, cap)})
+            lifts.append({
+                "cycle": row.get("cycle"), "held": held, "flagged": None,
+                "release_check": _release_check(row, leg, trace, held), **_measure(trace, leg, cap),
+            })
     return {
         "run": folder.name,
         "scored": sum(lift["flagged"] is not None for lift in lifts),
