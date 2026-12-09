@@ -172,3 +172,84 @@ def test_retention_requires_fresh_replies_across_lift_end(tmp_path, capsys, issu
     check = json.loads(capsys.readouterr().out)["lifts"][0]["release_check"]
     assert check["retention_corroborated"] is None
     assert check["first_nonpositive_ms_from_top"] is None
+
+
+def rejected_close():
+    return {
+        "cycle": 24, "stage_failed": "close", "plant_t_start_s": 9.8, "plant_t_end_s": 10.4,
+        "close": {"grasped": False, "stall_gap_mm": 34.2, "torque_nm": -1.0,
+                  "judge_reference_gap_mm": 33.6, "command_board_rev": -0.04},
+        "open": {"held_to_bin": True, "width_before_m": .0326, "torque_before_nm": -.99,
+                 "target_board_rev": .1},
+        "legs": [{"name": "grasp->retreat (slow)", "t0": 10.0, "t1": 10.3}],
+    }
+
+
+@pytest.mark.parametrize("offset_ms", [-8, 7])
+def test_release_after_rejected_close_is_separate_from_actual_lifts(tmp_path, capsys, offset_ms):
+    write_run(tmp_path, held=True)
+    path = tmp_path / "attempts.jsonl"
+    path.write_text(path.read_text() + "\n" + json.dumps(rejected_close()))
+    # The same opening target also appeared before the squeeze. The open reply is already moving.
+    trace = [[9.81, 40, 0, .1, 0], [9.91, 34.21, -.99, -.04, 0], [9.94, 0, -.4, -.04, 1],
+             [10 + offset_ms / 1000, 37, 0, .1, 0], [10.1, 39, 0, .1, 0], [10.2, 40, 0, .1, 0],
+             [10.3, 41, 0, .1, 0], [10.4, 42, 0, .1, 0]]
+    data = np.array(trace)
+    data[:, 3] *= 2 * np.pi
+    np.savez(tmp_path / "claw_timeline.npz", trace=data,
+             columns=["t_s", "gap_mm", "torque_nm", "cmd_position_board_rad", "reply_late"])
+    assert main(["lift-slip", str(tmp_path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["scored"] == 1 and [r["cycle"] for r in report["lifts"]] == [6]
+    check, = report["rejected_close_disagreements"]
+    assert check["cycle"] == 24 and check["grasped"] is False and check["held_to_bin"] is True
+    assert check["open_command_ms_from_retreat"] == offset_ms
+    assert check["sample_age_ms_at_open"] == 90 + offset_ms
+    assert check["gap_before_open_mm"] == 34.21 and check["torque_before_open_nm"] == -.99
+    assert check["stall_gap_mm"] == 34.2 and check["judge_reference_gap_mm"] == 33.6
+
+
+def test_no_lift_or_trace_cannot_count_as_scored(tmp_path, capsys):
+    (tmp_path / "attempts.jsonl").write_text(json.dumps(rejected_close()))
+    assert main(["lift-slip", str(tmp_path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["scored"] == 0 and report["lifts"] == []
+    check, = report["rejected_close_disagreements"]
+    assert check["open_command_ms_from_retreat"] is check["gap_before_open_mm"] is None
+
+
+@pytest.mark.parametrize("issue", ["missing_close", "no_retreat", "no_release", "positive_close", "has_lift", "top_read"])
+def test_only_contradictory_close_retreats_are_categorized(tmp_path, capsys, issue):
+    row = rejected_close()
+    if issue == "missing_close":
+        del row["close"]["grasped"]
+    elif issue == "no_retreat":
+        row["legs"] = []
+    elif issue == "no_release":
+        row["open"]["held_to_bin"] = False
+    elif issue == "positive_close":
+        row["close"]["grasped"] = True
+    elif issue == "has_lift":
+        row["legs"].append({"name": "grasp->lift (slow)"})
+    elif issue == "top_read":
+        row["session"] = {"measured_held_at_lift_top": False}
+    (tmp_path / "attempts.jsonl").write_text(json.dumps(row))
+    assert main(["lift-slip", str(tmp_path)]) == 1
+    assert json.loads(capsys.readouterr().out)["rejected_close_disagreements"] == []
+
+
+@pytest.mark.parametrize("commands, late, aligned", [
+    ([.1, .1, .1, .1], 0, False),  # preset without squeeze
+    ([-.04, .1, -.04, .1], 0, False),  # ambiguous double transition
+    ([-.04, -.04, .1, .1], 1, True),  # the open command is known, the gap is not
+])
+def test_retreat_evidence_requires_unique_command_and_fresh_reply(tmp_path, capsys, commands, late, aligned):
+    (tmp_path / "attempts.jsonl").write_text(json.dumps(rejected_close()))
+    data = np.column_stack(([9.9, 9.95, 10., 10.05], [31., 31., 32., 38.], -np.ones(4),
+                            np.array(commands) * 2 * np.pi, [late, late, 0, 0]))
+    np.savez(tmp_path / "claw_timeline.npz", trace=data,
+             columns=["t_s", "gap_mm", "torque_nm", "cmd_position_board_rad", "reply_late"])
+    assert main(["lift-slip", str(tmp_path)]) == 1
+    check, = json.loads(capsys.readouterr().out)["rejected_close_disagreements"]
+    assert (check["open_command_ms_from_retreat"] == 0) is aligned
+    assert check["gap_before_open_mm"] is check["sample_age_ms_at_open"] is None

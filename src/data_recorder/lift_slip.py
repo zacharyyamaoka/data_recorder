@@ -7,6 +7,8 @@ means that the loaded jaws closed rapidly during the rise. It does not establish
 what was between the fingers or whether a recovery would have succeeded.
 The release check reports gaps from separate reads and keeps both original
 verdicts. The motor command marks the end of the pre-open window.
+Rejected closes with a positive pre-retreat grip read are listed separately.
+They never contribute to lift totals or provide evidence of cargo at lift top.
 """
 from __future__ import annotations
 
@@ -155,12 +157,65 @@ def _release_check(row, leg, trace, held):
     return check
 
 
+def _rejected_close(row, trace):
+    """A positive grip read on the retreat branch, with no recorded lift."""
+    close, opened = row.get("close") or {}, row.get("open") or {}
+    if row.get("stage_failed") != "close" or close.get("grasped") is not False or opened.get("held_to_bin") is not True:
+        return None
+    if (row.get("session") or {}).get("measured_held_at_lift_top") is not None:
+        return None
+    retreat = next((leg for leg in row.get("legs") or () if "grasp->retreat" in leg.get("name", "")), None)
+    if not retreat:
+        return None
+    # WHY: the same open routine records held_to_bin at grasp depth on a rejected close.
+    # A loaded reading there is worth auditing but cannot establish a successful lift.
+    check = {
+        "cycle": row.get("cycle"), "grasped": close["grasped"], "held_to_bin": opened["held_to_bin"],
+        "open_command_ms_from_retreat": None, "sample_age_ms_at_open": None,
+        "gap_before_open_mm": None, "torque_before_open_nm": None,
+    }
+    for key in ("stall_gap_mm", "judge_reference_gap_mm", "torque_nm"):
+        check[key] = close[key] if _number(close.get(key)) else None
+    required = {"t_s", "cmd_position_board_rad", "gap_mm", "torque_nm", "reply_late"}
+    if not trace or not required.issubset(trace):
+        return check
+    start, end, retreat_start = row.get("plant_t_start_s"), row.get("plant_t_end_s"), retreat.get("t0")
+    squeeze, target = close.get("command_board_rev"), opened.get("target_board_rev")
+    if not all(_number(v) for v in (start, end, retreat_start, squeeze, target)) or not start <= retreat_start <= end:
+        return check
+    times = trace["t_s"]
+    window = np.flatnonzero((times >= start) & (times <= end))
+    command = trace["cmd_position_board_rad"][window]
+    if not np.isfinite(command).all() or np.any(np.diff(times[window]) <= 0):
+        return check
+    # A preset can share the open target. Require an actual squeeze → open transition.
+    closing = np.isclose(command, squeeze * math.tau, rtol=0, atol=1e-7)
+    opening = np.isclose(command, target * math.tau, rtol=0, atol=1e-7)
+    changes = np.flatnonzero(closing[:-1] & ~opening[:-1] & opening[1:])
+    if len(changes) != 1:
+        return check
+    last = int(changes[0])
+    check["open_command_ms_from_retreat"] = round(1000 * float(times[window[last + 1]] - retreat_start), 3)
+    first = last
+    while first and closing[first - 1]:
+        first -= 1
+    before = window[first:last + 1]
+    fresh = before[trace["reply_late"][before] == 0]
+    if fresh.size:
+        gap, torque = (float(trace[key][fresh[-1]]) for key in ("gap_mm", "torque_nm"))
+        if math.isfinite(gap) and math.isfinite(torque):
+            age = float(times[window[last + 1]] - times[fresh[-1]])
+            check.update(gap_before_open_mm=gap, torque_before_open_nm=torque, sample_age_ms_at_open=round(1000 * age, 3))
+    return check
+
+
 def analyze(folder: Path) -> dict:
     try:
         trace = _trace(folder / "claw_timeline.npz")
     except (BadZipFile, IndexError):
         trace = None
     lifts = []
+    disagreements = []
     with (folder / "attempts.jsonl").open() as attempts:
         for line in attempts:
             if not line.strip():
@@ -168,6 +223,9 @@ def analyze(folder: Path) -> dict:
             row = json.loads(line)
             leg = next((leg for leg in row.get("legs") or () if "grasp->lift" in leg.get("name", "")), None)
             if not leg:
+                check = _rejected_close(row, trace)
+                if check is not None:
+                    disagreements.append(check)
                 continue
             cap = (row.get("close") or {}).get("torque_cap_nm")
             held = (row.get("session") or {}).get("measured_held_at_lift_top")
@@ -181,4 +239,5 @@ def analyze(folder: Path) -> dict:
         "scored": sum(lift["flagged"] is not None for lift in lifts),
         "flagged": sum(lift["flagged"] is True for lift in lifts),
         "lifts": lifts,
+        "rejected_close_disagreements": disagreements,
     }
