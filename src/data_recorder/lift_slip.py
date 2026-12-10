@@ -8,6 +8,8 @@ what was between the fingers or whether a recovery would have succeeded.
 The release check reports gaps from separate reads and keeps both original
 verdicts. The motor command marks the end of the pre-open window.
 Rejected closes with a positive pre-retreat grip read are listed separately.
+Their before_close_verdict field describes the last three fresh loaded samples
+of the same squeeze strictly before the close event, or null without that evidence.
 They never contribute to lift totals or provide evidence of cargo at lift top.
 """
 from __future__ import annotations
@@ -60,33 +62,41 @@ def _number(value):
     return type(value) in (float, int) and math.isfinite(value)
 
 
-def _pre_lift(trace, start, cap_nm):
-    """Signed closing rate over the final three fresh, loaded replies strictly before lift."""
-    def unavailable(reason):
-        return {"closing_mm_s": None, "reason": reason}
+def _loaded_replies(trace, start, cap_nm):
+    """Indices of the last three fresh loaded replies before an event, or a reason string."""
 
     columns = {"t_s", "gap_mm", "torque_nm", "mode", "fault", "reply_late", "cmd_position_board_rad"}
     if not trace or not columns.issubset(trace):
-        return unavailable("missing pre-lift telemetry")
+        return "missing pre-lift telemetry"
     if not _number(start) or not _number(cap_nm) or cap_nm <= 0:
-        return unavailable("missing lift start or torque cap")
+        return "missing lift start or torque cap"
     times = trace["t_s"]
     # WHY: repeated late replies mimic settling. At the 20 ms sample period, allow two
     # ticks of age and six ticks to collect three fresh readings. Never bridge lift onset.
     fresh = np.flatnonzero((times >= start - .120) & (times < start) & (trace["reply_late"] == 0))[-3:]
     if len(fresh) < 3:
-        return unavailable("fewer than three fresh replies")
+        return "fewer than three fresh replies"
     if np.any(np.diff(times[fresh]) <= 0) or not all(np.isfinite(trace[key][fresh]).all() for key in columns):
-        return unavailable("invalid pre-lift samples")
+        return "invalid pre-lift samples"
     age_ms = float(start - times[fresh[-1]]) * 1000
     if age_ms > 40 + 1e-8:
-        return unavailable("last fresh reply too old")
+        return "last fresh reply too old"
     # In position mode, moteus 102 means the drive reached the torque cap.
     if np.any(trace["mode"][fresh] != 10) or not np.isin(trace["fault"][fresh], (0, 102)).all():
-        return unavailable("unexpected drive status")
+        return "unexpected drive status"
     command = trace["cmd_position_board_rad"][fresh]
     if np.any(command != command[-1]) or np.any(trace["torque_nm"][fresh] > -CAP_FRACTION * cap_nm):
-        return unavailable("no sustained loaded close")
+        return "no sustained loaded close"
+    return fresh
+
+
+def _pre_lift(trace, start, cap_nm):
+    """Signed closing rate over the final three fresh, loaded replies strictly before lift."""
+    fresh = _loaded_replies(trace, start, cap_nm)
+    if isinstance(fresh, str):
+        return {"closing_mm_s": None, "reason": fresh}
+    times = trace["t_s"]
+    age_ms = float(start - times[fresh[-1]]) * 1000
     span = float(times[fresh[-1]] - times[fresh[0]])
     closed = float(trace["gap_mm"][fresh[0]] - trace["gap_mm"][fresh[-1]])
     return {"closing_mm_s": closed / span, "span_ms": round(1000 * span, 3), "last_age_ms": round(age_ms, 3)}
@@ -171,6 +181,7 @@ def _rejected_close(row, trace):
     # A loaded reading there is worth auditing but cannot establish a successful lift.
     check = {
         "cycle": row.get("cycle"), "grasped": close["grasped"], "held_to_bin": opened["held_to_bin"],
+        "before_close_verdict": None,
         "open_command_ms_from_retreat": None, "sample_age_ms_at_open": None,
         "gap_before_open_mm": None, "torque_before_open_nm": None,
     }
@@ -199,6 +210,22 @@ def _rejected_close(row, trace):
     first = last
     while first and closing[first - 1]:
         first -= 1
+    # WHY: the pre-open reply may come after the rejection. Restrict the
+    # existing three-reply measurement to this uninterrupted squeeze, even
+    # when a late reply hides a command change between two fresh reads.
+    events = (row.get("first_grasp") or {}).get("events") or ()
+    decisions = [event.get("plant_t_s") for event in events if isinstance(event, dict) and event.get("event") == "close"]
+    if len(decisions) == 1 and _number(decisions[0]) and times[window[first]] < decisions[0] < times[window[last + 1]]:
+        decision = decisions[0]
+        samples = _loaded_replies(trace, decision, close.get("torque_cap_nm"))
+        if not isinstance(samples, str) and samples[0] >= window[first]:
+            check["before_close_verdict"] = {
+                "span_ms": round(1000 * float(times[samples[-1]] - times[samples[0]]), 3),
+                "last_age_ms": round(1000 * float(decision - times[samples[-1]]), 3),
+                "start_gap_mm": float(trace["gap_mm"][samples[0]]),
+                "end_gap_mm": float(trace["gap_mm"][samples[-1]]),
+                "min_closing_torque_nm": float(-trace["torque_nm"][samples].max()),
+            }
     before = window[first:last + 1]
     fresh = before[trace["reply_late"][before] == 0]
     if fresh.size:

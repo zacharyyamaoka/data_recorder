@@ -253,3 +253,40 @@ def test_retreat_evidence_requires_unique_command_and_fresh_reply(tmp_path, caps
     check, = json.loads(capsys.readouterr().out)["rejected_close_disagreements"]
     assert (check["open_command_ms_from_retreat"] == 0) is aligned
     assert check["gap_before_open_mm"] is check["sample_age_ms_at_open"] is None
+
+
+@pytest.mark.parametrize("issue", [None, "duplicate", "after_open", "missing", "other_command", "stale", "unloaded"])
+def test_rejected_close_records_only_fresh_pre_verdict_squeeze(tmp_path, capsys, issue):
+    row = rejected_close()
+    row["close"]["torque_cap_nm"] = 1.
+    event = {"event": "close", "plant_t_s": 10.01 if issue == "after_open" else 9.98}
+    events = [] if issue == "missing" else [event] * (2 if issue == "duplicate" else 1)
+    row["first_grasp"] = {"events": events}
+    (tmp_path / "attempts.jsonl").write_text(json.dumps(row))
+    # The final pre-open read is after the verdict. A late reply inside the
+    # squeeze and a reply exactly at the verdict cannot supply earlier evidence.
+    data = np.array([
+        [9.90, 32.25, -.91, -.04, 0], [9.92, 32.10, -.99, -.04, 0],
+        [9.94, 0., 0., -.04, 1], [9.95, 32., -1., -.04, 0],
+        [9.98, 28., -.99, -.04, 0], [9.99, 27., -.99, -.04, 0], [10., 30., 0., .1, 0],
+    ])
+    if issue == "other_command":
+        data[2, 3] = -.03
+    elif issue == "stale":
+        data[3, 4] = 1
+    elif issue == "unloaded":
+        data[1, 2] = -.1
+    data[:, 3] *= 2 * np.pi
+    np.savez(tmp_path / "claw_timeline.npz", trace=np.column_stack((data, np.full(7, 10), np.zeros(7))),
+             columns=["t_s", "gap_mm", "torque_nm", "cmd_position_board_rad", "reply_late", "mode", "fault"])
+    assert main(["lift-slip", str(tmp_path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["lifts"] == [] and report["scored"] == 0
+    check, = report["rejected_close_disagreements"]
+    assert check["gap_before_open_mm"] == 27. and not check["grasped"] and check["held_to_bin"]
+    evidence = check["before_close_verdict"]
+    if issue:
+        assert evidence is None
+    else:
+        assert evidence == {"span_ms": 50., "last_age_ms": 30., "start_gap_mm": 32.25,
+                            "end_gap_mm": 32., "min_closing_torque_nm": .91}

@@ -261,6 +261,10 @@ Producers' own files become one `.rrd` with the same schema, so a rack run, a tw
   The [pre-lift comparison](reports/pre-lift-closure-2026-12-09.html) uses `pre_lift.closing_mm_s`,
   the signed rate over the last three fresh, loaded jaw replies before lift. Positive means closing.
   Insufficient evidence returns null with a reason. This diagnostic never changes the slip flag.
+  [Rejected closes with grip at release](reports/rejected-close-evidence-2026-12-10.html) appear
+  separately in `rejected_close_disagreements`. The optional `before_close_verdict` measurement
+  describes three fresh replies during the same squeeze before rejection. It is null when the
+  timing or load cannot be verified. These attempts have no measured lift outcome.
 - **`import repick`** reads a REAL five-bar repick / lift-drop session folder on the `real` domain: every joint measured,
   commanded and planned, the boards, one state lane per component (arm, claw, camera, planner, loop), each cycle's card and
   outcome, the look and hover frames with depth and cloud, the grasp, and the arm in 3D; `profile.json` beside it
