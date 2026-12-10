@@ -17,7 +17,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "websocket-client>=1.8"]  # websocket-client: the raw Foxglove protocol oracle in test_live
+test = ["pytest>=8", "websocket-client>=1.8", "robot-models-lib"]  # websocket-client: the raw Foxglove protocol oracle in test_live
+# WHY an extra, not a dependency: only `contract_pages` (a robot_models contract's page as a Rerun blueprint) reads it, and
+# robot_models is numpy + robot_msgs, so the recorder's own install stays as it was (robot_models PEP 0007).
+pages = ["robot-models-lib"]
 overlay = [
     "moderngl>=5.13.0",
     "opencv-python-headless>=5.0.0.93",
@@ -33,6 +36,7 @@ robot-view = "data_recorder.robot_view:main"
 
 [tool.uv.sources]
 robot-msgs = { path = "/home/bam/robot_msgs", editable = true }
+robot-models-lib = { path = "/home/bam/robot_models", editable = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/data_recorder"]

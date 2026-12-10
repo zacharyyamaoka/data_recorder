@@ -49,6 +49,12 @@ Every name segment goes through `robot_msgs.viz.rerun.path_part`.
 
 The last seven rows were added 2026-12-01 (adds-only, for a pick loop: robot_dashboards' `pick_and_lift` layout reads them).
 
+Added 2026-12-10 (adds-only): **a robot_models part's page** (`rec.part`, robot_models PEP 0007). `/parts/<part>/<source>/<field
+path>[/<element>]/<domain>`, `<source>` one of `state`, `command`, `settings`: `Scalars` for numbers (in the display unit:
+deg, deg/s, GiB, MiB/s, GHz, Mbit/s), `AnyValues` `text` / `flag` / `names` for the rest, `AnyValues` `missing` ("not
+measured" / "not set") when the message holds None; `Image` / `DepthImage` / `Tensor` + `BarChart` for streams; a page's
+markdown cards at `/parts/<part>/pages/<section>/<panel>/<domain>` (`TextDocument`). The rules: `data_recorder.contract_pages`.
+
 Joints use URDF joint names (bam_fb_v2: `revolute_3` J1, `revolute_6` J2, `revolute_7` C1, wrist
 `revolute_11/14/17`, claw `revolute_5`). Devices use rig names from the config (`can_17`, `overhead_d435`,
 `obsbot`). Units are SI: rad, rad/s, N·m, A, V, °C. Degrees exist only on screen.
@@ -85,6 +91,8 @@ rec.frustum("overhead_d435", fx, fy, cx, cy, width, height, T_base_camera)
 rec.grasp("grasp", T_base_grasp, width_m)     # the jaws along the grasp's x, the approach along its z
 rec.note("cycle", markdown)                   # /notes/cycle/<domain>
 rec.arm(urdf_path); rec.arm_pose({"revolute_11": 0.3, ...})   # the URDF at /robot, posed at the pinned time
+# added 2026-12-10 (adds-only, the `pages` extra): a robot_models part, laid out as its contract's page in a tab of the blueprint
+rec.part("hinge", SERVO, state=servo.read(), command=command, settings=servo.settings())   # any message may be None
 rec.close()                                   # also a context manager
 ```
 

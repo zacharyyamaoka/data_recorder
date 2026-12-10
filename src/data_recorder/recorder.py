@@ -46,6 +46,7 @@ class Recorder:
         self._cameras: dict[str, None] = {}
         self._videos: dict[str, None] = {}
         self._microphones: dict[str, tuple[Any, Any]] = {}  # name -> (StreamContinuity, SoundLevelMeter)
+        self._parts: dict[str, tuple[Any, Any]] = {}  # part -> (layout key, its page's container): `part()`
         self.audio_level_rate_hz = 10.0  # sound-level scalars per second per microphone (0: none); the service sets it
         # WHY a callable is allowed: a review replay lays its view out differently from the live cell; it gets the same
         # (joints, devices, cameras, videos) the default layout does.
@@ -344,6 +345,25 @@ class Recorder:
                        (rr.CoordinateFrame(self._base_frame()), rr.LineStrips3D(strips, colors=[tuple(colour)], radii=0.002)))
             self._finish()
 
+    def part(self, name: str, contract: Any, /, *, state: Any = None, command: Any = None, settings: Any = None,
+             page: Any = None, domain: str | None = None) -> None:
+        """One reading of a robot_models part (`contract`: SERVO, CAMERA_RGBD, COMPUTE, ...) at `/parts/<name>/...`, laid out
+        as the contract's page (`contract.page`, or a part's own `page`) in a tab of the blueprint. Any of the three messages
+        may be None. Needs the `pages` extra (robot_models). See `data_recorder.contract_pages`."""
+        from data_recorder import contract_pages  # WHY lazy: robot_models is an extra; a recorder without parts never needs it
+
+        plan = contract_pages.page_plan(name, contract, state=state, command=command, settings=settings, page=page,
+                                        domain=domain or self.domain)
+        with self._lock:
+            for entity, archetype, static in plan.records:
+                self._emit(entity, archetype, static=static)
+            known = self._parts.get(name)
+            if known is None or known[0] != plan.layout_key:
+                self._parts[name] = (plan.layout_key, plan.container)
+                self._blueprint_dirty = True
+            self._touch(name)
+            self._finish()
+
     def note(self, name: str, markdown: str, domain: str | None = None) -> None:
         """A markdown card at `/notes/<name>/<domain>` (latest-at: the card for the time under the cursor)."""
         with self._lock:
@@ -499,6 +519,12 @@ class Recorder:
             layout = self._blueprint_layout(self._joints, self._devices, self._cameras, self._videos, names=dict(self._names))
         except TypeError:  # a caller's own layout that takes no legend names
             layout = self._blueprint_layout(self._joints, self._devices, self._cameras, self._videos)
+        if self._parts:
+            from data_recorder.contract_pages import parts_blueprint  # noqa: PLC0415
+
+            # WHY the cell layout only when the cell logged something: a parts-only recording opens straight on its pages.
+            cell = layout if (self._joints or self._devices or self._cameras or self._videos) else None
+            layout = parts_blueprint([container for _, container in self._parts.values()], cell)
         pinned = self._pinned or (0.0, None, None)
         self._fan_out(Record(pinned[1], pinned[0], None, "blueprint", layout, True, "blueprint"))
 

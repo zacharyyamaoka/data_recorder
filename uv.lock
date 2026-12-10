@@ -222,24 +222,30 @@ overlay = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
+pages = [
+    { name = "robot-models-lib" },
+]
 test = [
     { name = "pytest" },
+    { name = "robot-models-lib" },
     { name = "websocket-client" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "foxglove-sdk", marker = "extra == 'foxglove'", specifier = ">=0.31.0" },
-    { name = "mcap", specifier = ">=1.2" },
+    { name = "mcap", specifier = ">=1.6" },
     { name = "moderngl", marker = "extra == 'overlay'", specifier = ">=5.13.0" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "opencv-python-headless", marker = "extra == 'overlay'", specifier = ">=5.0.0.93" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+    { name = "robot-models-lib", marker = "extra == 'pages'", editable = "/home/bam/robot_models" },
+    { name = "robot-models-lib", marker = "extra == 'test'", editable = "/home/bam/robot_models" },
     { name = "robot-msgs", extras = ["rerun"], editable = "/home/bam/robot_msgs" },
     { name = "scipy", marker = "extra == 'overlay'", specifier = ">=1.17.1" },
     { name = "websocket-client", marker = "extra == 'test'", specifier = ">=1.8" },
 ]
-provides-extras = ["test", "overlay", "foxglove"]
+provides-extras = ["test", "pages", "overlay", "foxglove"]
 
 [[package]]
 name = "dataclass-values"
@@ -1157,8 +1163,30 @@ wheels = [
 ]
 
 [[package]]
+name = "robot-models-lib"
+version = "0.5.0"
+source = { editable = "/home/bam/robot_models" }
+dependencies = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "robot-msgs" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "coal", marker = "extra == 'contact'", specifier = ">=3.0.2,<3.1" },
+    { name = "coal", marker = "extra == 'test'", specifier = "==3.0.2" },
+    { name = "numpy", specifier = ">=1.26" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+    { name = "robot-msgs", editable = "/home/bam/robot_msgs" },
+    { name = "trimesh", marker = "extra == 'contact'", specifier = ">=4.0" },
+    { name = "trimesh", marker = "extra == 'test'", specifier = ">=4.0" },
+]
+provides-extras = ["contact", "test"]
+
+[[package]]
 name = "robot-msgs"
-version = "0.12.0"
+version = "0.29.0"
 source = { editable = "/home/bam/robot_msgs" }
 dependencies = [
     { name = "dataclass-values" },
