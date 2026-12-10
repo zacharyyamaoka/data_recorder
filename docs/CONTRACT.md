@@ -55,6 +55,13 @@ deg, deg/s, GiB, MiB/s, GHz, Mbit/s), `AnyValues` `text` / `flag` / `names` for 
 measured" / "not set") when the message holds None; `Image` / `DepthImage` / `Tensor` + `BarChart` for streams; a page's
 markdown cards at `/parts/<part>/pages/<section>/<panel>/<domain>` (`TextDocument`). The rules: `data_recorder.contract_pages`.
 
+A computer's own parts are parts (robot_models `interfaces.computer_parts`: CPU, MEMORY, GPU, FAN, DISK, NETWORK_INTERFACE,
+2026-12-10): each is logged with its own `rec.part(name, contract, ...)` and is its own tab at `/parts/<its name>/`, never
+nested under the computer's (COMPUTE holds only the machine: host, board, uptime, load average, clock, filesystems). An
+array field's `<element>` is named by a same-length tuple of names on its message: the plural of its stem first
+(`filesystem_used/<mount point>` by `filesystems`), then `name` (a servo's joints), else the index (`load_average/0..2`,
+a CPU's `load/<core>`). A tuple of str (`filesystems`, a disk's `mountpoints`) is one `AnyValues` `names` entity.
+
 Joints use URDF joint names (bam_fb_v2: `revolute_3` J1, `revolute_6` J2, `revolute_7` C1, wrist
 `revolute_11/14/17`, claw `revolute_5`). Devices use rig names from the config (`can_17`, `overhead_d435`,
 `obsbot`). Units are SI: rad, rad/s, N·m, A, V, °C. Degrees exist only on screen.

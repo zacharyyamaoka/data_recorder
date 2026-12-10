@@ -1,12 +1,21 @@
 """A robot_models contract's page as a Rerun blueprint, and a reading of its messages as the records that blueprint shows.
 
     from robot_models.interfaces import COMPUTE, IdealComputer
+    from robot_models.interfaces.computer_parts import GPU
+    from robot_models.interfaces.ideal import IdealGpu
     from data_recorder import Recorder
 
-    computer = IdealComputer("bam-desktop")
+    computer, gpu = IdealComputer("bam-desktop"), IdealGpu("RTX 4080 SUPER")
     with Recorder.to_file("computer.rrd", domain="sim") as rec:
         for _ in range(20):
             rec.part("bam-desktop", COMPUTE, state=computer.read(), settings=computer.settings())
+            rec.part("RTX 4080 SUPER", GPU, state=gpu.read(), settings=gpu.settings())
+
+Every part is its own tab, a computer's own parts too (robot_models `interfaces.computer_parts`: CPU, MEMORY, GPU, FAN,
+DISK, NETWORK_INTERFACE): a GPU is logged as a servo is, with its contract's page, never as a sub-page of the computer.
+WHY (Zach, 2026-12-10): "the computer is a part just like any of the other parts. and really the computer also has its sub
+parts, RAM, GPU, etc each of these are actually their own Part. with their own page and everything". Which computer holds
+which GPU is RobotDx's connection tree, never a page's.
 
 `Recorder.part` logs through the recorder's sinks; this module only builds archetypes and blueprint containers (it never
 calls `rr.log`). `page_plan` is the pure core: one walk of the page gives both the records and the views, so every view
@@ -27,15 +36,16 @@ One generic renderer, one rule per panel kind, nothing per part:
 | `Values` | `TextDocumentView` of a markdown card | each field's own entity (`Scalars` or `AnyValues`) + the card at `/parts/<part>/pages/...` |
 | `Stream` image / depth | `Spatial2DView` | `Image` / `DepthImage` (16UC1 is mm, 32FC1 m, as ROS) |
 | `Stream` spectral | `TensorView` of the cube + `BarChartView` of the mean spectrum | `Tensor` (line, pixel, band) + `BarChart` |
-| `Children` | `Tabs`, one container per item named by `name_field`, its sub-page inside | under `<field>/<item name>/` |
 | `Link` | `TextDocumentView`: the joint's name and its data-recorder/1 path | the field (`AnyValues`) + a card |
 | `SettingsForm`, `CommandForm` | read-only `DataframeView` of the latest message | every leaf of the message |
 | `Custom` | skipped: a part's own plugin draws it, and Rerun has none | none |
 
 WHY read-only forms: Rerun is a viewer; it cannot send a command or a configure back to a part. RobotDx owns the forms.
 
-Element names of an array field come from the message's own `name` tuple when it has one of the same length (a servo's
-joints), else the index. A field the reader could not measure (None) is still an entity: it gets
+Element names of an array field come from a same-length tuple of names on the same message: first the plural of the
+field's own stem (`filesystem_used` is named by `filesystems`), then the message's `name` tuple (a servo's joints), else
+the index (`load_average`, a CPU's `load` per core). A tuple of str (`filesystems`, a disk's `mountpoints`) is one entity,
+`AnyValues(names=[...])`, shown in a card joined by commas. A field the reader could not measure (None) is still an entity: it gets
 `AnyValues(missing=["not measured"])` for that reading (`"not set"` in a command or settings message), never a made-up 0;
 a NaN target gets `missing=["nan"]`. Labels and units live in the blueprint (legends, titles) and the cards, not the data.
 
@@ -50,6 +60,7 @@ import math
 import types
 import typing
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -68,8 +79,14 @@ DISPLAY_UNITS: dict[str, tuple[str, float]] = {
     "B/s": ("MiB/s", 1.0 / 2**20),
     "Hz": ("GHz", 1e-9),
     "bit/s": ("Mbit/s", 1e-6),
+    "1": ("", 1.0),  # a count (the load average): no unit to read
 }
 """Stored unit -> (display unit, scale). A unit not here is shown as stored."""
+
+# WHY a fixed palette per plot: Rerun colours a series by a hash of its entity path, so two series of one plot can share a
+# colour (a network interface's receive and send came out the same olive). Tableau 10, in order, cycled past ten series.
+SERIES_COLORS = ((78, 121, 167), (242, 142, 43), (225, 87, 89), (118, 183, 178), (89, 161, 79), (237, 201, 72),
+                 (176, 122, 161), (255, 157, 167), (156, 117, 95), (186, 176, 172))
 
 _COLOR_MODELS = {"rgb8": "RGB", "rgba8": "RGBA", "bgr8": "BGR", "bgra8": "BGRA", "32FC3": "RGB", "32FC4": "RGBA", "8UC3": "RGB"}
 
@@ -101,18 +118,17 @@ class PagePlan:
     """What one reading of one part puts in a recording, and the view that shows it.
 
     `records`: (entity, archetype, static). `fields`: (page field as "section / panel / path", entities) for every field a
-    panel names, so a test can hold each to the recording. `children`: (panel path, item names). `skipped`: Custom panels."""
+    panel names, so a test can hold each to the recording. `skipped`: Custom panels."""
 
     container: Any
     records: list[tuple[str, Any, bool]] = field(default_factory=list)
     fields: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
-    children: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
 
     @property
     def layout_key(self) -> tuple[Any, ...]:
-        """What the blueprint depends on: a new child or a new element re-sends it."""
-        return tuple(self.children), tuple(entities for _, entities in self.fields)
+        """What the blueprint depends on: a new element (a core, a filesystem) re-sends it."""
+        return tuple(entities for _, entities in self.fields)
 
 
 # ---------------------------------------------------------------------------------------------------- types and values
@@ -158,11 +174,23 @@ _PREFIXES = ((1e-9, "n"), (1e-6, "µ"), (1e-3, "m"))
 _PREFIXED = ("m", "s")  # WHY only these: a wavelength (4e-07 m) and a clock offset (2e-06 s) read as 400 nm and 2 µs
 
 
+def _duration(seconds: float) -> str:
+    minutes, hours, days = seconds / 60.0, seconds / 3600.0, seconds / 86400.0
+    return f"{days:.1f} d" if days >= 1 else f"{hours:.1f} h" if hours >= 1 else f"{minutes:.1f} min"
+
+
 def _format(value: Any, unit: str) -> str:
     if value is None:
         return "not measured"
     if isinstance(value, float):
-        text = f"{value:.4g}"
+        # WHY no exponent above 10 000: "1.104e+04 GiB" is a number a person has to decode; "11,040 GiB" is not.
+        text = f"{value:,.0f}" if 1e4 <= abs(value) < 1e15 else f"{value:.4g}"
+        # WHY: "%.4g" of a unix stamp (1.797e+09 s) or an uptime (1.81e+04 s) hides the value a person reads; show the
+        # instant (UTC) and the duration, the stored seconds beside the duration.
+        if unit == "s" and value >= 1e9:
+            return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " UTC"
+        if unit == "s" and value >= 60.0:
+            return f"{value:.0f} s ({_duration(value)})"
         if unit in _PREFIXED and value != 0 and abs(value) < 1.0:
             factor, prefix = next(((f, p) for f, p in reversed(_PREFIXES) if abs(value) >= f), _PREFIXES[0])
             return f"{value / factor:.4g} {prefix}{unit}"
@@ -171,6 +199,26 @@ def _format(value: Any, unit: str) -> str:
     else:
         text = str(value)
     return f"{text} {unit}".strip()
+
+
+def _element_names(message: Any, path: str, count: int | None) -> tuple[str, ...] | None:
+    """The names of an array field's elements, from a same-length tuple of str on the message that holds it: the plural of
+    the field's stem first (`filesystem_used` -> `filesystems`), then `name` (a servo's joints); None when neither fits
+    (the caller numbers them). `count` None (the field holds None) takes the candidate's own length.
+
+    WHY the stem rule: a computer's per-filesystem arrays sit beside the mount points that name them; naming them by index
+    would make "used · 1" a person has to look up. WHY only a stem match and never "any tuple of that length": the load
+    average has 3 values, and a machine with 3 filesystems must not name them by mount point."""
+    head, _, leaf = path.rpartition(".")
+    holder = _value(message, head) if head else message
+    if holder is None:
+        return None
+    stem = leaf.split("_", 1)[0]
+    for candidate in (f"{stem}s" if "_" in leaf else None, "name"):
+        names = getattr(holder, candidate, None) if candidate else None
+        if isinstance(names, tuple) and names and all(isinstance(n, str) for n in names) and count in (None, len(names)):
+            return names
+    return None
 
 
 def _leaves(message: Any, root_type: type, path: str, unit: str, label: str, base: str, domain: str) -> list[Leaf]:
@@ -185,12 +233,12 @@ def _leaves(message: Any, root_type: type, path: str, unit: str, label: str, bas
         number = None if value is None else float(value) * scale
         return [Leaf(f"{entity}/{path_part(domain)}", path, label, shown_unit, "scalar", number)]
     if kind == "array":
-        names = getattr(message, "name", None)
         array = None if value is None else np.asarray(value, dtype=float).reshape(-1) * scale
-        count = len(array) if array is not None else (len(names) if isinstance(names, tuple) else 0)
+        names = _element_names(message, path, None if array is None else len(array))
+        count = len(array) if array is not None else len(names or ())
         if count == 0:
             return [Leaf(f"{entity}/{path_part(domain)}", path, label, shown_unit, "scalar", None)]
-        element_names = names if isinstance(names, tuple) and len(names) == count else tuple(str(i) for i in range(count))
+        element_names = names or tuple(str(i) for i in range(count))
         return [Leaf(f"{entity}/{path_part(element)}/{path_part(domain)}", path, f"{label} · {element}", shown_unit, "scalar",
                      None if array is None else float(array[i]))
                 for i, element in enumerate(element_names)]
@@ -215,7 +263,7 @@ def _message_paths(message_type: type, prefix: str = "") -> list[str]:
         elif typing.get_origin(annotation) in (Mapping, dict) or annotation in (dict, Mapping):
             continue
         elif _item_type(annotation) is not None and dataclasses.is_dataclass(_item_type(annotation)):
-            continue  # a tuple of messages is a Children panel's business, never a form field
+            continue  # a tuple of messages is never one form field
         else:
             paths.append(path)
     return paths
@@ -296,10 +344,12 @@ class _Walk:
                 bound = _leaves(message, message_type, f.path, f.unit, f.label, base, self.domain)
                 self.bind(bound, f"{where} / {f.path}", panel.source)
                 leaves += bound
-            units = ", ".join(dict.fromkeys(display_unit(f.unit)[0] for f in panel.fields))
+            units = ", ".join(u for u in dict.fromkeys(display_unit(f.unit)[0] for f in panel.fields) if u)
             return rrb.TimeSeriesView(origin=PARTS_ROOT, contents=[f"+ {leaf.entity}" for leaf in leaves],
-                                      name=f"{panel.title} [{units}]",
-                                      overrides={leaf.entity: rr.SeriesLines(names=[f"{leaf.label} [{leaf.unit}]"]) for leaf in leaves})
+                                      name=f"{panel.title} [{units}]" if units else panel.title,
+                                      overrides={leaf.entity: rr.SeriesLines(names=[f"{leaf.label} [{leaf.unit}]" if leaf.unit else leaf.label],
+                                                                             colors=[SERIES_COLORS[i % len(SERIES_COLORS)]])
+                                                 for i, leaf in enumerate(leaves)})
 
         if isinstance(panel, pages.Values):
             rows = ["| field | value |", "|---|---|"]
@@ -324,9 +374,6 @@ class _Walk:
             self.card(card, f"### {panel.title}\n\n" + ("\n".join(lines) or f"*no {panel.to} named*")
                       + "\n\n*A cross-link to the kinematic tree; the two trees stay apart.*")
             return rrb.TextDocumentView(origin=card, name=panel.title)
-
-        if isinstance(panel, pages.Children):
-            return self.children(panel, message, message_type, base, card_base, where)
 
         if isinstance(panel, (pages.SettingsForm, pages.CommandForm)):
             paths = [f.path for f in panel.fields] or _message_paths(message_type)
@@ -374,23 +421,6 @@ class _Walk:
                 model = _COLOR_MODELS.get(frame.encoding, "L" if data.ndim == 2 else "RGB")
                 self.plan.records.append((image, rr.Image(data, color_model=model), False))
         return rrb.Spatial2DView(origin=image, name=panel.title)
-
-    def children(self, panel: Any, message: Any, message_type: type, base: str, card_base: str, where: str) -> Any:
-        from robot_models.interfaces.page import resolve  # noqa: PLC0415
-
-        item_type = _item_type(resolve(message_type, panel.field))
-        items = tuple(_value(message, panel.field) or ())
-        names = tuple(str(getattr(item, panel.name_field)) for item in items)
-        self.plan.children.append((where, names))
-        field_base = f"{base}/{_segments(panel.field)}"
-        containers = [self.page(panel.page, {panel.source: (item, item_type, f"{field_base}/{path_part(name)}")},
-                                f"{card_base}/{path_part(name)}", name)
-                      for item, name in zip(items, names, strict=True)]
-        if not containers:
-            card = f"{card_base}/{path_part(self.domain)}"
-            self.card(card, f"*No {panel.title.lower()} reported.*")
-            return rrb.TextDocumentView(origin=card, name=panel.title)
-        return rrb.Tabs(*containers, name=panel.title)
 
 
 def page_plan(part: str, contract: Any, *, state: Any = None, command: Any = None, settings: Any = None,
