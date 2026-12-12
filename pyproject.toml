@@ -45,12 +45,11 @@ packages = ["src/data_recorder"]
 testpaths = ["tests"]
 pythonpath = ["tests"]
 
-# The changelog (versioning/1): one fragment per change in changes/<slug>.<type>.md; tools/release.py runs towncrier.
-
 [dependency-groups]
 # towncrier writes CHANGELOG.md from changes/; griffe catches a broken Python API before a release (tools/release.py).
 dev = ["towncrier>=24.7", "griffe>=1"]
 
+# The changelog (versioning/1): one fragment per change in changes/<slug>.<type>.md; tools/release.py runs towncrier.
 [tool.towncrier]
 directory = "changes"
 filename = "CHANGELOG.md"
